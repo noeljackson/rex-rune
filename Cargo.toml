@@ -81,6 +81,8 @@ rexrs = { path = "vendor/rexrs" }
 # The pinned C image iterator exposed through a safe Rust render wrapper.
 [patch.crates-io]
 ghostty-vt = { path = "vendor/ghostty-vt" }
+# winit 0.30.13 with `Window::reset_frame_callback` (vendor/winit/README.md).
+winit = { path = "vendor/winit" }
 
 [[example]]
 name = "chrome_spike"
