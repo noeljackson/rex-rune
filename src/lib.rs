@@ -16,6 +16,7 @@ pub mod download;
 pub mod keymap;
 pub mod layout;
 pub mod links;
+pub mod pipe_trace;
 pub mod settings;
 pub mod ssh;
 pub mod tailnet;

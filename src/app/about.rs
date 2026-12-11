@@ -232,6 +232,12 @@ pub fn debug_info(s: &Workspace) -> String {
             &host.model,
         ));
     }
+    // Why the window has or hasn't been drawing. A window whose screen stops changing while
+    // everything above reads healthy leaves the reason in these counts.
+    info.push('\n');
+    info.push_str(&s.handle.frame_notes().report());
+    info.push_str(&format!("\n  stalls noticed while on screen: {}", s.stalls));
+    info.push('\n');
     info
 }
 

@@ -4,6 +4,7 @@
 //! hidden window may have let them go (`App::release_gpu_when_hidden`, Wayland's unmapping).
 
 use super::sight::{Cover, Sight};
+use std::num::NonZeroU8;
 
 /// A window's life.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -26,6 +27,12 @@ impl Life {
     pub(crate) fn uncovered(self) -> bool { self == Life::Shown { sight: Sight::Seen } }
 
     pub(crate) fn covered(self) -> bool { matches!(self, Life::Shown { sight: Sight::Covered(_) }) }
+
+    /// Covered by the system's own word only, with no drawable refusal of ours standing: the
+    /// suspension `paint_refutes` can clear.
+    pub(crate) fn suspended_only(self) -> bool {
+        self == Life::Shown { sight: Sight::Covered(NonZeroU8::new(Cover::System as u8).expect("a bit is set")) }
+    }
 
     pub(crate) fn finished(self) -> bool { self == Life::Finished }
 

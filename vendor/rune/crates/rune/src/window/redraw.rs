@@ -13,7 +13,6 @@ use std::time::Duration;
 
 /// How long a window's asked-for paint may wait while the loop turns before the loop paints it
 /// itself: about a frame.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(super) const STARVE: Duration = Duration::from_millis(16);
 
 /// One window's next frame.
@@ -72,6 +71,16 @@ impl Redraw {
             (state, TurnEnds { .. }) => (state, E::None),
         }
     }
+
+    /// When the loop must turn to see whether an asked-for paint the system still owes the
+    /// window has waited long enough to paint itself (`STARVE`): the system's paint may never
+    /// come, and nothing else would wake the loop. `None` when no paint is owed.
+    pub(super) fn deadline(self) -> Option<Instant> {
+        match self {
+            Self::Asked { at } => Some(at + STARVE),
+            _ => None,
+        }
+    }
 }
 /// How long a Windows window keeps presenting every refresh after its last change. With G-SYNC
 /// or FreeSync in windowed mode the display refreshes when the foreground window presents, so a
@@ -123,4 +132,40 @@ impl Steady {
 
     /// The frame now drawing was asked for by the run alone.
     pub(super) fn held_frame(self) -> bool { matches!(self, Steady::HeldFrame { .. }) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On Wayland, winit withholds `RedrawRequested` while a frame callback is outstanding, and a
+    /// compositor that never draws the surface again never answers it. The paint the window asked
+    /// for is still owed after the loop turns, so the loop must turn again by `STARVE`, then the
+    /// window paints it itself; a window that can't paint (hidden, covered, minimized) keeps
+    /// sleeping, and nothing else schedules a wake for it.
+    #[test]
+    fn an_asked_paint_the_system_never_delivers_is_painted_after_starve() {
+        use {Redraw::*, RedrawEffect::*, RedrawEvent::*};
+        let t0 = Instant::now();
+        let (state, effect) = Idle.step(Ask(t0));
+        assert_eq!((state, effect), (Asked { at: t0 }, Request), "the system is asked for the paint");
+        assert_eq!(state.deadline(), Some(t0 + STARVE), "and the loop turns again by the bound");
+
+        // The turn ends before the bound, with the paint still owed: keep waiting.
+        let just_before = t0 + STARVE - Duration::from_millis(1);
+        assert_eq!(state.step(TurnEnds { now: just_before, paints: true }), (Asked { at: t0 }, None));
+        // A window that cannot paint itself now keeps its ask, however long the loop turns.
+        assert_eq!(state.step(TurnEnds { now: t0 + Duration::from_secs(60), paints: false }), (Asked { at: t0 }, None));
+        // The bound passes on a window that can paint: it paints now, and the ask is spent.
+        let (painting, effect) = state.step(TurnEnds { now: t0 + STARVE, paints: true });
+        assert_eq!((painting, effect), (Painting, PaintNow));
+        assert_eq!(painting.deadline(), None, "a paint in progress owes the loop no turn");
+        assert_eq!(painting.step(Painted), (Idle, None), "and the window rests once it is drawn");
+
+        // A later ask starts its own bound.
+        let t1 = t0 + Duration::from_secs(5);
+        let (asked, _) = Idle.step(Ask(t1));
+        assert_eq!(asked.deadline(), Some(t1 + STARVE));
+        assert_eq!(Wants.deadline(), None, "a paint asked at the turn's end is scheduled by it");
+    }
 }

@@ -241,6 +241,25 @@ impl Term {
         }
         self.initial_size
             .observe(frame.as_ref().map(|frame| (frame.cols, frame.rows)));
+        if rex_linux::pipe_trace::enabled() {
+            // What the UI holds after this copy, and whether it is a new frame: the same
+            // pointer as before means the wake arrived but nothing new was there to copy.
+            let same = match (&self.frame, &frame) {
+                (Some(before), Some(after)) => Arc::ptr_eq(before, after),
+                (None, None) => true,
+                _ => false,
+            };
+            let revision = self
+                .connection
+                .model
+                .lock()
+                .map(|m| m.revision)
+                .unwrap_or(0);
+            rex_linux::pipe_trace::event(
+                "refresh",
+                format!("rev={revision} {}", if same { "same" } else { "new" }),
+            );
+        }
         self.frame = frame;
         // The same cell may hold a different link, or none, after output.
         if let Some((index, _)) = self.link.take() {

@@ -79,6 +79,10 @@ pub struct Workspace {
     next_notice: u64,
     zoom_notice: Option<u64>,
     pub drag: Option<DividerDrag>,
+    /// Notices a window that stopped drawing while on screen (`frame_watch`).
+    frame_watch: super::frame_watch::Watch,
+    /// How many stalls the watchdog has seen this run; Copy debug info reports it.
+    pub(super) stalls: u32,
     pub(super) tab_drag: Option<super::desktop::TabDrag>,
     pub starting_local_server: bool,
     pub(super) tab_press_suppressed: bool,
@@ -263,6 +267,8 @@ impl Workspace {
             next_notice: 0,
             zoom_notice: None,
             drag: None,
+            frame_watch: super::frame_watch::Watch::default(),
+            stalls: 0,
             tab_drag: None,
             starting_local_server: false,
             tab_press_suppressed: false,
@@ -853,6 +859,22 @@ impl Workspace {
 
     pub fn inform(&mut self, text: impl Into<String>) {
         self.push_notice(text.into(), false);
+    }
+
+    /// Notices a window that stopped drawing while on screen. Runs from `poll`, so it only
+    /// notices a stall the event loop survives: a UI thread held in the driver never gets here,
+    /// and the frame counts in Copy debug info are the record for that. Says nothing at the
+    /// time: a stall is intermittent, redraws on the next workspace switch, and a notice for it
+    /// is noise. It is counted, and Copy debug info reports it.
+    pub(super) fn poll_frame_watch(&mut self, now: std::time::Instant) -> bool {
+        let notes = self.handle.frame_notes();
+        // `window_focused` is not it: an unfocused window is still on screen. The window is on
+        // screen when Rune is running this poll at all and the last layout gave it an area.
+        let on_screen = self.area[2] > 0. && self.area[3] > 0.;
+        if self.frame_watch.poll(&notes, on_screen, now) == super::frame_watch::Verdict::Stalled {
+            self.stalls += 1;
+        }
+        false
     }
 
     pub fn can_start_local_server(&self, host: usize) -> bool {

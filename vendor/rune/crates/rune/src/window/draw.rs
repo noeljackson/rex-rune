@@ -14,6 +14,7 @@ impl<S: 'static> Host<S> {
     /// frame already ran the runtime.
     pub(super) fn missed_frame(&mut self, missed: Missed, stepped: bool) {
         let Some(l) = self.win.as_mut() else { return };
+        self.shared.frame_notes.count(FrameNote::Missed);
         l.timer_frame.drawn();
         l.presented = None;
         let now = Instant::now();
@@ -43,6 +44,7 @@ impl<S: 'static> Host<S> {
     /// reports with no event lands here first, and the frame that next draws settles.
     pub(super) fn covered_frame(&mut self) {
         let Some(l) = self.win.as_mut() else { return };
+        self.shared.frame_notes.count(FrameNote::SkippedCovered);
         l.timer_frame.drawn();
         l.presented = None;
         l.stop_pacing();
@@ -323,6 +325,7 @@ impl<S: 'static> Host<S> {
         // The frame reached the screen: a surface replaced by `replace_lost_surface` works, and
         // the next loss starts its retries over.
         l.surface_retries.worked();
+        self.shared.frame_notes.count(FrameNote::Drawn);
         #[cfg(target_os = "macos")]
         if let Some(shadow) = &l.native.shadow { shadow.presented(); }
         // The frame landed with this present; later ones needn't wait for a transaction.

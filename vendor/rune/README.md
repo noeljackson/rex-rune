@@ -74,6 +74,35 @@ maximized. The patch adds the following without changing existing behavior on ma
   byte buffers. Symbol and math fallbacks go through the same per-file cache as CJK and script
   fallbacks, so a file the app registered is not loaded twice. The embedded-font API is
   unchanged.
+- The Linux symbol fallback accepts both `Noto Sans Symbols 2` and `Noto Sans Symbols2`
+  as family names for the installed font, so symbols such as `⏵` can use it.
+- A paint the system was asked for and never delivered is painted by the loop once it has
+  waited `STARVE` (`window/redraw.rs`, `any_host.rs`), on Wayland as on Windows. winit
+  withholds `RedrawRequested` while a frame callback is outstanding, and a compositor only
+  answers a callback once it has drawn the surface; one requested for a surface that leaves the
+  screen before that (a workspace switch, a move to another output, a fullscreen window over
+  it, a sleeping display) is never answered, so the window stopped redrawing for good, with
+  every later `request_redraw` dropped by winit's single latch and nothing left to wake the loop.
+  The ask now also gives the loop a wake deadline (`Win::redraw_deadline`), and the paint the
+  loop runs itself first calls winit's `Window::reset_frame_callback` (Rex's vendored winit,
+  `vendor/winit/README.md`), so the present that follows requests a fresh callback and the
+  window is throttled again. A hidden, covered or minimized window keeps sleeping: it cannot
+  paint, and a surface that is really not drawable backs off through `Missed` as before.
+  `window/redraw.rs` has the state test.
+
+- A window resuming from a compositor suspension draws the frame it owes behind a fresh frame
+  callback (`window/sight.rs`, `resume`). winit reports the resume from the `xdg_toplevel.configure`
+  that carries it, before the resumed surface has a buffer, and it holds `RedrawRequested` back
+  while a callback is outstanding; the one requested before the suspension is never answered.
+  `Host::set_cover` used to draw at once on resume, which asked the driver for an image of a
+  surface the compositor had not brought up. The NVIDIA driver held each `vkAcquireNextImageKHR`
+  for 1 to 3 s and failed it, Rune's own backoff retried, and the loop got about 100 ms of
+  event-loop time per cycle for minutes: a frozen window whose state read as healthy and
+  covered. On resume it now forgets the unanswered callback first (`Window::reset_frame_callback`),
+  so winit delivers the redraw it owes and the present asks for a new callback against a ready
+  surface. A drawable the window itself refused as occluded (`Cover::Surface`) is retried at
+  once, as before, and AppKit keeps drawing at once: its occlusion change means the surface is
+  already drawable. `window/sight.rs` has the decision test.
 
 Spike: `examples/chrome_spike.rs` and `scripts/chrome-spike-x11.py`.
 

@@ -713,7 +713,16 @@ impl PaneShared {
         let mut m = self.model.lock().expect("terminal model");
         change(&mut m);
         m.revision += 1;
-        let _ = self.wake.try_send(());
+        let revision = m.revision;
+        drop(m);
+        // One slot: a wake already waiting is left to stand for this one too. A frame that
+        // arrives between the UI's copy and its recv would be missed, which is what the trace
+        // is here to show.
+        if self.wake.try_send(()).is_err() {
+            crate::pipe_trace::event("wake!full", format!("rev={revision}"));
+        } else if crate::pipe_trace::enabled() {
+            crate::pipe_trace::event("wake", format!("rev={revision}"));
+        }
     }
     fn status(&self, status: impl Into<String>, connected: bool) {
         self.update(|m| {
@@ -2442,6 +2451,10 @@ async fn run_data(
                             };
                             let frame = Arc::new(frame);
                             let mut transitioned = false;
+                            if crate::pipe_trace::enabled() {
+                                let revision = shared.model.lock().map_or(0, |m| m.revision);
+                                crate::pipe_trace::event("frame", format!("{} rev={revision}", crate::pipe_trace::block(&block)));
+                            }
                             shared.update(|m| {
                                 m.frame = Some(frame);
                                 if !m.connected { m.connected = true; m.status = "Live · snapshot restored".into(); transitioned = true; }

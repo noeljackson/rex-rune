@@ -598,6 +598,13 @@ impl<S: 'static> Host<S> {
     /// The system's paint (`RedrawRequested`), or one the loop runs for a window whose paint
     /// the system keeps putting off (`Redraw`).
     pub(super) fn paint(&mut self, event_loop: &ActiveEventLoop) {
+        // The system asked for a paint, so the surface is on screen: a suspension the compositor
+        // never lifted is stale (`paint_refutes`), and this paint is its resume. Without this
+        // the window waits for a resume that never comes and never draws again.
+        if self.life.suspended_only() {
+            self.shared.frame_notes.count(FrameNote::StaleCoverCleared);
+            self.set_cover(Cover::System, false);
+        }
         // The frame a due timer asked for drew, or ran covered in `draw`.
         if let Some(l) = &mut self.win { l.timer_frame.drawn(); }
         // AppKit paints off its own display link; elsewhere a paint holds what it asks for.

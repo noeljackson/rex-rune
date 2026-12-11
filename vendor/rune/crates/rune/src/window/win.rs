@@ -299,6 +299,13 @@ impl Win {
         !cfg!(target_os = "macos") && self.window.is_minimized().unwrap_or(false)
     }
 
+    /// When the loop must turn to see whether the paint the system still owes the window has
+    /// waited long enough to paint itself (`Redraw::deadline`). Only a shown, uncovered window
+    /// paints itself, so a hidden or covered one keeps sleeping.
+    pub(super) fn redraw_deadline(&self) -> Option<Instant> {
+        self.redraw.get().deadline()
+    }
+
     /// Whether none of the window is on screen, read from AppKit (a prewarm acquisition reads
     /// as visible).
     #[cfg(target_os = "macos")]

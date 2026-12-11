@@ -46,6 +46,29 @@ impl Sight {
     }
 }
 
+/// What a window does with the frame it owes once it stops being covered, by what covered it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Resume {
+    /// Draw now: the surface is already drawable.
+    Draw,
+    /// Draw, but first forget the frame callback the suspension left unanswered, which winit
+    /// would otherwise hold the redraw back behind for good.
+    DrawAfterStaleCallback,
+}
+
+/// Whether a window that `cover` stopped covering draws the frame it owes at once. A
+/// compositor's suspension ends in the same `configure` that carries the resume, before the
+/// resumed surface has a buffer to present: a drawable asked for then is refused, and the
+/// driver holds the call for seconds. So that frame waits for the compositor's first callback.
+/// AppKit's occlusion change means the surface is already drawable, and a drawable the window
+/// itself refused as occluded is a retry it should make now.
+pub(crate) fn resume(cover: Cover) -> Resume {
+    #[cfg(target_os = "macos")]
+    { let _ = cover; Resume::Draw }
+    #[cfg(not(target_os = "macos"))]
+    { if cover == Cover::System { Resume::DrawAfterStaleCallback } else { Resume::Draw } }
+}
+
 impl<S: 'static> Host<S> {
     /// `cover` starts or stops covering the window. Covered, it stops pacing and rests, and is
     /// no longer live; uncovered, its first frame paints the settled state of what changed
@@ -71,9 +94,35 @@ impl<S: 'static> Host<S> {
         if l.native.pacing.is_none() { l.native.pacing = crate::platform::display_link::DisplayLink::new(&l.window, self.frame_wake.clone()); }
         if was {
             self.rt.settle_all();
+            // A resumed surface has no drawable yet (see `resume`), and winit holds its redraw
+            // back behind the callback the suspension left unanswered. Forget that one, so the
+            // redraw winit already owes for this configure is delivered, and the present that
+            // follows asks for a fresh callback against a ready surface.
+            if resume(cover) == Resume::DrawAfterStaleCallback {
+                self.shared.frame_notes.count(FrameNote::CallbackReset);
+                l.window.reset_frame_callback();
+            }
             l.request_redraw();
         } else if self.rt.stale() {
             l.request_redraw();
         }
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::{resume, Cover, Resume};
+
+    #[test]
+    fn a_compositor_suspension_resumes_behind_a_fresh_callback() {
+        // The suspension's own frame callback was never answered; winit holds the resume's
+        // redraw back behind it, so it is forgotten first.
+        assert_eq!(resume(Cover::System), Resume::DrawAfterStaleCallback);
+    }
+
+    #[test]
+    fn a_surface_the_window_refused_is_retried_at_once() {
+        // Not a compositor suspension: nothing is held back, so the retry draws now.
+        assert_eq!(resume(Cover::Surface), Resume::Draw);
     }
 }

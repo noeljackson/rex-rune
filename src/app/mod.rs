@@ -12,6 +12,7 @@ mod find;
 mod floating;
 mod font_size;
 mod fonts;
+mod frame_watch;
 mod help;
 mod input;
 mod integrations;
@@ -218,6 +219,8 @@ fn poll(s: &mut Workspace, _: f64, tx: &mut Tx) -> bool {
     if s.expire_notices() {
         changed = true;
     }
+    // A window that stopped drawing while on screen is counted here, for Copy debug info.
+    s.poll_frame_watch(now);
     let failed: Vec<String> = s
         .terminals
         .values_mut()

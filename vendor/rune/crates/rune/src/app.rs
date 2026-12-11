@@ -745,6 +745,15 @@ impl<S: 'static> AppHandle<S> {
         self.shared.window_error.lock().unwrap().clone()
     }
 
+    /// What the window has done with the frames it was asked for: drawn, skipped because it
+    /// says it is covered, or given no drawable; and how often a paint cleared a suspension
+    /// the compositor never lifted, or a frame callback was asked for again after one went
+    /// unanswered. A window whose screen stops changing while its state reads healthy leaves
+    /// the reason here: copy it into a bug report.
+    pub fn frame_notes(&self) -> crate::window::FrameNotes {
+        crate::window::FrameNotes::snapshot(&self.shared.frame_notes)
+    }
+
     /// Change the state from this thread: `f` runs on the UI thread, in call order, even while no
     /// window shows, and the next frame commits it with the motion its `Tx` asks for.
     pub fn update(&self, f: impl FnOnce(&mut S, &mut Tx) + Send + 'static) {
@@ -832,6 +841,8 @@ pub(crate) struct Shared<S> {
     /// `AppHandle::quit` was called, or the web app is ending.
     pub(crate) quitting: AtomicBool,
     pub(crate) window_error: Mutex<Option<String>>,
+    /// What the window host did with each frame, for `AppHandle::frame_notes`.
+    pub(crate) frame_notes: crate::window::FrameNotes,
 }
 
 impl<S> Default for Shared<S> {
@@ -844,6 +855,7 @@ impl<S> Default for Shared<S> {
             visible: AtomicBool::new(false),
             quitting: AtomicBool::new(false),
             window_error: Mutex::new(None),
+            frame_notes: crate::window::FrameNotes::default(),
         }
     }
 }
