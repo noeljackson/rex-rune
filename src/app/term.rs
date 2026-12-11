@@ -61,6 +61,10 @@ pub struct Term {
     pub search: Option<TextEdit>,
     /// The last text searched here and the corner the find bar is in.
     pub find: super::find::Memory,
+    /// When the UI last copied a new frame for this pane, and `None` until one arrives. A
+    /// pane whose program is running and whose frame is old is the frozen one; the report
+    /// reads this to tell it from a pane whose program is simply quiet.
+    pub frame_at: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -204,6 +208,7 @@ impl Term {
             pressed_link: None,
             search: None,
             find: Default::default(),
+            frame_at: None,
         }
     }
 
@@ -241,14 +246,17 @@ impl Term {
         }
         self.initial_size
             .observe(frame.as_ref().map(|frame| (frame.cols, frame.rows)));
+        // What the UI holds after this copy, and whether it is a new frame: the same
+        // pointer as before means the wake arrived but nothing new was there to copy.
+        let same = match (&self.frame, &frame) {
+            (Some(before), Some(after)) => Arc::ptr_eq(before, after),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.frame_at = Some(Instant::now());
+        }
         if rex_linux::pipe_trace::enabled() {
-            // What the UI holds after this copy, and whether it is a new frame: the same
-            // pointer as before means the wake arrived but nothing new was there to copy.
-            let same = match (&self.frame, &frame) {
-                (Some(before), Some(after)) => Arc::ptr_eq(before, after),
-                (None, None) => true,
-                _ => false,
-            };
             let revision = self
                 .connection
                 .model

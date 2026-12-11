@@ -9,6 +9,7 @@ use super::{
 };
 use rex_linux::{connection::HostModel, format_version, settings::Host};
 use rune::{Align, El, col, row, text};
+use std::time::Instant;
 
 pub const REPOSITORY: &str = "https://github.com/shuv1337/rex-rune";
 /// Opens Settings → About.
@@ -238,7 +239,60 @@ pub fn debug_info(s: &Workspace) -> String {
     info.push_str(&s.handle.frame_notes().report());
     info.push_str(&format!("\n  stalls noticed while on screen: {}", s.stalls));
     info.push('\n');
+    info.push_str(&panes_section(s));
     info
+}
+
+/// One line per pane this window holds: what its data worker has done, and how old the frame
+/// on screen is. The window counts above say whether a frame reached the screen; these say
+/// whether a frame was still being made. A pane's block id is cut to its first eight hex
+/// digits: enough to match it against a capture, and no more of it than that.
+fn panes_section(s: &Workspace) -> String {
+    let mut out = String::from("Panes:");
+    let now = Instant::now();
+    let mut lines: Vec<(u64, String, String)> = Vec::new();
+    for ((host, block), term) in &s.terminals {
+        let (status, connected, notes, revision) = {
+            let model = term.connection.model.lock().expect("terminal model");
+            (
+                model.status.clone(),
+                model.connected,
+                model.notes,
+                model.revision,
+            )
+        };
+        let age = term
+            .frame_at
+            .map(|at| format!("{} ms ago", (now - at).as_millis()))
+            .unwrap_or_else(|| "none yet".into());
+        let short = block
+            .strip_prefix("block:")
+            .unwrap_or(block)
+            .get(..8)
+            .unwrap_or("");
+        lines.push((
+            host.0,
+            short.to_owned(),
+            format!(
+                "{age}, worker says {connected} ({status}), {rev} changes, {messages} messages, {bytes} bytes, {frames} frames built, {held} held ticks, {reconnects} reconnects",
+                connected = if connected { "live" } else { "not live" },
+                rev = revision,
+                messages = notes.messages,
+                bytes = notes.bytes,
+                frames = notes.frames,
+                held = notes.held_ticks,
+                reconnects = notes.reconnects,
+            ),
+        ));
+    }
+    lines.sort();
+    for (host, block, line) in lines {
+        out.push_str(&format!("\n  host id {host} pane {block}: {line}"));
+    }
+    if s.terminals.is_empty() {
+        out.push_str("\n  (none)");
+    }
+    out
 }
 
 impl Workspace {

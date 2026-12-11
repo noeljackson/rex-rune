@@ -5128,6 +5128,48 @@ fn the_switcher_names_its_highlighted_row_to_assistive_technology() {
 }
 
 #[test]
+fn debug_info_names_each_pane_with_its_worker_counts() {
+    // A freeze below the window layer: the window drew every frame it had, and one pane's
+    // worker stopped making new ones. The report says so per pane, by a short block id only.
+    let mut ws = workspace();
+    let (sender, _commands) = flume::unbounded();
+    live_terminal(&mut ws, "block:01a261bb-6e0c-7075-8835-fb6a36a81ab1", &sender);
+    {
+        let term = ws.terminals.values().next().unwrap();
+        let mut m = term.connection.model.lock().unwrap();
+        m.status = "Live · snapshot restored".into();
+        m.notes.messages = 7;
+        m.notes.bytes = 900;
+        m.notes.frames = 3;
+        m.notes.reconnects = 1;
+    }
+    let report = super::about::debug_info(&ws);
+    let section = report
+        .split("Panes:")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no pane section in:\n{report}"));
+    let line = section
+        .lines()
+        .find(|l| l.contains("pane 01a261bb:"))
+        .unwrap_or_else(|| panic!("no line for the pane in:\n{section}"));
+    for fact in [
+        "none yet",
+        "worker says live (Live · snapshot restored)",
+        "7 messages",
+        "900 bytes",
+        "3 frames built",
+        "1 reconnects",
+    ] {
+        assert!(line.contains(fact), "{line:?} lacks {fact:?}");
+    }
+    assert!(
+        !report.contains("6e0c-7075"),
+        "only the block id's first eight digits are reported"
+    );
+    std::fs::remove_file(&ws.settings_path).ok();
+}
+
+#[test]
 fn debug_info_carries_the_window_frame_counts() {
     // The report a freeze leaves its reason in. Headless, no frame ever draws, so every count
     // is zero; what is pinned is that each one is named and present to be filled in.

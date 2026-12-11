@@ -119,6 +119,24 @@ pub enum Command {
     Clear,
 }
 
+/// What a pane's data worker has been doing, for the debug report. A frozen pane whose
+/// window layer reads healthy stopped somewhere in here: bytes stopped arriving, arrived
+/// and were not turned into a frame, or a frame was built and nothing on screen changed.
+/// Counters only; the worker fills them in, the report reads them.
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+pub struct PaneNotes {
+    /// Binary messages the data connection delivered.
+    pub messages: u64,
+    /// Bytes of terminal output among them.
+    pub bytes: u64,
+    /// Frames built for the UI.
+    pub frames: u64,
+    /// Ticks that kept the last frame because the program was mid synchronized update.
+    pub held_ticks: u64,
+    /// Times the worker restarted its data connection (a failure, or a reconnect asked for).
+    pub reconnects: u64,
+}
+
 #[derive(Default)]
 pub struct Model {
     pub frame: Option<Arc<Frame>>,
@@ -131,6 +149,8 @@ pub struct Model {
     pub revision: u64,
     pub restore_generation: u64,
     pub input_events: u64,
+    /// The worker's own account of its data connection and frames (`PaneNotes`).
+    pub notes: PaneNotes,
     /// Words for the user from the pane's worker (a failed search), taken once shown.
     pub notice: Option<String>,
 }
@@ -730,6 +750,11 @@ impl PaneShared {
             m.connected = connected;
         });
         let _ = self.host_wake.try_send(());
+    }
+    /// Note what the worker did. A count changes nothing on screen, so the UI is not woken
+    /// for it and the pane's revision stays: the report reads it when asked.
+    fn note(&self, change: impl FnOnce(&mut PaneNotes)) {
+        change(&mut self.model.lock().expect("terminal model").notes);
     }
 }
 
@@ -2390,6 +2415,9 @@ async fn run_data(
             return;
         }
     };
+    if welcome.is_some() || stream.is_some() {
+        shared.note(|n| n.reconnects += 1);
+    }
     loop {
         let result: Result<bool> = async {
             let mut socket = None;
@@ -2419,7 +2447,9 @@ async fn run_data(
             loop {
                 tokio::select! {
                     bytes = wire::next_binary(&mut socket) => {
-                        if let Err(error) = stream.feed(&bytes?) { welcome = None; return Err(error); }
+                        let bytes = bytes?;
+                        shared.note(|n| { n.messages += 1; n.bytes += bytes.len() as u64; });
+                        if let Err(error) = stream.feed(&bytes) { welcome = None; return Err(error); }
                         dirty = true;
                     }
                     command = commands.recv_async() => match command {
@@ -2436,7 +2466,7 @@ async fn run_data(
                     },
                     _ = tick.tick(), if visible && commands.is_empty() && (dirty || stream.terminal.as_ref().is_some_and(|t| selection.autoscrolling(t))) => {
                         // Mid synchronized update: keep showing the last frame, check again next tick.
-                        if stream.render_held(Instant::now())? { continue; }
+                        if stream.render_held(Instant::now())? { shared.note(|n| n.held_ticks += 1); continue; }
                         if let Some(terminal) = &mut stream.terminal {
                             selection.tick(terminal)?;
                             let search_pending = match search.update(terminal) {
@@ -2451,6 +2481,7 @@ async fn run_data(
                             };
                             let frame = Arc::new(frame);
                             let mut transitioned = false;
+                            shared.note(|n| n.frames += 1);
                             if crate::pipe_trace::enabled() {
                                 let revision = shared.model.lock().map_or(0, |m| m.revision);
                                 crate::pipe_trace::event("frame", format!("{} rev={revision}", crate::pipe_trace::block(&block)));
