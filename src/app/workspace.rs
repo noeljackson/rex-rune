@@ -80,6 +80,7 @@ pub struct Workspace {
     zoom_notice: Option<u64>,
     pub drag: Option<DividerDrag>,
     pub(super) tab_drag: Option<super::desktop::TabDrag>,
+    pub starting_local_server: bool,
     pub(super) tab_press_suppressed: bool,
     pub(super) floating_drag: Option<super::floating::DragState>,
     /// Keys whose press went to a terminal; only their releases follow.
@@ -263,6 +264,7 @@ impl Workspace {
             zoom_notice: None,
             drag: None,
             tab_drag: None,
+            starting_local_server: false,
             tab_press_suppressed: false,
             floating_drag: None,
             forwarded: HashSet::new(),
@@ -851,6 +853,51 @@ impl Workspace {
 
     pub fn inform(&mut self, text: impl Into<String>) {
         self.push_notice(text.into(), false);
+    }
+
+    pub fn can_start_local_server(&self, host: usize) -> bool {
+        self.hosts.get(host).is_some_and(|state| {
+            !state.model.connected
+                && state.model.local_server_missing
+                && self.settings.hosts[host].endpoint
+                    == rex_linux::transport::default_local_endpoint()
+        })
+    }
+
+    fn start_local_server(&mut self, host: usize) {
+        if self.starting_local_server || !self.can_start_local_server(host) {
+            return;
+        }
+        self.starting_local_server = true;
+        #[cfg(not(test))]
+        {
+            let id = self.hosts[host].id;
+            let endpoint = self.settings.hosts[host].endpoint.clone();
+            let handle = self.handle.clone();
+            let spawned = std::thread::Builder::new()
+                .name("rex-local-start".into())
+                .spawn(move || {
+                    let result = super::rex_cli::start_local_server(&endpoint);
+                    handle.update(move |s, _| s.local_server_finished(id, result));
+                });
+            if let Err(error) = spawned {
+                self.local_server_finished(id, Err(error.to_string()));
+            }
+        }
+    }
+
+    pub(super) fn local_server_finished(&mut self, id: HostId, result: Result<(), String>) {
+        self.starting_local_server = false;
+        match result {
+            Ok(()) => {
+                if let Some(host) = self.host_index(id)
+                    && !self.hosts[host].model.connected
+                {
+                    self.send(host, HostCommand::Reconnect);
+                }
+            }
+            Err(error) => self.notify(format!("Couldn't start the local Rex server. {error}")),
+        }
     }
 
     /// Hand `uri` to the desktop's handler with `xdg-open`, off the UI thread. A failure
@@ -1551,6 +1598,7 @@ impl Workspace {
             }
             Intent::Retry => self.send(self.active, HostCommand::Reconnect),
             Intent::Command(command) => command.run(self, tx),
+            Intent::StartLocal(host) => self.start_local_server(host),
         }
     }
 

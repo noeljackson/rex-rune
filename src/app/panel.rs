@@ -23,6 +23,8 @@ pub enum Intent {
     SwitchHost(usize),
     MovePaneTo(String),
     RetryHost(usize),
+    /// Start the personal server on this machine once.
+    StartLocal(usize),
     /// Review an opt-in, one-time personal server start.
     StartSsh(usize),
     /// The default shell form for a host.

@@ -675,7 +675,35 @@ fn empty(s: &Workspace) -> El {
             Intent::NewSession,
         )
     };
-    let setup = if s.can_start_ssh(s.active) {
+    let setup = if s.can_start_local_server(s.active) {
+        if s.starting_local_server {
+            text("Starting Rex server…")
+                .font(ui(13.))
+                .color(rgb(muted()))
+        } else {
+            let host = s.active;
+            row()
+                .gap(4.)
+                .items_center()
+                .child(text("or").font(ui(13.)).color(rgb(muted())))
+                .child(
+                    row()
+                        .key("offer-local-start")
+                        .role("button")
+                        .label("Start a server")
+                        .radius(4.)
+                        .hover(white(0.08))
+                        .cursor(Cursor::Pointer)
+                        .focusable(true)
+                        .focus_ring(2., 2., rgb(accent()))
+                        .help("Start the Rex server on this machine")
+                        .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+                            s.perform(Intent::StartLocal(host), tx);
+                        })
+                        .child(text("start a server").font(ui(13.)).color(rgb(accent()))),
+                )
+        }
+    } else if s.can_start_ssh(s.active) {
         let host = s.active;
         pill(
             "offer-ssh-start",

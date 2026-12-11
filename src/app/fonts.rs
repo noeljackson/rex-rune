@@ -190,6 +190,33 @@ mod tests {
     }
 
     #[test]
+    fn installed_noto_symbol_font_fills_missing_terminal_glyphs() {
+        if resolve_family("Noto Sans Symbols 2").is_none()
+            && resolve_family("Noto Sans Symbols2").is_none()
+        {
+            return;
+        }
+        let fonts = load("IBM Plex Mono", &[]);
+        let mut system =
+            rune::text::TextSystem::new_with_paths(fonts.files, fonts.paths, fonts.families);
+        let style = rune::TextStyle::new(15., 400.).mono();
+        for symbol in ["✻", "⏵", "⌖"] {
+            let run = rune::text::Run::new(symbol);
+            let shaped = system.run_layout(&run, style, 1.);
+            let ids: Vec<_> = shaped
+                .layout
+                .lines()
+                .flat_map(|line| line.runs())
+                .flat_map(|run| run.visual_clusters())
+                .flat_map(|cluster| cluster.glyphs())
+                .map(|glyph| glyph.id)
+                .collect();
+            assert_eq!(ids.len(), 1, "expected one glyph for {symbol}");
+            assert_ne!(ids[0], 0, "missing glyph for {symbol}");
+        }
+    }
+
+    #[test]
     #[ignore = "requires fontconfig and a CJK font; exercised by the Nix package check"]
     fn fontconfig_cjk_fallback_has_real_glyphs_and_keeps_ascii_metrics() {
         let fonts = load("IBM Plex Mono", &[]);

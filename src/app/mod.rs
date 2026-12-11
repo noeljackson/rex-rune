@@ -27,6 +27,7 @@ mod panes;
 mod popups;
 mod remote;
 mod remote_workspace;
+mod rex_cli;
 mod settings_icons;
 mod settings_kit;
 mod settings_navigation;

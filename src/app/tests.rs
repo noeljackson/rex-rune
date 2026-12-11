@@ -5071,3 +5071,58 @@ fn the_switcher_names_its_highlighted_row_to_assistive_technology() {
         "moving the highlight moves the active descendant"
     );
 }
+
+#[test]
+fn missing_local_server_starts_only_from_the_link_and_reconnects() {
+    let mut ws = workspace();
+    ws.settings.hosts[0].endpoint = rex_linux::transport::default_local_endpoint();
+    ws.hosts[0].model.local_server_missing = true;
+    let id = ws.hosts[0].id;
+    let commands = capture_host(&mut ws, 0);
+    let mut rt = runtime(ws);
+
+    assert!(has(&rt, "offer-local-start"));
+    click(&mut rt, "empty-action");
+    assert!(!rt.state.starting_local_server);
+    assert!(matches!(commands.try_recv(), Ok(HostCommand::Reconnect)));
+    click(&mut rt, "offer-local-start");
+    assert!(rt.state.starting_local_server);
+    assert!(!has(&rt, "offer-local-start"));
+    assert!(commands.is_empty());
+
+    rt.update(|s, _| s.local_server_finished(id, Err("Install the Rex CLI.".into())));
+    assert!(!rt.state.starting_local_server);
+    assert!(
+        rt.state
+            .notices
+            .last()
+            .unwrap()
+            .text
+            .contains("Install the Rex CLI.")
+    );
+    assert!(commands.is_empty());
+    rt.update(|s, tx| s.perform(Intent::StartLocal(0), tx));
+    assert!(rt.state.starting_local_server);
+    rt.update(|s, _| s.local_server_finished(id, Ok(())));
+    assert!(!rt.state.starting_local_server);
+    assert!(matches!(commands.try_recv(), Ok(HostCommand::Reconnect)));
+    assert!(commands.is_empty());
+}
+
+#[test]
+fn local_start_requires_a_missing_default_socket() {
+    let mut ws = workspace();
+    ws.hosts[0].model.local_server_missing = true;
+    assert!(!ws.can_start_local_server(0), "custom socket");
+    ws.settings.hosts[0].endpoint = rex_linux::transport::default_local_endpoint();
+    ws.hosts[0].model.connected = true;
+    assert!(
+        !ws.can_start_local_server(0),
+        "connected without any sessions"
+    );
+    ws.hosts[0].model.connected = false;
+    ws.hosts[0].model.local_server_missing = false;
+    assert!(!ws.can_start_local_server(0), "another connection error");
+    ws.perform(Intent::StartLocal(0), &mut rune::Tx::default());
+    assert!(!ws.starting_local_server);
+}

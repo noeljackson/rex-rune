@@ -714,7 +714,18 @@ impl Workspace {
             Command::new("host.reconnect", G, "Reconnect host", Intent::Retry)
                 .keywords("retry connection"),
         ];
-        if self.can_start_ssh(host) {
+        if self.can_start_local_server(host) {
+            rows.push(
+                Command::new(
+                    "host.start_server",
+                    G,
+                    "Start a local server",
+                    Intent::StartLocal(host),
+                )
+                .detail(name.clone())
+                .enabled(!self.starting_local_server),
+            );
+        } else if self.can_start_ssh(host) {
             rows.push(
                 Command::new(
                     "host.start_server",

@@ -281,18 +281,6 @@ impl Default for Integrations {
     }
 }
 
-fn local_rex() -> Option<std::path::PathBuf> {
-    let directory = std::env::var_os("XDG_BIN_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(std::path::PathBuf::from)
-                .map(|home| home.join(".local/bin"))
-        })?;
-    let path = directory.join("rex");
-    path.is_file().then_some(path)
-}
-
 fn rex_output(program: &std::ffi::OsStr, args: &[String]) -> std::io::Result<std::process::Output> {
     std::process::Command::new(program)
         .args(args)
@@ -303,7 +291,7 @@ fn rex_output(program: &std::ffi::OsStr, args: &[String]) -> std::io::Result<std
 /// Run `rex` with `args` and return its standard output, or words for the user.
 fn run_rex(args: &[String]) -> Result<String, String> {
     let output = match rex_output(std::ffi::OsStr::new("rex"), args) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => match local_rex() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => match super::rex_cli::user_executable() {
             Some(path) => rex_output(path.as_os_str(), args),
             None => Err(error),
         },

@@ -192,6 +192,8 @@ pub struct HostModel {
     pub desktop_reply: Option<(String, bool)>,
     /// A successful SSH lookup found no default server; setup may be offered, never run.
     pub ssh_server_missing: bool,
+    /// The personal Unix socket on this machine is missing or refusing connections.
+    pub local_server_missing: bool,
     pub visible: bool,
     pub connected: bool,
     pub status: String,
@@ -1414,8 +1416,10 @@ async fn run_host(
     // An ssh:// host is reached through a forward of its Rex socket; every attempt opens a
     // fresh one, and its end is a disconnect like any other.
     let ssh = crate::ssh::Target::parse(&configured)?;
+    let personal_socket = configured == transport::default_local_endpoint();
     let mut tunnel: Option<crate::ssh::Tunnel> = None;
     loop {
+        let mut local_server_missing = false;
         let result: Result<bool> = async {
             let endpoint = match &ssh {
                 Some(target) => {
@@ -1427,7 +1431,16 @@ async fn run_host(
                 }
                 None => configured.clone(),
             };
-            let mut control = transport::control_with_label(&endpoint, token.as_deref(), &label).await?;
+            let control = transport::control_with_label(&endpoint, token.as_deref(), &label).await;
+            if personal_socket {
+                local_server_missing = control.as_ref().is_err_and(|error| {
+                    error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        use std::io::ErrorKind;
+                        matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)
+                    })
+                });
+            }
+            let mut control = control?;
             let identity = control.welcome().client.as_ref().context("Rex client identity")?;
             token = Some(identity.reconnect_token.clone());
             let wanted = preferred.clone().or_else(|| shared.model.lock().expect("host model").selected.clone());
@@ -1500,7 +1513,10 @@ async fn run_host(
             let queued: Vec<_> = control.drain_events().collect();
             for event in queued { handle_event(event, &mut control, shared, &mut workers, &mut state, keymap.as_deref()).await?; }
             state.prune(&shared.model.lock().expect("host model"));
-            shared.update(|m| m.ssh_server_missing = false);
+            shared.update(|m| {
+                m.ssh_server_missing = false;
+                m.local_server_missing = false;
+            });
             shared.status("Connected", true);
             reconcile(&endpoint, shared, &sender, &mut workers);
             for (block, worker) in &workers {
@@ -1638,6 +1654,7 @@ async fn run_host(
         }
         shared.update(|m| {
             m.performs.clear();
+            m.local_server_missing = local_server_missing;
             m.ssh_server_missing = result
                 .as_ref()
                 .err()
