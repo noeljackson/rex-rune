@@ -274,7 +274,7 @@ fn panes_section(s: &Workspace) -> String {
             host.0,
             short.to_owned(),
             format!(
-                "{age}, worker says {connected} ({status}), {rev} changes, {messages} messages, {bytes} bytes, {frames} frames built, {held} held ticks, {reconnects} reconnects",
+                "{age}, worker says {connected} ({status}), {rev} changes, {messages} messages, {bytes} bytes, {frames} frames built, {held} held ticks, {reconnects} reconnects, {echo} resumed for a missing echo, {quiet} resumed after silence",
                 connected = if connected { "live" } else { "not live" },
                 rev = revision,
                 messages = notes.messages,
@@ -282,6 +282,8 @@ fn panes_section(s: &Workspace) -> String {
                 frames = notes.frames,
                 held = notes.held_ticks,
                 reconnects = notes.reconnects,
+                echo = notes.echo_resyncs,
+                quiet = notes.quiet_resyncs,
             ),
         ));
     }

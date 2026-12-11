@@ -135,7 +135,41 @@ pub struct PaneNotes {
     pub held_ticks: u64,
     /// Times the worker restarted its data connection (a failure, or a reconnect asked for).
     pub reconnects: u64,
+    /// Times the worker resumed its stream because input went out and nothing came back.
+    pub echo_resyncs: u64,
+    /// Times the worker resumed its stream after a visible pane was quiet for a long while.
+    pub quiet_resyncs: u64,
 }
+
+/// When a pane's worker stops trusting a silent data connection and resumes it. The server
+/// sends nothing on an idle terminal and has no keepalive on data connections, so silence
+/// alone means nothing; these are the silences that should not happen. A resume continues
+/// from the last byte received, so a stream that was fine loses and repeats nothing.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StreamWatch {
+    /// Input went to the pane and no output followed for this long.
+    pub echo: Duration,
+    /// The pane is on screen and its stream has been silent this long.
+    pub quiet: Duration,
+    /// A pane that is not on screen still draws output this often, so a pane whose
+    /// visibility was never updated cannot keep an old frame.
+    pub hidden_frame: Duration,
+    /// How often the worker checks the above.
+    pub check: Duration,
+}
+impl StreamWatch {
+    pub const DEFAULT: Self = Self {
+        echo: Duration::from_secs(3),
+        quiet: Duration::from_secs(30),
+        hidden_frame: Duration::from_secs(1),
+        check: Duration::from_secs(1),
+    };
+}
+
+/// How long a pane's worker waits for its host to hand it a data ticket. The host answers
+/// from its own loop, which can be busy with a slow request; a wait past this is a stuck host
+/// as far as the pane is concerned, and the pane retries.
+const TICKET_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub struct Model {
@@ -1084,6 +1118,7 @@ fn reconcile(
                 sender.clone(),
                 data_commands,
                 pane,
+                StreamWatch::DEFAULT,
             ));
             workers.insert(
                 id.clone(),
@@ -2402,12 +2437,16 @@ async fn run_data(
     host: flume::Sender<HostCommand>,
     commands: flume::Receiver<DataCommand>,
     shared: PaneShared,
+    watch: StreamWatch,
 ) {
     let mut welcome: Option<wire::Welcome> = None;
     let mut stream: Option<TerminalStream> = None;
     let mut selection = None;
     let mut search = crate::terminal::search::Controller::default();
     let mut visible = true;
+    // Input counted so far. Kept across reconnects: a key typed while the stream reopens
+    // still expects its echo on the new stream.
+    let mut inputs = shared.model.lock().expect("terminal model").input_events;
     let mut renderer = match Renderer::new() {
         Ok(r) => r,
         Err(e) => {
@@ -2415,10 +2454,10 @@ async fn run_data(
             return;
         }
     };
-    if welcome.is_some() || stream.is_some() {
-        shared.note(|n| n.reconnects += 1);
-    }
     loop {
+        if welcome.is_some() || stream.is_some() {
+            shared.note(|n| n.reconnects += 1);
+        }
         let result: Result<bool> = async {
             let mut socket = None;
             if let (Some(previous), Some(state)) = (&welcome, &stream) {
@@ -2430,7 +2469,7 @@ async fn run_data(
                 }
             }
             if socket.is_none() {
-                let (next, fresh) = open_data(&endpoint, &session, &block, &host).await?;
+                let (next, fresh) = open_data(&endpoint, &session, &block, &host, TICKET_WAIT).await?;
                 selection = Some(crate::terminal::selection::Controller::new()?);
                 search.forget_terminal();
                 stream = Some(TerminalStream::new(fresh.nonce)); welcome = Some(fresh);
@@ -2444,10 +2483,20 @@ async fn run_data(
             let mut dirty = true;
             let mut tick = tokio::time::interval(Duration::from_millis(16));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut check = tokio::time::interval(watch.check);
+            check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut heard = Instant::now();
+            let mut drawn = Instant::now();
+            let mut awaiting_echo: Option<Instant> = None;
             loop {
+                // A pane on screen draws on the next tick; one that is not draws at most once
+                // per `hidden_frame`, so a stale visibility can delay a frame, never keep it.
+                let may_draw = visible || drawn.elapsed() >= watch.hidden_frame;
                 tokio::select! {
                     bytes = wire::next_binary(&mut socket) => {
                         let bytes = bytes?;
+                        heard = Instant::now();
+                        awaiting_echo = None;
                         shared.note(|n| { n.messages += 1; n.bytes += bytes.len() as u64; });
                         if let Err(error) = stream.feed(&bytes) { welcome = None; return Err(error); }
                         dirty = true;
@@ -2464,7 +2513,26 @@ async fn run_data(
                         Ok(DataCommand::Reconnect) => { shared.status("Reconnecting terminal…", false); return Ok(false); }
                         Ok(DataCommand::Stop) | Err(_) => return Ok(true),
                     },
-                    _ = tick.tick(), if visible && commands.is_empty() && (dirty || stream.terminal.as_ref().is_some_and(|t| selection.autoscrolling(t))) => {
+                    _ = check.tick() => {
+                        let now = Instant::now();
+                        let sent = shared.model.lock().expect("terminal model").input_events;
+                        if sent != inputs {
+                            inputs = sent;
+                            awaiting_echo.get_or_insert(now);
+                        }
+                        // Input with no echo is a pane someone is looking at, visible or not.
+                        if awaiting_echo.is_some_and(|since| now - since >= watch.echo) {
+                            shared.note(|n| n.echo_resyncs += 1);
+                            crate::pipe_trace::event("resync", format!("{} echo", crate::pipe_trace::block(&block)));
+                            return Ok(false);
+                        }
+                        if visible && now - heard >= watch.quiet {
+                            shared.note(|n| n.quiet_resyncs += 1);
+                            crate::pipe_trace::event("resync", format!("{} quiet", crate::pipe_trace::block(&block)));
+                            return Ok(false);
+                        }
+                    }
+                    _ = tick.tick(), if may_draw && commands.is_empty() && (dirty || stream.terminal.as_ref().is_some_and(|t| selection.autoscrolling(t))) => {
                         // Mid synchronized update: keep showing the last frame, check again next tick.
                         if stream.render_held(Instant::now())? { shared.note(|n| n.held_ticks += 1); continue; }
                         if let Some(terminal) = &mut stream.terminal {
@@ -2481,6 +2549,7 @@ async fn run_data(
                             };
                             let frame = Arc::new(frame);
                             let mut transitioned = false;
+                            drawn = Instant::now();
                             shared.note(|n| n.frames += 1);
                             if crate::pipe_trace::enabled() {
                                 let revision = shared.model.lock().map_or(0, |m| m.revision);
@@ -2523,6 +2592,7 @@ async fn open_data(
     session: &str,
     block: &str,
     host: &flume::Sender<HostCommand>,
+    ticket_wait: Duration,
 ) -> Result<(transport::Socket, wire::Welcome)> {
     loop {
         let (reply, ticket) = tokio::sync::oneshot::channel();
@@ -2532,7 +2602,10 @@ async fn open_data(
             reply,
         })
         .map_err(|_| anyhow::anyhow!("host worker stopped"))?;
-        let ticket = ticket.await?.map_err(anyhow::Error::msg)?;
+        let ticket = tokio::time::timeout(ticket_wait, ticket)
+            .await
+            .context("Rex host did not hand out a data ticket in time")??
+            .map_err(anyhow::Error::msg)?;
         let mut next = transport::socket(endpoint, "/api/data", wire::PROTOCOL).await?;
         match wire::handshake(&mut next, &ticket.token).await {
             Ok(welcome) => return Ok((next, welcome)),

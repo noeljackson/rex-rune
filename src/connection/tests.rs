@@ -335,7 +335,7 @@ async fn rejected_bundle_gets_fresh_ticket_and_new_socket() {
             );
         }
     });
-    let (_, welcome) = open_data(&endpoint, SESSION, "block", &sender)
+    let (_, welcome) = open_data(&endpoint, SESSION, "block", &sender, TICKET_WAIT)
         .await
         .unwrap();
     assert_eq!(welcome.nonce, 1);
@@ -1805,4 +1805,179 @@ async fn a_worker_gets_its_search_whatever_the_control_connection_is_doing() {
         Ok(DataCommand::SearchStep(false))
     ));
     assert!(received.try_recv().is_err());
+}
+
+/// A data server for one pane's worker: the first connection is a HELLO answered with a
+/// WELCOME and then silence (a stream the server has stopped feeding); each later one is
+/// reported as the first byte of its opening message (1 HELLO, 2 RESUME).
+async fn silent_data_server(listener: TcpListener, opened: flume::Sender<u8>) {
+    let mut held = Vec::new();
+    loop {
+        let mut ws = accept(&listener, wire::PROTOCOL).await;
+        let message = ws.next().await.unwrap().unwrap().into_data();
+        let _ = opened.send(message[0]);
+        let mut welcome = vec![0; 32];
+        welcome[0] = 0x81;
+        welcome[1..17].copy_from_slice(&[7; 16]);
+        welcome[24] = 1;
+        ws.send(Message::Binary(welcome.into())).await.unwrap();
+        held.push(ws);
+    }
+}
+
+/// Runs one pane worker against `silent_data_server` until `until` has seen what it waits
+/// for, answering its ticket requests. Returns the pane's model.
+async fn pane_worker(
+    watch: StreamWatch,
+    before: impl FnOnce(&flume::Sender<DataCommand>, &Arc<Mutex<Model>>),
+    until: impl AsyncFnOnce(flume::Receiver<u8>, Arc<Mutex<Model>>),
+) -> Arc<Mutex<Model>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (opened, openings) = flume::unbounded();
+    let server = tokio::spawn(silent_data_server(listener, opened));
+    let (host, tickets) = flume::unbounded();
+    let answer = tokio::spawn(async move {
+        while let Ok(command) = tickets.recv_async().await {
+            if let HostCommand::Ticket { reply, .. } = command {
+                let _ = reply.send(Ok(TerminalTicket {
+                    token: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+                    bundled: false,
+                }));
+            }
+        }
+    });
+    let model = Arc::new(Mutex::new(Model::default()));
+    let (wake, _woken) = flume::bounded(1);
+    let (host_wake, _host_woken) = flume::bounded(1);
+    let (commands, data_commands) = flume::unbounded();
+    before(&commands, &model);
+    let worker = run_data(
+        endpoint,
+        SESSION.into(),
+        "block".into(),
+        host,
+        data_commands,
+        PaneShared {
+            model: model.clone(),
+            wake,
+            host_wake,
+        },
+        watch,
+    );
+    tokio::select! {
+        _ = worker => panic!("the worker ended"),
+        _ = until(openings, model.clone()) => {}
+    }
+    server.abort();
+    answer.abort();
+    model
+}
+
+const QUICK: StreamWatch = StreamWatch {
+    echo: Duration::from_millis(300),
+    quiet: Duration::from_secs(3600),
+    hidden_frame: Duration::from_secs(1),
+    check: Duration::from_millis(50),
+};
+
+#[tokio::test]
+async fn input_without_an_echo_resumes_the_stream() {
+    // The freeze this guards: a pane's stream stops delivering while everything above it
+    // reads Live. Typing into it is the first thing anyone does, and must bring it back.
+    let model = pane_worker(
+        QUICK,
+        |_, _| {},
+        async |openings, model| {
+            assert_eq!(openings.recv_async().await.unwrap(), 1, "first a HELLO");
+            model.lock().unwrap().input_events += 1;
+            let next = tokio::time::timeout(Duration::from_secs(5), openings.recv_async())
+                .await
+                .expect("the worker resumed after the unanswered input")
+                .unwrap();
+            assert_eq!(next, 2, "a RESUME, which loses and repeats nothing");
+        },
+    )
+    .await;
+    assert_eq!(model.lock().unwrap().notes.echo_resyncs, 1);
+}
+
+#[tokio::test]
+async fn a_hidden_pane_still_resumes_when_typed_into() {
+    // Visibility is the field that can go stale; input proves someone is looking.
+    pane_worker(
+        QUICK,
+        |commands, _| commands.send(DataCommand::Visible(false)).unwrap(),
+        async |openings, model| {
+            assert_eq!(openings.recv_async().await.unwrap(), 1);
+            model.lock().unwrap().input_events += 1;
+            let next = tokio::time::timeout(Duration::from_secs(5), openings.recv_async())
+                .await
+                .expect("resumed")
+                .unwrap();
+            assert_eq!(next, 2);
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_visible_pane_silent_past_the_quiet_limit_resumes() {
+    let watch = StreamWatch {
+        quiet: Duration::from_millis(300),
+        ..QUICK
+    };
+    let model = pane_worker(
+        watch,
+        |_, _| {},
+        async |openings, _| {
+            assert_eq!(openings.recv_async().await.unwrap(), 1);
+            let next = tokio::time::timeout(Duration::from_secs(5), openings.recv_async())
+                .await
+                .expect("resumed")
+                .unwrap();
+            assert_eq!(next, 2);
+        },
+    )
+    .await;
+    assert_eq!(model.lock().unwrap().notes.quiet_resyncs, 1);
+}
+
+#[tokio::test]
+async fn a_hidden_idle_pane_keeps_its_stream() {
+    // No input and not on screen: silence is just an idle terminal.
+    let watch = StreamWatch {
+        quiet: Duration::from_millis(100),
+        ..QUICK
+    };
+    let model = pane_worker(
+        watch,
+        |commands, _| commands.send(DataCommand::Visible(false)).unwrap(),
+        async |openings, _| {
+            assert_eq!(openings.recv_async().await.unwrap(), 1);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(800), openings.recv_async())
+                    .await
+                    .is_err(),
+                "a hidden idle pane must not reconnect"
+            );
+        },
+    )
+    .await;
+    let notes = model.lock().unwrap().notes;
+    assert_eq!((notes.echo_resyncs, notes.quiet_resyncs), (0, 0));
+}
+
+#[tokio::test]
+async fn a_host_that_never_answers_a_ticket_does_not_hold_the_pane_forever() {
+    let (host, _tickets) = flume::unbounded();
+    let wait = Duration::from_millis(100);
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        open_data("http://127.0.0.1:1", SESSION, "block", &host, wait),
+    )
+    .await
+    .expect("open_data gave up on its own");
+    let error = format!("{:#}", result.err().expect("an error"));
+    assert!(error.contains("data ticket"), "{error}");
 }

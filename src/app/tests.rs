@@ -5133,7 +5133,11 @@ fn debug_info_names_each_pane_with_its_worker_counts() {
     // worker stopped making new ones. The report says so per pane, by a short block id only.
     let mut ws = workspace();
     let (sender, _commands) = flume::unbounded();
-    live_terminal(&mut ws, "block:01a261bb-6e0c-7075-8835-fb6a36a81ab1", &sender);
+    live_terminal(
+        &mut ws,
+        "block:01a261bb-6e0c-7075-8835-fb6a36a81ab1",
+        &sender,
+    );
     {
         let term = ws.terminals.values().next().unwrap();
         let mut m = term.connection.model.lock().unwrap();
@@ -5159,6 +5163,8 @@ fn debug_info_names_each_pane_with_its_worker_counts() {
         "900 bytes",
         "3 frames built",
         "1 reconnects",
+        "0 resumed for a missing echo",
+        "0 resumed after silence",
     ] {
         assert!(line.contains(fact), "{line:?} lacks {fact:?}");
     }
