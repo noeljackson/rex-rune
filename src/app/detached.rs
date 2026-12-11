@@ -25,12 +25,17 @@ pub(super) struct LocalOpening {
 }
 
 pub(crate) struct TabDrag {
-    target: TabTarget,
+    pub(in crate::app) target: TabTarget,
     host: HostId,
     epoch: u64,
     origin: (HostId, Option<String>, Option<String>),
-    sidebar: bool,
-    preview: bool,
+    pub(in crate::app) sidebar: bool,
+    pub(in crate::app) preview: bool,
+    /// What a sidebar drag means, decided once by its first movement. A tab strip drag is
+    /// always a tear-off.
+    pub(in crate::app) intent: crate::app::tab_drag::Intent,
+    /// The pointer's last position of the drag, in layout points.
+    pub(in crate::app) pointer: Option<(f32, f32)>,
 }
 
 pub(super) fn broadcast(shared: &Arc<Mutex<Desktop>>) {
@@ -443,13 +448,19 @@ impl Workspace {
     }
 
     fn drag_tab_from(&mut self, target: &TabTarget, gesture: &Drag, sidebar: bool, tx: &mut Tx) {
+        use crate::app::tab_drag::Intent;
         if gesture.phase == Phase::Down {
             self.tab_press_suppressed = false;
             self.cancel_tab_drag();
-            if tx.button() != PointerButton::Primary
-                || self.panel.is_some()
-                || !self.can_detach_tab(target)
-            {
+            if tx.button() != PointerButton::Primary || self.panel.is_some() {
+                return;
+            }
+            // A tab of the strip can only be torn off. A tab of the sidebar may also be
+            // reordered, which needs only its host's connection, so it starts a drag even
+            // where tearing off is not possible.
+            let detachable = self.can_detach_tab(target);
+            let reorderable = sidebar && self.hosts[target.host].model.connected;
+            if !detachable && !reorderable {
                 return;
             }
             self.tab_drag = Some(TabDrag {
@@ -459,21 +470,58 @@ impl Workspace {
                 origin: self.drag_origin(),
                 sidebar,
                 preview: false,
+                intent: if sidebar {
+                    Intent::Pending
+                } else {
+                    Intent::TearOff
+                },
+                pointer: None,
             });
         }
-        if gesture.dx.hypot(gesture.dy) / self.ui_scale() >= 16. {
+        let travel = gesture.dx.hypot(gesture.dy) / self.ui_scale();
+        if travel >= 16. {
             self.tab_press_suppressed = true;
         }
-        let Some(drag) = &self.tab_drag else {
+        // Read what the gesture needs as copies, so `self` is free to be changed below.
+        let Some(held) = self.tab_drag.as_ref() else {
             return;
         };
-        if !self.tab_drag_valid(drag) || gesture.cancelled() {
+        if !self.tab_drag_valid(held) || gesture.cancelled() {
             self.cancel_tab_drag();
             return;
         }
-        let moved = gesture.dx.hypot(gesture.dy) / self.ui_scale() >= 16.;
-        if gesture.phase == Phase::Move && moved && !drag.preview {
-            let heading = if drag.sidebar {
+        let (sidebar, intent, target) = (held.sidebar, held.intent, held.target.clone());
+        // A sidebar drag means one thing, decided once by the way the pointer first moved.
+        let intent = match intent {
+            Intent::Pending if sidebar => match Intent::of(gesture.dx, gesture.dy, self.ui_scale())
+            {
+                // Tearing off needs a window to tear off into. Without one the gesture ends
+                // here, rather than turning into a reorder the user did not ask for.
+                Some(Intent::TearOff) if !self.can_detach_tab(&target) => {
+                    self.cancel_tab_drag();
+                    return;
+                }
+                Some(decided) => {
+                    self.tab_drag.as_mut().unwrap().intent = decided;
+                    // The rows to drop on are read by the view; have it run for this one.
+                    tx.wake_after(std::time::Duration::ZERO);
+                    decided
+                }
+                None => Intent::Pending,
+            },
+            other => other,
+        };
+        // A reorder follows the pointer. The rows it drops on are read by the view, one frame
+        // after the move that needs them, so where it lands is worked out there, from this.
+        if sidebar && gesture.phase == Phase::Move {
+            let [x, y] = gesture.window_point().map(|v| v / self.ui_scale());
+            self.tab_drag.as_mut().unwrap().pointer = Some((x, y));
+        }
+        // Only a tear-off shows the preview: a tab being reordered stays a row.
+        let preview = intent == Intent::TearOff;
+        let shown = self.tab_drag.as_ref().is_some_and(|d| d.preview);
+        if gesture.phase == Phase::Move && preview && travel >= 16. && !shown {
+            let heading = if sidebar {
                 format!(
                     "sidebar-tab:{}:{}:{}",
                     target.host, target.session, target.window
@@ -483,23 +531,38 @@ impl Workspace {
             };
             // Capture terminal pixels only when this is the tab actually on screen.
             let content =
-                (self.current_tab_key() == self.detach_key(target)).then(|| "panes".to_owned());
+                (self.current_tab_key() == self.detach_key(&target)).then(|| "panes".to_owned());
             if let Some(native) = self.desktop.as_ref().and_then(|d| d.native.as_ref()) {
                 native.drag_preview(content, heading);
             }
             self.tab_drag.as_mut().unwrap().preview = true;
         }
         if gesture.phase == Phase::Up {
-            let drag = self.tab_drag.take().unwrap();
-            self.cancel_tab_drag();
             let [x, y] = gesture.window_point().map(|v| v / self.ui_scale());
             let [width, height] = self.viewport.map(|v| v / self.ui_scale());
+            // A reorder lands where it was dropped, and is over: it never tears off.
+            let reorder = matches!(
+                self.tab_drag,
+                Some(TabDrag {
+                    sidebar: true,
+                    intent: Intent::Reorder,
+                    ..
+                })
+            );
+            if reorder {
+                self.commit_reorder(x, y);
+            }
+            let drag = self.tab_drag.take().unwrap();
+            self.cancel_tab_drag();
+            if reorder {
+                return;
+            }
             let outside = if drag.sidebar {
                 x > self.sidebar.width() + 12. || x < -12. || y < -12. || y > height + 12.
             } else {
                 y > TOOLBAR + 12. || y < -12. || x < -12. || x > width + 12.
             };
-            if outside && moved {
+            if outside && travel >= 16. {
                 self.open_desktop_target(Some(drag.target), None, tx);
             }
         }

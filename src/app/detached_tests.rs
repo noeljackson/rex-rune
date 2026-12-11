@@ -558,3 +558,258 @@ fn sidebar_tearoff_captures_another_cached_session_without_switching_the_source(
     assert!(rt.state.navigation.pending.is_none());
     assert_eq!(rt.state.model().selected.as_deref(), Some("s"));
 }
+
+// ---- Dragging a tab in the sidebar: up and down reorders it; sideways tears it off ----
+
+/// The source workspace of `pair`, listing its session's three tabs `a`, `b`, `c` in the
+/// sidebar, in a runtime that has laid them out.
+fn sidebar_three() -> (
+    Runtime<Workspace>,
+    Arc<Mutex<Desktop>>,
+    flume::Receiver<HostCommand>,
+) {
+    let (mut source, _, shared, received) = pair();
+    let view = source.model().view().unwrap().clone();
+    let mut with_tabs = view.clone();
+    with_tabs.windows.clear();
+    for (id, label) in [("a", "alpha"), ("b", "beta"), ("c", "gamma")] {
+        let mut window = view.windows[0].clone();
+        window.window_id = Some(id.into());
+        window.label = Some(label.into());
+        with_tabs.windows.push(window);
+    }
+    with_tabs.active_window_id = Some("a".into());
+    let mut other = with_tabs.clone();
+    other.windows.truncate(1);
+    other.active_window_id = Some("a".into());
+    other.windows[0].window_id = Some("a".into());
+    source.hosts[0].model.views.insert("s".into(), with_tabs);
+    source.hosts[0].model = rex_linux::connection::HostModel {
+        views: source.hosts[0].model.views.clone(),
+        ..source.hosts[0].model.clone()
+    };
+    source.sidebar.set_open(true);
+    source.settings.vertical_tabs = true;
+    let mut rt = frame(source);
+    for _ in 0..8 {
+        rt.frame(1. / 60.);
+    }
+    (rt, shared, received)
+}
+
+/// Drag `key`'s row by `(dx, dy)` window points in steps, and release.
+fn drag_row(rt: &mut Runtime<Workspace>, key: &str, dx: f32, dy: f32) {
+    let [x, y, w, h] = rect(rt, key);
+    let (x, y) = (x + w / 2., y + h / 2.);
+    rt.pointer_down(x, y);
+    for step in 1..=6 {
+        rt.pointer_move(x + dx * step as f32 / 6., y + dy * step as f32 / 6.);
+        rt.frame(1. / 60.);
+    }
+    rt.pointer_up(x + dx, y + dy);
+    for _ in 0..4 {
+        rt.frame(1. / 60.);
+    }
+}
+
+/// The `session.move_window` requests sent: `(window, before)`, `None` for the end.
+fn moves(rx: &flume::Receiver<HostCommand>) -> Vec<(String, Option<String>)> {
+    rx.try_iter()
+        .filter_map(|command| match command {
+            HostCommand::Request { method, payload } if method == "session.move_window" => Some((
+                payload["window_id"].as_str().unwrap_or_default().to_owned(),
+                payload["before_window_id"].as_str().map(str::to_owned),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether a tab left for a window of its own: one is opening, or one has been detached.
+fn tore_off(rt: &Runtime<Workspace>, shared: &Arc<Mutex<Desktop>>) -> bool {
+    rt.state.desktop.as_ref().unwrap().local_opening.is_some()
+        || rt.state.desktop.as_ref().unwrap().pending.is_some()
+        || !shared.lock().unwrap().detached.is_empty()
+}
+
+#[test]
+fn dragging_a_sidebar_tab_straight_down_reorders_it_and_never_tears_it_off() {
+    let (mut rt, shared, rx) = sidebar_three();
+    let row = "sidebar-tab:0:s:a";
+    // Onto the top half of `c`'s row, which means before `c`.
+    let dy = rect(&rt, "sidebar-tab:0:s:c")[1] + 4. - rect(&rt, row)[1] - rect(&rt, row)[3] / 2.;
+    drag_row(&mut rt, row, 0., dy);
+    // Moved before the tab it was dropped on: a real move in the session's order.
+    assert_eq!(moves(&rx), vec![("a".to_owned(), Some("c".to_owned()))]);
+    assert!(
+        !tore_off(&rt, &shared),
+        "a vertical drag never tears the tab off"
+    );
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn dragging_a_sidebar_tab_straight_up_moves_it_before_an_earlier_tab() {
+    let (mut rt, shared, rx) = sidebar_three();
+    let row = "sidebar-tab:0:s:c";
+    // Onto the top half of `a`'s row, which means before `a`.
+    let dy = rect(&rt, "sidebar-tab:0:s:a")[1] + 4. - rect(&rt, row)[1] - rect(&rt, row)[3] / 2.;
+    drag_row(&mut rt, row, 0., dy);
+    assert_eq!(moves(&rx), vec![("c".to_owned(), Some("a".to_owned()))]);
+    assert!(!tore_off(&rt, &shared));
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn a_vertical_drag_shows_no_tear_off_preview_however_far_it_goes() {
+    let (mut rt, shared, _rx) = sidebar_three();
+    let [x, y, w, h] = rect(&rt, "sidebar-tab:0:s:a");
+    let (x, y) = (x + w / 2., y + h / 2.);
+    rt.pointer_down(x, y);
+    // Far further than a tear-off ever needed, straight down.
+    rt.pointer_move(x, y + 400.);
+    rt.frame(1. / 60.);
+    let drag = rt.state.tab_drag.as_ref().expect("the drag is held");
+    assert!(drag.sidebar);
+    assert_eq!(drag.intent, crate::app::tab_drag::Intent::Reorder);
+    assert!(
+        !drag.preview,
+        "a reorder never captures the tear-off preview"
+    );
+    rt.pointer_move(x, y + 1400.);
+    rt.frame(1. / 60.);
+    assert!(!rt.state.tab_drag.as_ref().unwrap().preview);
+    rt.pointer_up(x, y + 1400.);
+    rt.frame(1. / 60.);
+    assert!(
+        !tore_off(&rt, &shared),
+        "a long vertical drag still only reorders"
+    );
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn dragging_a_sidebar_tab_sideways_still_tears_it_off() {
+    let (mut rt, shared, rx) = sidebar_three();
+    // Out of the sidebar and into the pane area.
+    drag_row(&mut rt, "sidebar-tab:0:s:a", 900., 0.);
+    assert!(
+        tore_off(&rt, &shared),
+        "a sideways drag out of the sidebar tears the tab off"
+    );
+    assert!(moves(&rx).is_empty(), "a tear-off does not also reorder");
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn dropping_a_tab_on_its_own_row_reorders_nothing() {
+    let (mut rt, _shared, rx) = sidebar_three();
+    let [x, y, w, h] = rect(&rt, "sidebar-tab:0:s:b");
+    let (x, y) = (x + w / 2., y + h / 2.);
+    // Far enough up to be a reorder, then back onto its own row.
+    rt.pointer_down(x, y);
+    rt.pointer_move(x, y - 8.);
+    rt.frame(1. / 60.);
+    rt.pointer_move(x, y + 1.);
+    rt.frame(1. / 60.);
+    rt.pointer_up(x, y + 1.);
+    rt.frame(1. / 60.);
+    assert!(
+        moves(&rx).is_empty(),
+        "a tab dropped on its own row stays put"
+    );
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn a_click_on_a_sidebar_tab_selects_it_and_drags_nothing() {
+    let (mut rt, _shared, rx) = sidebar_three();
+    click(&mut rt, "sidebar-tab:0:s:b");
+    assert!(moves(&rx).is_empty());
+    assert!(rt.state.tab_drag.is_none());
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn a_reorder_shows_a_line_where_the_tab_will_land() {
+    let (mut rt, _shared, _rx) = sidebar_three();
+    let [x, y, w, h] = rect(&rt, "sidebar-tab:0:s:a");
+    let (x, y) = (x + w / 2., y + h / 2.);
+    rt.pointer_down(x, y);
+    // Not yet moved: no drag, so no line.
+    assert!(rect_opt(&rt, "sidebar-drop:0:s:b").is_none());
+    // Down onto the top half of `c`: the line is in front of `c`, and nowhere else.
+    let target = rect(&rt, "sidebar-tab:0:s:c")[1] + 4.;
+    rt.pointer_move(x, target);
+    rt.frame(1. / 60.);
+    assert!(
+        rect_opt(&rt, "sidebar-drop:0:s:c").is_some(),
+        "a line before c"
+    );
+    assert!(
+        rect_opt(&rt, "sidebar-drop:0:s:b").is_none(),
+        "and not before b"
+    );
+    assert!(
+        rect_opt(&rt, "sidebar-drop-end:0:s").is_none(),
+        "nor at the end"
+    );
+    // The dragged row is still there: the list does not reflow under the pointer.
+    assert!(rect_opt(&rt, "sidebar-tab:0:s:a").is_some());
+    rt.pointer_up(x, target);
+    rt.frame(1. / 60.);
+    // Released: the line is gone.
+    assert!(rect_opt(&rt, "sidebar-drop:0:s:c").is_none());
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn a_reorder_past_the_last_row_shows_the_line_at_the_end() {
+    let (mut rt, _shared, _rx) = sidebar_three();
+    let [x, y, w, h] = rect(&rt, "sidebar-tab:0:s:a");
+    let (x, y) = (x + w / 2., y + h / 2.);
+    rt.pointer_down(x, y);
+    // Below `c`'s row, still inside the sidebar.
+    let target = rect(&rt, "sidebar-tab:0:s:c")[1] + rect(&rt, "sidebar-tab:0:s:c")[3] + 20.;
+    rt.pointer_move(x, target);
+    rt.frame(1. / 60.);
+    assert!(
+        rect_opt(&rt, "sidebar-drop-end:0:s").is_some(),
+        "the line is at the end"
+    );
+    assert!(rect_opt(&rt, "sidebar-drop:0:s:c").is_none());
+    rt.pointer_up(x, target);
+    rt.frame(1. / 60.);
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn a_reorder_back_on_its_own_row_shows_no_line() {
+    let (mut rt, _shared, _rx) = sidebar_three();
+    let [x, y, w, h] = rect(&rt, "sidebar-tab:0:s:b");
+    let (x, y) = (x + w / 2., y + h / 2.);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x, y - 8.);
+    rt.frame(1. / 60.);
+    rt.pointer_move(x, y + 1.);
+    rt.frame(1. / 60.);
+    for key in [
+        "sidebar-drop:0:s:a",
+        "sidebar-drop:0:s:b",
+        "sidebar-drop:0:s:c",
+        "sidebar-drop-end:0:s",
+    ] {
+        assert!(rect_opt(&rt, key).is_none(), "no line at {key}");
+    }
+    rt.pointer_up(x, y + 1.);
+    rt.frame(1. / 60.);
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+/// Where the element keyed `key` is, if the view shows it.
+fn rect_opt(rt: &Runtime<Workspace>, key: &str) -> Option<[f32; 4]> {
+    rt.elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+        .map(|e| e.rect)
+}

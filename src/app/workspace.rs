@@ -84,7 +84,10 @@ pub struct Workspace {
     /// How many stalls the watchdog has seen this run; Copy debug info reports it.
     pub(super) stalls: u32,
     pub(super) tab_drag: Option<super::desktop::TabDrag>,
-    pub starting_local_server: bool,
+    /// Where the sidebar last laid out the rows of the session whose tab is being reordered,
+    /// in that session's tab order, in window points. Written by the sidebar view, read by the
+    /// drag; empty when no tab is being reordered.
+    pub(super) reorder_rows: std::cell::RefCell<Vec<[f32; 4]>>,
     pub(super) tab_press_suppressed: bool,
     pub(super) floating_drag: Option<super::floating::DragState>,
     /// Keys whose press went to a terminal; only their releases follow.
@@ -150,6 +153,7 @@ pub struct Workspace {
     pub outbox: Vec<Note>,
     pub integrations: super::integrations::Integrations,
     pub ssh_setup: super::ssh_setup::Setup,
+    pub starting_local_server: bool,
     /// The tailnet's machines, for Add host.
     pub discovery: super::discover::Discovery,
     /// The terminal theme this client declares, from Settings; none is Follow server.
@@ -270,7 +274,7 @@ impl Workspace {
             frame_watch: super::frame_watch::Watch::default(),
             stalls: 0,
             tab_drag: None,
-            starting_local_server: false,
+            reorder_rows: std::cell::RefCell::new(Vec::new()),
             tab_press_suppressed: false,
             floating_drag: None,
             forwarded: HashSet::new(),
@@ -320,6 +324,7 @@ impl Workspace {
             outbox: Vec::new(),
             integrations: Default::default(),
             ssh_setup: Default::default(),
+            starting_local_server: false,
             discovery: Default::default(),
             term_theme,
             theme_dirs,
@@ -1480,6 +1485,7 @@ impl Workspace {
                 self.open_panel(PanelKind::Hosts(query), &title, &[])
             }
             Intent::RetryHost(host) => self.send(host, HostCommand::Reconnect),
+            Intent::StartLocal(host) => self.start_local_server(host),
             Intent::ChooseTheme => {
                 self.themes = self.theme_dirs.list();
                 self.open_panel(PanelKind::Themes, "Terminal theme", &[("", "Filter themes…", "")]);
@@ -1620,7 +1626,6 @@ impl Workspace {
             }
             Intent::Retry => self.send(self.active, HostCommand::Reconnect),
             Intent::Command(command) => command.run(self, tx),
-            Intent::StartLocal(host) => self.start_local_server(host),
         }
     }
 

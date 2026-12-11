@@ -3981,6 +3981,61 @@ fn open_add_host(rt: &mut Runtime<Workspace>) {
 }
 
 #[test]
+fn missing_local_server_starts_only_from_the_link_and_reconnects() {
+    let mut ws = workspace();
+    ws.settings.hosts[0].endpoint = rex_linux::transport::default_local_endpoint();
+    ws.hosts[0].model.local_server_missing = true;
+    let id = ws.hosts[0].id;
+    let commands = capture_host(&mut ws, 0);
+    let mut rt = runtime(ws);
+
+    assert!(has(&rt, "offer-local-start"));
+    click(&mut rt, "empty-action");
+    assert!(!rt.state.starting_local_server);
+    assert!(matches!(commands.try_recv(), Ok(HostCommand::Reconnect)));
+    click(&mut rt, "offer-local-start");
+    assert!(rt.state.starting_local_server);
+    assert!(!has(&rt, "offer-local-start"));
+    assert!(commands.is_empty());
+
+    rt.update(|s, _| s.local_server_finished(id, Err("Install the Rex CLI.".into())));
+    assert!(!rt.state.starting_local_server);
+    assert!(
+        rt.state
+            .notices
+            .last()
+            .unwrap()
+            .text
+            .contains("Install the Rex CLI.")
+    );
+    assert!(commands.is_empty());
+    rt.update(|s, tx| s.perform(Intent::StartLocal(0), tx));
+    assert!(rt.state.starting_local_server);
+    rt.update(|s, _| s.local_server_finished(id, Ok(())));
+    assert!(!rt.state.starting_local_server);
+    assert!(matches!(commands.try_recv(), Ok(HostCommand::Reconnect)));
+    assert!(commands.is_empty());
+}
+
+#[test]
+fn local_start_requires_a_missing_default_socket() {
+    let mut ws = workspace();
+    ws.hosts[0].model.local_server_missing = true;
+    assert!(!ws.can_start_local_server(0), "custom socket");
+    ws.settings.hosts[0].endpoint = rex_linux::transport::default_local_endpoint();
+    ws.hosts[0].model.connected = true;
+    assert!(
+        !ws.can_start_local_server(0),
+        "connected without any sessions"
+    );
+    ws.hosts[0].model.connected = false;
+    ws.hosts[0].model.local_server_missing = false;
+    assert!(!ws.can_start_local_server(0), "another connection error");
+    ws.perform(Intent::StartLocal(0), &mut rune::Tx::default());
+    assert!(!ws.starting_local_server);
+}
+
+#[test]
 fn ssh_start_is_explicit_one_shot_and_defaults_to_not_now() {
     let mut ws = workspace();
     ws.settings.hosts[0].endpoint = "ssh://work-alias".into();
@@ -5073,84 +5128,6 @@ fn the_switcher_names_its_highlighted_row_to_assistive_technology() {
 }
 
 #[test]
-fn missing_local_server_starts_only_from_the_link_and_reconnects() {
-    let mut ws = workspace();
-    ws.settings.hosts[0].endpoint = rex_linux::transport::default_local_endpoint();
-    ws.hosts[0].model.local_server_missing = true;
-    let id = ws.hosts[0].id;
-    let commands = capture_host(&mut ws, 0);
-    let mut rt = runtime(ws);
-
-    assert!(has(&rt, "offer-local-start"));
-    click(&mut rt, "empty-action");
-    assert!(!rt.state.starting_local_server);
-    assert!(matches!(commands.try_recv(), Ok(HostCommand::Reconnect)));
-    click(&mut rt, "offer-local-start");
-    assert!(rt.state.starting_local_server);
-    assert!(!has(&rt, "offer-local-start"));
-    assert!(commands.is_empty());
-
-    rt.update(|s, _| s.local_server_finished(id, Err("Install the Rex CLI.".into())));
-    assert!(!rt.state.starting_local_server);
-    assert!(
-        rt.state
-            .notices
-            .last()
-            .unwrap()
-            .text
-            .contains("Install the Rex CLI.")
-    );
-    assert!(commands.is_empty());
-    rt.update(|s, tx| s.perform(Intent::StartLocal(0), tx));
-    assert!(rt.state.starting_local_server);
-    rt.update(|s, _| s.local_server_finished(id, Ok(())));
-    assert!(!rt.state.starting_local_server);
-    assert!(matches!(commands.try_recv(), Ok(HostCommand::Reconnect)));
-    assert!(commands.is_empty());
-}
-
-#[test]
-fn local_start_requires_a_missing_default_socket() {
-    let mut ws = workspace();
-    ws.hosts[0].model.local_server_missing = true;
-    assert!(!ws.can_start_local_server(0), "custom socket");
-    ws.settings.hosts[0].endpoint = rex_linux::transport::default_local_endpoint();
-    ws.hosts[0].model.connected = true;
-    assert!(
-        !ws.can_start_local_server(0),
-        "connected without any sessions"
-    );
-    ws.hosts[0].model.connected = false;
-    ws.hosts[0].model.local_server_missing = false;
-    assert!(!ws.can_start_local_server(0), "another connection error");
-    ws.perform(Intent::StartLocal(0), &mut rune::Tx::default());
-    assert!(!ws.starting_local_server);
-}
-
-/// Every field of every instance, as bits: what `Presented::same` compares byte for byte.
-/// `Instance` is `#[repr(C)]` plain data, so the fields are the buffer.
-fn instance_bits(rt: &Runtime<Workspace>) -> Vec<u64> {
-    fn quad(a: &[f32; 4]) -> [u64; 4] {
-        a.map(|v| v.to_bits() as u64)
-    }
-    rt.instances
-        .iter()
-        .flat_map(|i| {
-            quad(&i.rect)
-                .into_iter()
-                .chain(quad(&i.radii))
-                .chain(quad(&i.fill))
-                .chain(quad(&i.border))
-                .chain(quad(&i.params))
-                .chain(quad(&i.uv))
-                .chain(quad(&i.clip))
-                .chain(i.fade.iter().map(|v| *v as u64))
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
-#[test]
 fn debug_info_carries_the_window_frame_counts() {
     // The report a freeze leaves its reason in. Headless, no frame ever draws, so every count
     // is zero; what is pinned is that each one is named and present to be filled in.
@@ -5179,6 +5156,29 @@ fn debug_info_carries_the_window_frame_counts() {
     let frames = report.find("Window frames:").expect("the frames line");
     assert!(hosts < frames, "the frame counts follow the hosts");
     std::fs::remove_file(&ws.settings_path).ok();
+}
+
+/// Every field of every instance, as bits: what `Presented::same` compares byte for byte.
+/// `Instance` is `#[repr(C)]` plain data, so the fields are the buffer.
+fn instance_bits(rt: &Runtime<Workspace>) -> Vec<u64> {
+    fn quad(a: &[f32; 4]) -> [u64; 4] {
+        a.map(|v| v.to_bits() as u64)
+    }
+    rt.instances
+        .iter()
+        .flat_map(|i| {
+            quad(&i.rect)
+                .into_iter()
+                .chain(quad(&i.radii))
+                .chain(quad(&i.fill))
+                .chain(quad(&i.border))
+                .chain(quad(&i.params))
+                .chain(quad(&i.uv))
+                .chain(quad(&i.clip))
+                .chain(i.fade.iter().map(|v| *v as u64))
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// The freeze: output arrives, the terminal copies it, and the window keeps showing the old

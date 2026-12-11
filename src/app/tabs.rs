@@ -114,7 +114,7 @@ impl Workspace {
     }
 
     /// The target's place in its session's tab order and that order, or none once it closed.
-    fn tab_order(&self, target: &TabTarget) -> Option<(usize, Vec<String>)> {
+    pub(super) fn tab_order(&self, target: &TabTarget) -> Option<(usize, Vec<String>)> {
         let view = self
             .hosts
             .get(target.host)?
@@ -364,7 +364,7 @@ impl Workspace {
     }
 
     /// Every tab request names its own host and session, never the ones on screen.
-    fn tab_request(&mut self, target: &TabTarget, method: &str, mut payload: Value) {
+    pub(super) fn tab_request(&mut self, target: &TabTarget, method: &str, mut payload: Value) {
         payload["session_id"] = json!(target.session);
         self.send(
             target.host,

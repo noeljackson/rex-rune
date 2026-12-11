@@ -39,6 +39,7 @@ mod splits;
 mod sprites;
 mod ssh_setup;
 mod stats;
+mod tab_drag;
 mod tabs;
 mod term;
 mod theme;
