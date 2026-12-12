@@ -301,6 +301,7 @@ fn build_app(
         fonts: fonts.files,
         families: fonts.families,
         setup: Some(|s: &mut Workspace, wake| {
+            s.watch_ui_thread();
             let images = rune::ImageCache::new(wake);
             s.logo = Some(images.load(APP_ICON));
             s.images = Some(images);

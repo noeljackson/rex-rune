@@ -166,6 +166,9 @@ impl StreamWatch {
     };
 }
 
+#[cfg(debug_assertions)]
+static WEDGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 /// How long a pane's worker waits for its host to hand it a data ticket. The host answers
 /// from its own loop, which can be busy with a slow request; a wait past this is a stuck host
 /// as far as the pane is concerned, and the pane retries.
@@ -717,6 +720,9 @@ pub struct HostConnection {
     pub model: Arc<Mutex<HostModel>>,
     pub commands: flume::Sender<HostCommand>,
     pub wake: flume::Receiver<()>,
+    /// Stamped every second by a task on the worker's own executor: an old stamp means the
+    /// worker thread is stuck, whatever its connection is doing (`stall.rs`).
+    pub beat: crate::stall::Beat,
 }
 impl Drop for HostConnection {
     fn drop(&mut self) {
@@ -904,6 +910,8 @@ impl HostConnection {
         };
         let alive = HostThread(Arc::as_ptr(&model) as usize);
         running_hosts().push(alive.0);
+        let beat = crate::stall::Beat::default();
+        let beating = beat.clone();
         std::thread::Builder::new()
             .name("rex-host".into())
             .spawn(move || {
@@ -914,10 +922,16 @@ impl HostConnection {
                     .build()
                     .map_err(anyhow::Error::from)
                     .and_then(|runtime| {
-                        tokio::task::LocalSet::new().block_on(
-                            &runtime,
-                            run_host(endpoint, startup, receiver, sender, &shared),
-                        )
+                        tokio::task::LocalSet::new().block_on(&runtime, async {
+                            tokio::task::spawn_local(async move {
+                                let mut every = tokio::time::interval(Duration::from_secs(1));
+                                loop {
+                                    every.tick().await;
+                                    beating.beat();
+                                }
+                            });
+                            run_host(endpoint, startup, receiver, sender, &shared).await
+                        })
                     });
                 if let Err(error) = result {
                     shared.status(format!("{error:#}"), false);
@@ -928,6 +942,7 @@ impl HostConnection {
             model,
             commands,
             wake: notifications,
+            beat,
         }
     }
 }
@@ -1670,6 +1685,13 @@ async fn run_host(
                             continue;
                         }
                         if let HostCommand::PrefetchViews(sessions) = command { prefetch.set_eligible(sessions); continue; }
+                        // A debug build's lab hook: `REX_TEST_WEDGE_HOST` set, the first Identify
+                        // blocks this worker's thread for good, as a stuck call would.
+                        #[cfg(debug_assertions)]
+                        if matches!(command, HostCommand::Identify) && std::env::var_os("REX_TEST_WEDGE_HOST").is_some() && WEDGE.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                            crate::pipe_trace::event("wedge", "host worker blocked for the stall check");
+                            std::thread::sleep(Duration::from_secs(86_400));
+                        }
                         if let HostCommand::Identify = command {
                             server_reads.want();
                             server_reads.start(&mut control).await?;

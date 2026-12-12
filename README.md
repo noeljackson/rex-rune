@@ -663,6 +663,15 @@ block's one-slot wake was already held, which loses nothing), and `refresh` (the
 `new` or `same`). A healthy run alternates `frame` and `refresh ... new`; the log's silences
 say when the UI stopped copying, and what the last event before one was.
 
+**The client also watches itself.** The UI thread and each host worker stamp a heartbeat; if
+one stops for 20 seconds the client writes a report to `~/.local/state/rex-linux/stalls/` with
+the last pipeline events and every thread's stack (read with `gdb` when it is installed), and a
+stopped host worker is replaced so its panes reconnect. A pane whose stream goes silent where it
+shouldn't (input with no echo for 3 s, or on screen and silent for 30 s) resumes it. After a
+freeze, send the newest report there, whether or not the client recovered.
+`scripts/stall-check.py <debug rex-linux> <new dir>` checks this end to end on a private server
+and headless compositor, with a worker wedged on purpose (`REX_TEST_WEDGE_HOST`, debug builds).
+
 **When it is frozen, don't restart it.** Run the capture, which reads the running process
 without changing it and writes a file you can attach to a report:
 

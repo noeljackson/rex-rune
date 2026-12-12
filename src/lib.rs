@@ -19,6 +19,7 @@ pub mod links;
 pub mod pipe_trace;
 pub mod settings;
 pub mod ssh;
+pub mod stall;
 pub mod tailnet;
 pub mod terminal;
 pub mod terminal_theme;

@@ -832,6 +832,7 @@ fn capture_host(ws: &mut Workspace, index: usize) -> flume::Receiver<HostCommand
         model: Default::default(),
         commands,
         wake,
+        beat: Default::default(),
     };
     receiver
 }

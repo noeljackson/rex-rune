@@ -367,6 +367,27 @@ impl Workspace {
         this
     }
 
+    /// Watch the UI thread: a probe goes through `handle.update` every two seconds and stamps
+    /// a beat when the UI runs it. A UI thread stuck anywhere (in the GPU driver, on a lock)
+    /// leaves the beat to age, and the stall report records where it is.
+    pub(super) fn watch_ui_thread(&self) {
+        let beat = rex_linux::stall::Beat::default();
+        rex_linux::stall::watch("UI thread", &beat, None);
+        let handle = self.handle.clone();
+        let _ = std::thread::Builder::new()
+            .name("rex-ui-probe".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    let beat = beat.clone();
+                    handle.update_if(move |_, _| {
+                        beat.beat();
+                        false
+                    });
+                }
+            });
+    }
+
     pub(super) fn connect_host(&mut self, index: usize, explicit: bool) {
         let state = self.spawn_host(index, explicit);
         self.hosts.push(state);
@@ -419,6 +440,18 @@ impl Workspace {
                 }
             })
             .expect("host wake thread");
+        // A worker thread that stops running is replaced: its panes reconnect under a new
+        // worker, and the stall report records where the old one was stuck.
+        let stalled = self.handle.clone();
+        let beat = connection.beat.clone();
+        rex_linux::stall::watch(
+            format!("host worker {}", id.0),
+            &connection.beat,
+            Some(Box::new(move || {
+                let beat = beat.clone();
+                stalled.update(move |s, _| s.replace_stalled_host(id, &beat));
+            })),
+        );
         let model = connection.model.lock().expect("host model").clone();
         let state = HostState {
             consent_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
@@ -435,6 +468,23 @@ impl Workspace {
             ));
         }
         state
+    }
+
+    /// Replace host `id`'s worker after its thread stopped running (`stall.rs`). Nothing
+    /// happens if the host was removed, or its worker was already replaced, since.
+    pub(super) fn replace_stalled_host(&mut self, id: HostId, beat: &rex_linux::stall::Beat) {
+        let Some(index) = self.host_index(id) else {
+            return;
+        };
+        if !self.hosts[index].connection.beat.same(beat) {
+            return;
+        }
+        let state = self.spawn_host(index, false);
+        let old = std::mem::replace(&mut self.hosts[index], state);
+        // The stuck thread may never read its Shutdown; its sockets close with the process.
+        self.forget_host(old);
+        self.update_visibility();
+        self.inform("A connection stopped responding and was restarted.");
     }
 
     /// Forget a host's terminals and claims; dropping its `HostState` shuts its worker down.

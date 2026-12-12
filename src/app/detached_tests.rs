@@ -33,6 +33,7 @@ fn pair() -> (
             model: Arc::new(Mutex::new(model.clone())),
             commands,
             wake,
+            beat: Default::default(),
         };
         workspace.hosts[0].model = model.clone();
     }
