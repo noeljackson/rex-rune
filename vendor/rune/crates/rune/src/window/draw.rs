@@ -45,6 +45,8 @@ impl<S: 'static> Host<S> {
     pub(super) fn covered_frame(&mut self) {
         let Some(l) = self.win.as_mut() else { return };
         self.shared.frame_notes.count(FrameNote::SkippedCovered);
+        // A covered window asks for no drawable; a run of misses starts over when it shows.
+        l.missing_since = None;
         l.timer_frame.drawn();
         l.presented = None;
         l.stop_pacing();
@@ -194,8 +196,24 @@ impl<S: 'static> Host<S> {
                 return self.missed_frame(Missed::Unconfigured, built.is_some());
             }
             Err(_) if hidden => { l.first_frame.missed(); l.backoff_step(BackoffEvent::HiddenMissed { preparing: l.first_frame.deadline().is_some(), now: Instant::now() }); self.frame_reports.skipped(); return; }
-            Err(missed) => return self.missed_frame(missed, built.is_some()),
+            Err(missed) => {
+                // A shown window whose surface has given no drawable for `STUCK_SURFACE` is
+                // replaced on its next frame (`replace_lost_surface`), and that frame is soon.
+                let now = Instant::now();
+                let since = *l.missing_since.get_or_insert(now);
+                if now.duration_since(since) >= STUCK_SURFACE {
+                    eprintln!("rune: no drawable for {}s, replacing the window's surface", STUCK_SURFACE.as_secs());
+                    self.shared.frame_notes.count(FrameNote::SurfaceReplaced);
+                    l.surface_ok = false;
+                    l.missing_since = None;
+                    l.backoff_step(BackoffEvent::At(now + OCCLUDED_RETRY));
+                    self.frame_reports.skipped();
+                    return;
+                }
+                return self.missed_frame(missed, built.is_some());
+            }
         };
+        l.missing_since = None;
         if !hidden && !self.rt.live_visible() && { let size = l.window.inner_size(); size.width > 0 && size.height > 0 } {
             // Uncovered after a missed frame said it was occluded.
             self.rt.set_live_visible(true);

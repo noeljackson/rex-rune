@@ -234,6 +234,7 @@ impl<S: 'static> Host<S> {
             config,
             surface_ok: true,
             surface_retries: SurfaceRetries::default(),
+            missing_since: None,
             window,
             backoff: Backoff::default(),
             hidden_pace: HiddenPace::default(),
@@ -339,6 +340,9 @@ impl<S: 'static> Host<S> {
         w.surface = Some(surface);
         w.config = config;
         w.surface_ok = true;
+        w.missing_since = None;
+        #[cfg(debug_assertions)]
+        super::pacing::TEST_STUCK_OVER.store(true, std::sync::atomic::Ordering::Relaxed);
         w.alpha = alpha;
         #[cfg(target_os = "macos")]
         {

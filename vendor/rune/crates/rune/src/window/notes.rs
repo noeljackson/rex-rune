@@ -25,15 +25,18 @@ pub enum FrameNote {
     StaleCoverCleared,
     /// The compositor's frame callback was asked for again after one went unanswered.
     CallbackReset,
+    /// The surface gave no drawable for `STUCK_SURFACE` and was replaced.
+    SurfaceReplaced,
 }
 
 impl FrameNote {
-    pub const ALL: [FrameNote; 5] = [
+    pub const ALL: [FrameNote; 6] = [
         FrameNote::Drawn,
         FrameNote::SkippedCovered,
         FrameNote::Missed,
         FrameNote::StaleCoverCleared,
         FrameNote::CallbackReset,
+        FrameNote::SurfaceReplaced,
     ];
 
     /// The name a report prints, and what it counts.
@@ -44,6 +47,7 @@ impl FrameNote {
             FrameNote::Missed => "frames with no drawable",
             FrameNote::StaleCoverCleared => "stale suspensions cleared by a paint",
             FrameNote::CallbackReset => "frame callbacks reset",
+            FrameNote::SurfaceReplaced => "surfaces replaced after no drawable",
         }
     }
 }
@@ -52,7 +56,7 @@ impl FrameNote {
 /// (which reads from anywhere). Every counter is relaxed: they are a report, not a protocol.
 #[derive(Debug, Default)]
 pub struct FrameNotes {
-    counts: [AtomicU64; 5],
+    counts: [AtomicU64; 6],
     /// The last frame drawn, on the host's monotonic clock, so a reader can tell a window that
     /// rests from one that is stuck.
     last_drawn_ticks: AtomicU64,

@@ -107,3 +107,15 @@ maximized. The patch adds the following without changing existing behavior on ma
 Spike: `examples/chrome_spike.rs` and `scripts/chrome-spike-x11.py`.
 
 Drop this copy once upstream Rune has equivalent APIs.
+
+### A surface that stops giving drawables is replaced
+
+`window/draw.rs`, `window/win.rs` (`STUCK_SURFACE`, `Win::missing_since`), `window/create.rs`,
+`window/notes.rs` (`FrameNote::SurfaceReplaced`). After a display sleeps and wakes, NVIDIA under
+Hyprland can leave a window's Vulkan surface giving no drawable for good: every
+`get_current_texture` times out, the window keeps asking, and nothing reaches the screen until the
+app restarts. A shown window whose surface has given no drawable for 3 s now marks it lost
+(`surface_ok = false`), and the next frame replaces the surface and device through the existing
+`replace_lost_surface`, as a restart would. Debug builds take `RUNE_TEST_STUCK_SURFACE=<secs>` to
+make the first surface stuck from that many seconds after start, for the lab check
+(`scripts/stuck-surface-check.py`).

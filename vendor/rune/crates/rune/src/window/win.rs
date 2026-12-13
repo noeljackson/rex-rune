@@ -24,6 +24,12 @@ pub(super) struct SurfaceRetries {
     replacements: u8,
 }
 
+/// How long a shown window may go without a drawable before its surface is replaced. A
+/// surface can stop giving drawables for good while everything else about it reads healthy:
+/// after a display sleeps and wakes (NVIDIA on Wayland), each `get_current_texture` times out
+/// and the window never draws again. A new surface draws at once, as restarting the app did.
+pub(super) const STUCK_SURFACE: Duration = Duration::from_secs(3);
+
 /// Replacements in a row without a presented frame before the window gives up.
 pub(super) const SURFACE_TRIES: u8 = 3;
 /// The first wait between replacements; each one after waits a further `SURFACE_BACKOFF`.
@@ -72,6 +78,9 @@ pub(super) struct Win {
     /// How many times in a row a frame tried to replace that surface and device, and the wait
     /// between tries (`SurfaceRetries`).
     pub(super) surface_retries: SurfaceRetries,
+    /// When the current run of frames with no drawable began; `None` once a frame presents.
+    /// A run past `STUCK_SURFACE` replaces the surface (`Host::draw`).
+    pub(super) missing_since: Option<Instant>,
     pub(super) window: Arc<Window>,
     /// When to redraw after a frame that had no drawable, or the next frame of motion when no
     /// display link paces it (macOS) (`Backoff`).

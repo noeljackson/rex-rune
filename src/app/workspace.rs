@@ -443,7 +443,7 @@ impl Workspace {
         // A worker thread that stops running is replaced: its panes reconnect under a new
         // worker, and the stall report records where the old one was stuck.
         let stalled = self.handle.clone();
-        let beat = connection.beat.clone();
+        let beat = connection.beat.downgrade();
         rex_linux::stall::watch(
             format!("host worker {}", id.0),
             &connection.beat,
@@ -472,11 +472,11 @@ impl Workspace {
 
     /// Replace host `id`'s worker after its thread stopped running (`stall.rs`). Nothing
     /// happens if the host was removed, or its worker was already replaced, since.
-    pub(super) fn replace_stalled_host(&mut self, id: HostId, beat: &rex_linux::stall::Beat) {
+    pub(super) fn replace_stalled_host(&mut self, id: HostId, beat: &rex_linux::stall::WeakBeat) {
         let Some(index) = self.host_index(id) else {
             return;
         };
-        if !self.hosts[index].connection.beat.same(beat) {
+        if !beat.is(&self.hosts[index].connection.beat) {
             return;
         }
         let state = self.spawn_host(index, false);

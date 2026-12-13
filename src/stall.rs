@@ -55,6 +55,21 @@ impl Beat {
     fn weak(&self) -> Weak<AtomicU64> {
         Arc::downgrade(&self.0)
     }
+    /// A handle that doesn't keep the beat watched: a recovery closure holds one of these, so
+    /// a thread that ended normally (its owner dropped every `Beat`) is never reported.
+    pub fn downgrade(&self) -> WeakBeat {
+        WeakBeat(self.weak())
+    }
+}
+
+/// A `Beat` that doesn't keep itself watched (`Beat::downgrade`).
+#[derive(Clone, Debug)]
+pub struct WeakBeat(Weak<AtomicU64>);
+impl WeakBeat {
+    /// Whether `beat` is the one this was made from.
+    pub fn is(&self, beat: &Beat) -> bool {
+        self.0.as_ptr() == Arc::as_ptr(&beat.0)
+    }
 }
 
 type Recover = Box<dyn Fn() + Send + Sync>;
@@ -266,6 +281,30 @@ mod tests {
         assert!(beat.age() < Duration::from_secs(1));
         assert!(beat.same(&beat.clone()));
         assert!(!beat.same(&Beat::default()));
+        assert!(beat.downgrade().is(&beat) && !beat.downgrade().is(&Beat::default()));
+    }
+
+    #[test]
+    fn a_dropped_beat_is_not_reported() {
+        // A host worker that was replaced or removed drops its beat; its watch entry must go
+        // with it, not age into a stall report. The recovery closure holds a weak handle.
+        let beat = Beat::default();
+        let weak = beat.downgrade();
+        watch(
+            "dropped-beat-test",
+            &beat,
+            Some(Box::new(move || {
+                let _ = &weak;
+            })),
+        );
+        drop(beat);
+        let list = watched().lock().unwrap();
+        let entry = list.iter().find(|w| w.name == "dropped-beat-test").unwrap();
+        assert_eq!(
+            entry.beat.strong_count(),
+            0,
+            "nothing keeps a dropped beat alive"
+        );
     }
 
     #[test]
