@@ -156,3 +156,14 @@ something else made the compositor draw. On Wayland a shown window whose last pr
 hasn't answered (`Window::frame_callback_pending`, vendored winit) for 2 s now replaces its surface
 on the same device, once; again only after an answered frame, input or focus, or a minute, so a
 window on a hidden workspace (never answered, correctly) doesn't churn.
+
+### Mailbox presentation on Linux
+
+`window.rs` (`present_mode`). Under FIFO, a present on NVIDIA/Wayland while the display is off
+waits inside the driver for the compositor (the UI thread sat in `vkQueuePresentKHR` ->
+`wl_display_dispatch_queue` for 20 s and more), and the window often stayed frozen after the
+display woke: 4 of 6 runs of a 45 s display-off in Rex Linux's lab
+(`scripts/stuck-surface-check.py <app> <dir> 45`), against 0 of 6 with mailbox. Mailbox replaces a
+waiting frame instead of queueing behind it, and frames are still paced by Wayland frame callbacks,
+so the frame rate is unchanged (`scripts/perf-bench.py`). Linux takes mailbox when the driver offers
+it and otherwise keeps `AutoVsync`; `RUNE_PRESENT_MODE=fifo|mailbox|immediate|auto` overrides it.
