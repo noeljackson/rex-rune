@@ -79,7 +79,15 @@ pub struct Workspace {
     next_notice: u64,
     zoom_notice: Option<u64>,
     pub drag: Option<DividerDrag>,
+    /// Notices a window that stopped drawing while on screen (`frame_watch`).
+    frame_watch: super::frame_watch::Watch,
+    /// How many stalls the watchdog has seen this run; Copy debug info reports it.
+    pub(super) stalls: u32,
     pub(super) tab_drag: Option<super::desktop::TabDrag>,
+    /// Where the sidebar last laid out the rows of the session whose tab is being reordered,
+    /// in that session's tab order, in window points. Written by the sidebar view, read by the
+    /// drag; empty when no tab is being reordered.
+    pub(super) reorder_rows: std::cell::RefCell<Vec<[f32; 4]>>,
     pub(super) tab_press_suppressed: bool,
     pub(super) floating_drag: Option<super::floating::DragState>,
     /// Keys whose press went to a terminal; only their releases follow.
@@ -145,6 +153,7 @@ pub struct Workspace {
     pub outbox: Vec<Note>,
     pub integrations: super::integrations::Integrations,
     pub ssh_setup: super::ssh_setup::Setup,
+    pub starting_local_server: bool,
     /// The tailnet's machines, for Add host.
     pub discovery: super::discover::Discovery,
     /// The terminal theme this client declares, from Settings; none is Follow server.
@@ -262,7 +271,10 @@ impl Workspace {
             next_notice: 0,
             zoom_notice: None,
             drag: None,
+            frame_watch: super::frame_watch::Watch::default(),
+            stalls: 0,
             tab_drag: None,
+            reorder_rows: std::cell::RefCell::new(Vec::new()),
             tab_press_suppressed: false,
             floating_drag: None,
             forwarded: HashSet::new(),
@@ -312,6 +324,7 @@ impl Workspace {
             outbox: Vec::new(),
             integrations: Default::default(),
             ssh_setup: Default::default(),
+            starting_local_server: false,
             discovery: Default::default(),
             term_theme,
             theme_dirs,
@@ -352,6 +365,27 @@ impl Workspace {
             this.connect_host(index, explicit);
         }
         this
+    }
+
+    /// Watch the UI thread: a probe goes through `handle.update` every two seconds and stamps
+    /// a beat when the UI runs it. A UI thread stuck anywhere (in the GPU driver, on a lock)
+    /// leaves the beat to age, and the stall report records where it is.
+    pub(super) fn watch_ui_thread(&self) {
+        let beat = rex_linux::stall::Beat::default();
+        rex_linux::stall::watch("UI thread", &beat, None);
+        let handle = self.handle.clone();
+        let _ = std::thread::Builder::new()
+            .name("rex-ui-probe".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    let beat = beat.clone();
+                    handle.update_if(move |_, _| {
+                        beat.beat();
+                        false
+                    });
+                }
+            });
     }
 
     pub(super) fn connect_host(&mut self, index: usize, explicit: bool) {
@@ -406,6 +440,18 @@ impl Workspace {
                 }
             })
             .expect("host wake thread");
+        // A worker thread that stops running is replaced: its panes reconnect under a new
+        // worker, and the stall report records where the old one was stuck.
+        let stalled = self.handle.clone();
+        let beat = connection.beat.downgrade();
+        rex_linux::stall::watch(
+            format!("host worker {}", id.0),
+            &connection.beat,
+            Some(Box::new(move || {
+                let beat = beat.clone();
+                stalled.update(move |s, _| s.replace_stalled_host(id, &beat));
+            })),
+        );
         let model = connection.model.lock().expect("host model").clone();
         let state = HostState {
             consent_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
@@ -422,6 +468,23 @@ impl Workspace {
             ));
         }
         state
+    }
+
+    /// Replace host `id`'s worker after its thread stopped running (`stall.rs`). Nothing
+    /// happens if the host was removed, or its worker was already replaced, since.
+    pub(super) fn replace_stalled_host(&mut self, id: HostId, beat: &rex_linux::stall::WeakBeat) {
+        let Some(index) = self.host_index(id) else {
+            return;
+        };
+        if !beat.is(&self.hosts[index].connection.beat) {
+            return;
+        }
+        let state = self.spawn_host(index, false);
+        let old = std::mem::replace(&mut self.hosts[index], state);
+        // The stuck thread may never read its Shutdown; its sockets close with the process.
+        self.forget_host(old);
+        self.update_visibility();
+        self.inform("A connection stopped responding and was restarted.");
     }
 
     /// Forget a host's terminals and claims; dropping its `HostState` shuts its worker down.
@@ -851,6 +914,67 @@ impl Workspace {
 
     pub fn inform(&mut self, text: impl Into<String>) {
         self.push_notice(text.into(), false);
+    }
+
+    /// Notices a window that stopped drawing while on screen. Runs from `poll`, so it only
+    /// notices a stall the event loop survives: a UI thread held in the driver never gets here,
+    /// and the frame counts in Copy debug info are the record for that. Says nothing at the
+    /// time: a stall is intermittent, redraws on the next workspace switch, and a notice for it
+    /// is noise. It is counted, and Copy debug info reports it.
+    pub(super) fn poll_frame_watch(&mut self, now: std::time::Instant) -> bool {
+        let notes = self.handle.frame_notes();
+        // `window_focused` is not it: an unfocused window is still on screen. The window is on
+        // screen when Rune is running this poll at all and the last layout gave it an area.
+        let on_screen = self.area[2] > 0. && self.area[3] > 0.;
+        if self.frame_watch.poll(&notes, on_screen, now) == super::frame_watch::Verdict::Stalled {
+            self.stalls += 1;
+        }
+        false
+    }
+
+    pub fn can_start_local_server(&self, host: usize) -> bool {
+        self.hosts.get(host).is_some_and(|state| {
+            !state.model.connected
+                && state.model.local_server_missing
+                && self.settings.hosts[host].endpoint
+                    == rex_linux::transport::default_local_endpoint()
+        })
+    }
+
+    fn start_local_server(&mut self, host: usize) {
+        if self.starting_local_server || !self.can_start_local_server(host) {
+            return;
+        }
+        self.starting_local_server = true;
+        #[cfg(not(test))]
+        {
+            let id = self.hosts[host].id;
+            let endpoint = self.settings.hosts[host].endpoint.clone();
+            let handle = self.handle.clone();
+            let spawned = std::thread::Builder::new()
+                .name("rex-local-start".into())
+                .spawn(move || {
+                    let result = super::rex_cli::start_local_server(&endpoint);
+                    handle.update(move |s, _| s.local_server_finished(id, result));
+                });
+            if let Err(error) = spawned {
+                self.local_server_finished(id, Err(error.to_string()));
+            }
+        }
+    }
+
+    pub(super) fn local_server_finished(&mut self, id: HostId, result: Result<(), String>) {
+        self.starting_local_server = false;
+        match result {
+            Ok(()) => {
+                if let Some(host) = self.host_index(id)
+                    && !self.hosts[host].model.connected
+                {
+                    self.send(host, HostCommand::Reconnect);
+                }
+            }
+            Err(error) => self.notify(format!("Couldn't start the local Rex server. {error}")),
+        }
     }
 
     /// Hand `uri` to the desktop's handler with `xdg-open`, off the UI thread. A failure
@@ -1411,6 +1535,7 @@ impl Workspace {
                 self.open_panel(PanelKind::Hosts(query), &title, &[])
             }
             Intent::RetryHost(host) => self.send(host, HostCommand::Reconnect),
+            Intent::StartLocal(host) => self.start_local_server(host),
             Intent::ChooseTheme => {
                 self.themes = self.theme_dirs.list();
                 self.open_panel(PanelKind::Themes, "Terminal theme", &[("", "Filter themes…", "")]);

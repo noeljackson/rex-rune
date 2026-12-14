@@ -20,7 +20,7 @@ It is written in Rust on [Rune](https://github.com/anomalyco/rune) (wgpu/winit, 
 - Multiple saved hosts, each with its sessions; session windows are tabs and splits follow the server's layout.
 - Unix-socket, HTTPS/WSS and SSH endpoints. Add host lists the machines on your tailnet: a server that answers shows its reachable endpoint and, on API 12, a review of its listener addresses and access rules before connecting. Other machines take an SSH user name and are reached by forwarding their Rex socket over SSH (Tailscale SSH needs no keys).
 - Independent desktop windows: **New desktop window**, **Move tab to new desktop window**, **Toggle fullscreen** and **Close desktop window** in Commands. Full workspace windows have their own navigation, input, search and dialogs; detached terminal windows stay on their captured tab, and its own CLI target (`<client-label>/window-2`, and so on; the first keeps the configured label). Settings are shared. Closing a window preserves server programs; the last window closes the app. Opening another window creates a view of existing terminals. Additional windows are not restored on restart. See [window ownership and targeting](docs/compatibility/desktop-windows.md).
-- A toolbar with session identity, tabs, commands and the window's own controls. A tab with one pane draws it edge to edge; splits are rounded pane cards. Tabs close from their right-click menu, a middle-click or `Ctrl Shift W`, always behind a confirmation; the same menu renames a tab, mutes it, moves it left or right in its session's order and closes the other tabs. Host-grouped session navigation opens on demand, with an optional sidebar (Ctrl Shift B) that opens at launch as it was left. Tabs can sit in the toolbar or, while the sidebar is open, under each session in the sidebar.
+- A toolbar with session identity, tabs, commands and the window's own controls. A tab with one pane draws it edge to edge; splits are rounded pane cards. Tabs close from their right-click menu, a middle-click or `Ctrl Shift W`, always behind a confirmation; the same menu renames a tab, mutes it, moves it left or right in its session's order and closes the other tabs. With tabs in the sidebar, dragging a tab up or down reorders it in its session (the server's order, so every client sees it), with a line showing where it will land; dragging it sideways out of the sidebar moves it to its own window. A tab can't be dragged into another session: the server's API moves a window only within its session.. Host-grouped session navigation opens on demand, with an optional sidebar (Ctrl Shift B) that opens at launch as it was left. Tabs can sit in the toolbar or, while the sidebar is open, under each session in the sidebar.
 - Searchable session switcher (`Ctrl K`) and command palette (`Ctrl Shift P`). Commands lists every command under Session, Tab, Pane, Host, View and App headings that name what is on screen, about twenty rows at a time, each with its current shortcut; typing searches commands, sessions and the current session's tabs as one list. Among them: Next and Previous session, Refresh sessions, Close session…, the pane menu's rows for the focused pane (Copy selection, Paste, Select all, the splits, Copy pane ID, Clear terminal, Reset terminal), Find next and Find previous, Collapse other hosts, Change terminal theme… and Change interface theme…, compact or comfortable panes, Reveal pane headers, tabs in the sidebar or toolbar, interface zoom and terminal font size, About Rex Linux, Copy version info, Copy debug info, **Report an issue** and **Rex help**, which opens this guide for the installed version in your browser. The rows that end something (Close…, Remove…) come last in their group, in red. A host's own actions (those its Rex configuration defines with `rex.action`, and its block types' titled actions) are listed under Server actions when they need no arguments.
 - Splits on any side of a pane (right, left, down, up) or along its longer side (best fit), and focus that moves by direction or cycles through a tab's panes.
 - A window title of `<tab> - <session> · <host>`, so a task switcher can tell windows apart.
@@ -42,7 +42,7 @@ It is written in Rust on [Rune](https://github.com/anomalyco/rune) (wgpu/winit, 
 - Borderless window with its own close button, edge resizing and drag region. There are no minimize or maximize buttons; double-clicking the drag region maximizes, and the window manager handles the rest.
 - Keys are sent by physical position (Ghostty key names), so non-US layouts work.
 
-**Attachment-only by default.** Attaching and reconnecting never start, stop, replace or reconfigure a Rex server and do not need a `rex` executable. A missing default server on an SSH host offers a separately confirmed, one-time **Start personal server…** action (see [SSH setup](#ssh-setup)); it never enables automatic starts on future connections. Settings → Integrations runs local `rex skill` with `--autostart=false`. Both explicit CLI features search `PATH`, then `$XDG_BIN_HOME` or `~/.local/bin` for desktop launches. An unavailable server is shown as disconnected and retried. Closing the client leaves server programs running.
+**Attachment-only by default.** Attaching and reconnecting never start, stop, replace or reconfigure a Rex server and do not need a `rex` executable. If the personal socket on this machine is missing or refuses the connection, **start a server** below **Retry connection** runs the installed `rex server start` once and reconnects. Use **New session** to create a session after connecting. A missing default server on an SSH host offers a separately confirmed, one-time **Start personal server…** action (see [SSH setup](#ssh-setup)). Settings → Integrations runs local `rex skill` with `--autostart=false`. These CLI features search `PATH`, then `$XDG_BIN_HOME` or `~/.local/bin` for desktop launches. Closing the client leaves server programs running.
 
 ## Install a binary release
 
@@ -641,6 +641,52 @@ The `scripts/` directory holds integration checks; each script's docstring lists
 - `demo-record.py`: records a demo video of the app on a private headless compositor (uses the `tools/vptr` virtual-pointer helper).
 
 See [AGENTS.md](AGENTS.md) for the code layout and contributor conventions, and [DESIGN.md](DESIGN.md) / [PRODUCT.md](PRODUCT.md) for the design system and product intent.
+
+### Freezes
+
+The window can stop changing while everything else about it reads healthy: the process
+alive, the server attached, the UI thread awake. Four distinct causes have had that one look
+(each a compositor or driver edge case the window layer now handles, see
+[Vendored dependencies](#vendored-dependencies)), so a freeze is diagnosed from evidence rather
+than guessed at. Two tools record it.
+
+**Start the client with the pipeline trace** when you expect one. It is off by default and costs
+nothing when off.
+
+```sh
+REX_TRACE_PIPE=1 ~/.local/bin/rex-linux 2>~/rex-pipe.log
+```
+
+Each line is one step by which terminal output becomes a frame the UI holds: `frame` (the host
+worker stored a frame for a block), `wake` (it asked the UI to refresh it; `wake!full` when the
+block's one-slot wake was already held, which loses nothing), and `refresh` (the UI copied it,
+`new` or `same`). A healthy run alternates `frame` and `refresh ... new`; the log's silences
+say when the UI stopped copying, and what the last event before one was.
+
+**The client also watches itself.** The UI thread and each host worker stamp a heartbeat; if
+one stops for 20 seconds the client writes a report to `~/.local/state/rex-linux/stalls/` with
+the last pipeline events and every thread's stack (read with `gdb` when it is installed), and a
+stopped host worker is replaced so its panes reconnect. A pane whose stream goes silent where it
+shouldn't (input with no echo for 3 s, or on screen and silent for 30 s) resumes it. After a
+freeze, send the newest report there, whether or not the client recovered.
+`scripts/stall-check.py <debug rex-linux> <new dir>` checks this end to end on a private server
+and headless compositor, with a worker wedged on purpose (`REX_TEST_WEDGE_HOST`, debug builds).
+
+**When it is frozen, don't restart it.** Run the capture, which reads the running process
+without changing it and writes a file you can attach to a report:
+
+```sh
+scripts/capture-freeze.sh --trace
+```
+
+It records which binary is running (a replaced file still running is the first thing to rule
+out), whether the UI thread is running, asleep or held in the GPU driver, whether the window is
+on a visible workspace, and Rune's own decision state: whether it says the window is covered,
+whether a frame is owed and what the last paint did. `dirty: true` with the window visible is
+a frame owed and not drawn. The frame counters at the end (drawn, skipped as covered, no
+drawable, stale suspensions cleared, frame callbacks reset) are also in **Copy debug info**
+(Commands), together with how many stalls the client noticed on its own, so a report carries
+them even without the capture. The summary the script prints ends with how to read each case.
 
 ## Vendored dependencies
 

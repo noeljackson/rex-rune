@@ -221,6 +221,10 @@ impl<S: 'static> Host<S> {
             pacing.update_display(&w.window);
         }
         if matches!(&event, WindowEvent::ScaleFactorChanged { .. }) { self.apply_placement(event_loop); }
+        // Someone is at the screen: a surface that stayed stuck after a replacement may be
+        // replaced again (`StuckSurface`). A sleeping display gets none of these.
+        if matches!(&event, WindowEvent::Focused(true) | WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::CursorEntered { .. })
+            && let Some(w) = &mut self.win { w.stuck.ready(); }
         match event {
             WindowEvent::Focused(focused) => {
                 if !focused && let Some(w) = &mut self.win { w.clear_drag_preview(); }
@@ -598,6 +602,13 @@ impl<S: 'static> Host<S> {
     /// The system's paint (`RedrawRequested`), or one the loop runs for a window whose paint
     /// the system keeps putting off (`Redraw`).
     pub(super) fn paint(&mut self, event_loop: &ActiveEventLoop) {
+        // The system asked for a paint, so the surface is on screen: a suspension the compositor
+        // never lifted is stale (`paint_refutes`), and this paint is its resume. Without this
+        // the window waits for a resume that never comes and never draws again.
+        if self.life.suspended_only() {
+            self.shared.frame_notes.count(FrameNote::StaleCoverCleared);
+            self.set_cover(Cover::System, false);
+        }
         // The frame a due timer asked for drew, or ran covered in `draw`.
         if let Some(l) = &mut self.win { l.timer_frame.drawn(); }
         // AppKit paints off its own display link; elsewhere a paint holds what it asks for.

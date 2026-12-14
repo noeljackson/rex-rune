@@ -37,3 +37,36 @@ fn a_hidden_window_closes_alike_whether_or_not_it_kept_its_window() {
     assert!(!Life::Unopened.closes(false, false), "nothing to close");
     assert!(Life::Unopened.closes(false, true) && !Life::Unopened.closes(true, true));
 }
+
+/// A compositor's suspension, and nothing of ours, is what a paint request refutes: a suspended
+/// toplevel is never asked to paint, so being asked means the surface is on screen again.
+#[test]
+fn only_the_systems_own_suspension_is_refuted_by_a_paint() {
+    let mut life = Life::Unopened;
+    assert!(life.show() && life.uncovered());
+    assert!(!life.suspended_only(), "an uncovered window has nothing to refute");
+    life.cover(Cover::System, true);
+    assert!(life.suspended_only(), "the compositor suspended it, and nothing else covers it");
+    life.cover(Cover::Surface, true);
+    assert!(
+        !life.suspended_only(),
+        "a drawable we refused still stands: the paint is the retry that finds out, not a resume"
+    );
+    life.cover(Cover::Surface, false);
+    assert!(life.suspended_only(), "our refusal lifted, the suspension is the word again");
+    life.cover(Cover::System, false);
+    assert!(!life.suspended_only() && life.uncovered(), "the resume itself clears it");
+}
+
+/// What the fix is for: a suspension whose resume never comes, cleared by the paint.
+#[test]
+fn a_paint_clears_a_suspension_the_compositor_never_lifted() {
+    let mut life = Life::Unopened;
+    assert!(life.show() && life.uncovered());
+    life.cover(Cover::System, true);
+    // No resume arrives. The compositor composites the surface again and asks for a paint.
+    if life.suspended_only() {
+        life.cover(Cover::System, false);
+    }
+    assert!(life.uncovered(), "the paint was the resume: the window draws again");
+}

@@ -17,6 +17,8 @@ use rune::{
 const HOST_ROW: f32 = 28.;
 const SESSION_ROW: f32 = 30.;
 const ROW_RADIUS: f32 = SESSION_ROW / 2.;
+/// How tall the line marking where a dragged tab will land is.
+const DROP_MARK: f32 = 2.;
 const NOTE_ROW: f32 = 28.;
 const GROUP_GAP: f32 = 12.;
 
@@ -329,6 +331,17 @@ fn window_row(s: &Workspace, index: usize, session: &str, tab: &rexrs::api::sess
     row
 }
 
+/// The line between two rows that shows where a dragged tab will land.
+fn drop_marker(key: String) -> El {
+    el().key(key)
+        .role("separator")
+        .h(DROP_MARK)
+        .ml(22.)
+        .mr(10.)
+        .radius(DROP_MARK)
+        .fill(rgb(accent()))
+}
+
 fn note(text_: &str, color: u32) -> El {
     row()
         .h(NOTE_ROW)
@@ -373,6 +386,25 @@ fn new_session(s: &Workspace, index: usize) -> El {
 pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
     let mut list = col().key("sidebar-content").px(8.);
     let mut height = 0.;
+    // While a tab is dragged up or down, where its session's rows are, for the drop. Read
+    // here, inside the view, so a row the drag scrolls past is where it is now; the drag
+    // itself runs between frames and reads what this left.
+    if let Some((host, session)) = s.reordered_session() {
+        let rows = s.hosts[host]
+            .model
+            .views
+            .get(&session)
+            .into_iter()
+            .flat_map(|view| view.windows.iter())
+            .filter_map(|w| w.window_id.as_deref())
+            .filter_map(|id| cx.window_layout(&format!("sidebar-tab:{host}:{session}:{id}")))
+            .collect::<Vec<_>>();
+        *s.reorder_rows.borrow_mut() = rows;
+    } else {
+        s.reorder_rows.borrow_mut().clear();
+    }
+    // After the rows, so this frame's drop is worked out from this frame's rows.
+    let reorder = s.reorder_landing();
     for (index, host) in s.hosts.iter().enumerate() {
         let config = &s.settings.hosts[index];
         let mut group = col()
@@ -400,12 +432,42 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                     .child(session_row(s, index, &session.session_id, &session.label));
                 height += 26.;
                 if let Some(view) = host.model.views.get(&session.session_id) {
+                    // While a tab of this session is dragged up or down: which tab, and
+                    // where it lands. `before` is the tab it goes in front of, `None` for the
+                    // end; nothing when it would stay where it is.
+                    let landing = reorder.as_ref().and_then(|((h, sess, window), before)| {
+                        (*h == index && *sess == session.session_id).then_some((window, before))
+                    });
+                    let (dragged, before) =
+                        landing.map_or((None, None), |(w, b)| (Some(w), b.clone()));
                     for tab in &view.windows {
-                        if tab.window_id.is_some() {
+                        if let Some(id) = tab.window_id.as_deref() {
+                            if before.as_deref() == Some(id) {
+                                collection = collection.child(drop_marker(format!(
+                                    "sidebar-drop:{index}:{}:{id}",
+                                    session.session_id
+                                )));
+                                height += DROP_MARK + 2.;
+                            }
+                            let row = window_row(s, index, &session.session_id, tab);
+                            // The tab being dragged stays in its place, lifted, so the list
+                            // does not reflow under the pointer.
                             collection =
-                                collection.child(window_row(s, index, &session.session_id, tab));
+                                collection.child(if dragged.map(String::as_str) == Some(id) {
+                                    row.opacity(0.45).ml(6.)
+                                } else {
+                                    row
+                                });
                             height += SESSION_ROW + 2.;
                         }
+                    }
+                    // Dropped past this session's last tab.
+                    if dragged.is_some() && before.is_none() {
+                        collection = collection.child(drop_marker(format!(
+                            "sidebar-drop-end:{index}:{}",
+                            session.session_id
+                        )));
+                        height += DROP_MARK + 2.;
                     }
                 }
                 group = group.child(collection);

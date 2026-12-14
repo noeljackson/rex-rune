@@ -24,6 +24,45 @@ pub(super) struct SurfaceRetries {
     replacements: u8,
 }
 
+/// How long a shown window may go without a drawable before its surface is replaced. A
+/// surface can stop giving drawables for good while everything else about it reads healthy:
+/// after a display sleeps and wakes (NVIDIA on Wayland), each `get_current_texture` times out
+/// and the window never draws again. A new surface draws at once, as restarting the app did.
+pub(super) const STUCK_SURFACE: Duration = Duration::from_secs(3);
+/// After a replacement that didn't present, the wait before the next one may happen without
+/// the user coming back (`StuckSurface`).
+pub(super) const STUCK_RETRY: Duration = Duration::from_secs(60);
+
+/// Whether a surface with no drawable may be replaced. A display that is asleep gives no
+/// drawable either, and a new surface can't draw there: replacing on a timer alone remade the
+/// device every few seconds all night, until the driver ran out of memory and the textures the
+/// window draws with were lost (16,016 replacements before a morning wake). So a replacement
+/// happens once, and the next only after a frame presented, after the user came back (input or
+/// focus, which a sleeping display doesn't get), or after `STUCK_RETRY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum StuckSurface {
+    /// The last replacement presented, or there was none: the next may happen.
+    #[default]
+    Ready,
+    /// A replacement at `at` hasn't presented yet.
+    Spent { at: Instant },
+}
+
+impl StuckSurface {
+    /// Whether a surface stuck at `now` may be replaced; records the replacement if so.
+    pub(crate) fn replace(&mut self, now: Instant) -> bool {
+        match *self {
+            Self::Spent { at } if now < at + STUCK_RETRY => false,
+            _ => {
+                *self = Self::Spent { at: now };
+                true
+            }
+        }
+    }
+    /// A frame presented, or the user came back: the next stuck surface may be replaced.
+    pub(crate) fn ready(&mut self) { *self = Self::Ready; }
+}
+
 /// Replacements in a row without a presented frame before the window gives up.
 pub(super) const SURFACE_TRIES: u8 = 3;
 /// The first wait between replacements; each one after waits a further `SURFACE_BACKOFF`.
@@ -72,6 +111,11 @@ pub(super) struct Win {
     /// How many times in a row a frame tried to replace that surface and device, and the wait
     /// between tries (`SurfaceRetries`).
     pub(super) surface_retries: SurfaceRetries,
+    /// When the current run of frames with no drawable began; `None` once a frame presents.
+    /// A run past `STUCK_SURFACE` replaces the surface (`Host::draw`), once per `StuckSurface`.
+    pub(super) missing_since: Option<Instant>,
+    /// Whether a stuck surface may be replaced now (`StuckSurface`).
+    pub(super) stuck: StuckSurface,
     pub(super) window: Arc<Window>,
     /// When to redraw after a frame that had no drawable, or the next frame of motion when no
     /// display link paces it (macOS) (`Backoff`).
@@ -299,6 +343,13 @@ impl Win {
         !cfg!(target_os = "macos") && self.window.is_minimized().unwrap_or(false)
     }
 
+    /// When the loop must turn to see whether the paint the system still owes the window has
+    /// waited long enough to paint itself (`Redraw::deadline`). Only a shown, uncovered window
+    /// paints itself, so a hidden or covered one keeps sleeping.
+    pub(super) fn redraw_deadline(&self) -> Option<Instant> {
+        self.redraw.get().deadline()
+    }
+
     /// Whether none of the window is on screen, read from AppKit (a prewarm acquisition reads
     /// as visible).
     #[cfg(target_os = "macos")]
@@ -364,4 +415,18 @@ fn on_ready_runs_for_a_window_launched_occluded_or_hidden() {
     assert_eq!(hidden.ready_deadline(), Some(now + READY_FALLBACK), "the event loop wakes for it");
     assert!(!hidden.ready_due(now + READY_FALLBACK - ms(1)));
     assert!(hidden.ready_due(now + READY_FALLBACK) && hidden.take_ready(), "a window that never draws runs it after the fallback");
+}
+
+#[test]
+fn a_stuck_surface_is_replaced_once_until_a_present_or_the_user_comes_back() {
+    let t0 = Instant::now();
+    let mut stuck = StuckSurface::default();
+    assert!(stuck.replace(t0), "the first stuck surface is replaced");
+    // A display still asleep: no further replacement for a minute, however often it misses.
+    for s in [3, 10, 30, 59] {
+        assert!(!stuck.replace(t0 + Duration::from_secs(s)), "replaced again at {s}s");
+    }
+    assert!(stuck.replace(t0 + STUCK_RETRY), "once a minute at most while nobody is there");
+    stuck.ready();
+    assert!(stuck.replace(t0 + STUCK_RETRY + Duration::from_secs(1)), "input or a present allows the next at once");
 }

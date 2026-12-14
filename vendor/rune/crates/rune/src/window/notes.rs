@@ -1,0 +1,134 @@
+//! Why the window has or hasn't drawn, kept as counts the app can read. Four freezes of one app
+//! had the same look from outside, a window that stopped changing, and a different cause each
+//! time: a frame callback the compositor never answered, an image the driver would not give, a
+//! resume that never came. None left a trace in the app's state, which always read as healthy
+//! and at rest. So the host counts what it did with each frame it was asked for, and why it
+//! skipped, and the app can print those counts (`AppHandle::frame_notes`) in a bug report or a
+//! watchdog of its own.
+//!
+//! The counts are plain numbers; what they mean is in [`FrameNote`]. Whether they amount to a
+//! stall is for the app to say, which knows whether the window is on screen.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// What the host did with a frame, counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameNote {
+    /// A frame reached the screen.
+    Drawn,
+    /// A frame was owed and the window says it is covered, so it was not drawn.
+    SkippedCovered,
+    /// A frame was owed and the surface gave no drawable (`Missed`).
+    Missed,
+    /// The system asked for a paint while the window said it was covered: the cover was stale
+    /// (`Life::suspended_only`), and this paint cleared it.
+    StaleCoverCleared,
+    /// The compositor's frame callback was asked for again after one went unanswered.
+    CallbackReset,
+    /// The surface gave no drawable for `STUCK_SURFACE` and was replaced.
+    SurfaceReplaced,
+}
+
+impl FrameNote {
+    pub const ALL: [FrameNote; 6] = [
+        FrameNote::Drawn,
+        FrameNote::SkippedCovered,
+        FrameNote::Missed,
+        FrameNote::StaleCoverCleared,
+        FrameNote::CallbackReset,
+        FrameNote::SurfaceReplaced,
+    ];
+
+    /// The name a report prints, and what it counts.
+    pub fn label(self) -> &'static str {
+        match self {
+            FrameNote::Drawn => "frames drawn",
+            FrameNote::SkippedCovered => "frames skipped (covered)",
+            FrameNote::Missed => "frames with no drawable",
+            FrameNote::StaleCoverCleared => "stale suspensions cleared by a paint",
+            FrameNote::CallbackReset => "frame callbacks reset",
+            FrameNote::SurfaceReplaced => "surfaces replaced after no drawable",
+        }
+    }
+}
+
+/// The counts, shared between the window host (which counts on the UI thread) and the app
+/// (which reads from anywhere). Every counter is relaxed: they are a report, not a protocol.
+#[derive(Debug, Default)]
+pub struct FrameNotes {
+    counts: [AtomicU64; 6],
+    /// The last frame drawn, on the host's monotonic clock, so a reader can tell a window that
+    /// rests from one that is stuck.
+    last_drawn_ticks: AtomicU64,
+}
+
+impl FrameNotes {
+    pub fn count(&self, note: FrameNote) {
+        self.counts[note as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn get(&self, note: FrameNote) -> u64 {
+        self.counts[note as usize].load(Ordering::Relaxed)
+    }
+
+    pub fn set_last_drawn(&self, ticks: u64) {
+        self.last_drawn_ticks.store(ticks, Ordering::Relaxed);
+    }
+
+    pub fn last_drawn(&self) -> u64 {
+        self.last_drawn_ticks.load(Ordering::Relaxed)
+    }
+
+    /// A copy of the counts, for a reader on another thread.
+    pub fn snapshot(notes: &FrameNotes) -> FrameNotes {
+        let out = FrameNotes::default();
+        for note in FrameNote::ALL {
+            let i = note as usize;
+            out.counts[i].store(notes.counts[i].load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        out.last_drawn_ticks.store(notes.last_drawn_ticks.load(Ordering::Relaxed), Ordering::Relaxed);
+        out
+    }
+
+    /// The report a bug quote carries: one line per count, then the two timestamps.
+    pub fn report(&self) -> String {
+        let mut out = String::from("Window frames:");
+        for note in FrameNote::ALL {
+            out.push_str(&format!("\n  {}: {}", note.label(), self.get(note)));
+        }
+        out.push_str(&format!("\n  last drawn at: {}", self.last_drawn()));
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_report_names_every_count() {
+        let notes = FrameNotes::default();
+        notes.count(FrameNote::Drawn);
+        notes.count(FrameNote::StaleCoverCleared);
+        let report = notes.report();
+        for note in FrameNote::ALL {
+            assert!(report.contains(note.label()), "{report} lacks {}", note.label());
+        }
+        assert!(report.contains("frames drawn: 1"));
+        assert!(report.contains("stale suspensions cleared by a paint: 1"));
+        assert!(report.contains("frames with no drawable: 0"));
+    }
+
+    #[test]
+    fn every_note_has_its_own_count() {
+        let notes = FrameNotes::default();
+        for (i, note) in FrameNote::ALL.iter().enumerate() {
+            for _ in 0..=i {
+                notes.count(*note);
+            }
+        }
+        for (i, note) in FrameNote::ALL.iter().enumerate() {
+            assert_eq!(notes.get(*note), i as u64 + 1, "{}", (*note).label());
+        }
+    }
+}

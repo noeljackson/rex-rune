@@ -34,6 +34,9 @@ impl<S: 'static> AnyHost for Host<S> {
         let shown = self.shown_win();
         let runtime = shown.map_or(runtime, |w| w.timer_frame.wait(runtime, now));
         runtime.into_iter()
+            // Only a window that would paint itself when its ask has starved needs to wake for
+            // it; a covered or minimized one would only turn the loop for nothing.
+            .chain(shown.filter(|w| self.life.uncovered() && !w.minimized()).and_then(Win::redraw_deadline))
             .chain(win.and_then(|w| w.first_frame.deadline().map(|(retry, _)| retry)))
             .chain(win.and_then(|w| w.first_frame.ready_deadline()))
             .chain(win.and_then(Win::cloak_deadline))
@@ -72,11 +75,13 @@ pub(super) enum Turn {
 }
 
 impl<S: 'static> Host<S> {
-    /// The loop's turn ends: the frame the window wants next is asked for, and on Windows a
-    /// window whose paint the system keeps putting off behind another's paints now (`Redraw`).
+    /// The loop's turn ends: the frame the window wants next is asked for. A window whose
+    /// asked-for paint the system keeps putting off past `STARVE` paints now (`Redraw`): on
+    /// Windows behind another's paints, on Wayland behind a frame callback the compositor
+    /// never answered.
     fn turn_ends_in_turn(&mut self, event_loop: &ActiveEventLoop, now: Instant) {
         let Some(w) = &self.win else { return };
-        let paints = cfg!(target_os = "windows") && self.life.uncovered() && !w.minimized();
+        let paints = self.life.uncovered() && !w.minimized();
         let (next, effect) = w.redraw.get().step(RedrawEvent::TurnEnds { now, paints });
         w.redraw.set(next);
         match effect {
@@ -85,6 +90,13 @@ impl<S: 'static> Host<S> {
             RedrawEffect::PaintNow => {
                 #[cfg(target_os = "windows")]
                 crate::platform::win32::drop_paint(&w.window);
+                // The paint winit held back for a frame callback is still owed after this one:
+                // without a reset every later frame would come the same way, unthrottled.
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                if is_wayland(event_loop) {
+                    self.shared.frame_notes.count(FrameNote::CallbackReset);
+                    w.window.reset_frame_callback();
+                }
                 self.paint(event_loop);
             }
         }

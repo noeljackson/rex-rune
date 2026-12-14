@@ -16,10 +16,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 pub type Socket = WebSocketStream<tokio_tungstenite::MaybeTlsStream<Box<dyn Io>>>;
 
 pub fn local_endpoint() -> String {
-    std::env::var("REX_SERVER").unwrap_or_else(|_| {
-        let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/1000".into());
-        format!("unix://{runtime}/rex/server.sock")
-    })
+    std::env::var("REX_SERVER").unwrap_or_else(|_| default_local_endpoint())
+}
+
+/// The personal socket on this machine, independent of a host selected with `REX_SERVER`.
+pub fn default_local_endpoint() -> String {
+    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/1000".into());
+    format!("unix://{runtime}/rex/server.sock")
 }
 
 async fn io(endpoint: &str, url: &url::Url) -> Result<Box<dyn Io>> {
@@ -211,8 +214,7 @@ pub async fn control_with_label(
     reconnect: Option<&str>,
     label: &str,
 ) -> Result<Client> {
-    // This is an attachment-only client. Server lifetime and listener configuration
-    // belong to the existing upstream Rex server, including its Tailscale identity.
+    // Connecting only attaches. Server starts require a separate explicit action.
     let socket = socket(endpoint, "/api/control", "rex.control.v1").await?;
     connect(socket, reconnect, "Rex Linux", label).await
 }

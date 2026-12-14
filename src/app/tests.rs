@@ -832,6 +832,7 @@ fn capture_host(ws: &mut Workspace, index: usize) -> flume::Receiver<HostCommand
         model: Default::default(),
         commands,
         wake,
+        beat: Default::default(),
     };
     receiver
 }
@@ -3981,6 +3982,61 @@ fn open_add_host(rt: &mut Runtime<Workspace>) {
 }
 
 #[test]
+fn missing_local_server_starts_only_from_the_link_and_reconnects() {
+    let mut ws = workspace();
+    ws.settings.hosts[0].endpoint = rex_linux::transport::default_local_endpoint();
+    ws.hosts[0].model.local_server_missing = true;
+    let id = ws.hosts[0].id;
+    let commands = capture_host(&mut ws, 0);
+    let mut rt = runtime(ws);
+
+    assert!(has(&rt, "offer-local-start"));
+    click(&mut rt, "empty-action");
+    assert!(!rt.state.starting_local_server);
+    assert!(matches!(commands.try_recv(), Ok(HostCommand::Reconnect)));
+    click(&mut rt, "offer-local-start");
+    assert!(rt.state.starting_local_server);
+    assert!(!has(&rt, "offer-local-start"));
+    assert!(commands.is_empty());
+
+    rt.update(|s, _| s.local_server_finished(id, Err("Install the Rex CLI.".into())));
+    assert!(!rt.state.starting_local_server);
+    assert!(
+        rt.state
+            .notices
+            .last()
+            .unwrap()
+            .text
+            .contains("Install the Rex CLI.")
+    );
+    assert!(commands.is_empty());
+    rt.update(|s, tx| s.perform(Intent::StartLocal(0), tx));
+    assert!(rt.state.starting_local_server);
+    rt.update(|s, _| s.local_server_finished(id, Ok(())));
+    assert!(!rt.state.starting_local_server);
+    assert!(matches!(commands.try_recv(), Ok(HostCommand::Reconnect)));
+    assert!(commands.is_empty());
+}
+
+#[test]
+fn local_start_requires_a_missing_default_socket() {
+    let mut ws = workspace();
+    ws.hosts[0].model.local_server_missing = true;
+    assert!(!ws.can_start_local_server(0), "custom socket");
+    ws.settings.hosts[0].endpoint = rex_linux::transport::default_local_endpoint();
+    ws.hosts[0].model.connected = true;
+    assert!(
+        !ws.can_start_local_server(0),
+        "connected without any sessions"
+    );
+    ws.hosts[0].model.connected = false;
+    ws.hosts[0].model.local_server_missing = false;
+    assert!(!ws.can_start_local_server(0), "another connection error");
+    ws.perform(Intent::StartLocal(0), &mut rune::Tx::default());
+    assert!(!ws.starting_local_server);
+}
+
+#[test]
 fn ssh_start_is_explicit_one_shot_and_defaults_to_not_now() {
     let mut ws = workspace();
     ws.settings.hosts[0].endpoint = "ssh://work-alias".into();
@@ -5070,4 +5126,198 @@ fn the_switcher_names_its_highlighted_row_to_assistive_technology() {
         Some(serde_json::json!(format!("entry:{}", first + 1))),
         "moving the highlight moves the active descendant"
     );
+}
+
+#[test]
+fn debug_info_names_each_pane_with_its_worker_counts() {
+    // A freeze below the window layer: the window drew every frame it had, and one pane's
+    // worker stopped making new ones. The report says so per pane, by a short block id only.
+    let mut ws = workspace();
+    let (sender, _commands) = flume::unbounded();
+    live_terminal(
+        &mut ws,
+        "block:01a261bb-6e0c-7075-8835-fb6a36a81ab1",
+        &sender,
+    );
+    {
+        let term = ws.terminals.values().next().unwrap();
+        let mut m = term.connection.model.lock().unwrap();
+        m.status = "Live · snapshot restored".into();
+        m.notes.messages = 7;
+        m.notes.bytes = 900;
+        m.notes.frames = 3;
+        m.notes.reconnects = 1;
+    }
+    let report = super::about::debug_info(&ws);
+    let section = report
+        .split("Panes:")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no pane section in:\n{report}"));
+    let line = section
+        .lines()
+        .find(|l| l.contains("pane 01a261bb:"))
+        .unwrap_or_else(|| panic!("no line for the pane in:\n{section}"));
+    for fact in [
+        "none yet",
+        "worker says live (Live · snapshot restored)",
+        "7 messages",
+        "900 bytes",
+        "3 frames built",
+        "1 reconnects",
+        "0 resumed for a missing echo",
+        "0 resumed after silence",
+    ] {
+        assert!(line.contains(fact), "{line:?} lacks {fact:?}");
+    }
+    assert!(
+        !report.contains("6e0c-7075"),
+        "only the block id's first eight digits are reported"
+    );
+    std::fs::remove_file(&ws.settings_path).ok();
+}
+
+#[test]
+fn debug_info_carries_the_window_frame_counts() {
+    // The report a freeze leaves its reason in. Headless, no frame ever draws, so every count
+    // is zero; what is pinned is that each one is named and present to be filled in.
+    let ws = workspace();
+    let report = super::about::debug_info(&ws);
+    let section = report
+        .split("Window frames:")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no frame counts in:\n{report}"));
+    for label in [
+        "frames drawn",
+        "frames skipped (covered)",
+        "frames with no drawable",
+        "stale suspensions cleared by a paint",
+        "frame callbacks reset",
+        "surfaces replaced after no drawable",
+        "last drawn at",
+        "stalls noticed while on screen",
+    ] {
+        assert!(
+            section.contains(label),
+            "the report lacks {label:?}:\n{section}"
+        );
+    }
+    // The report is about the window, so it comes after the hosts it lists.
+    let hosts = report.find("Saved hosts:").expect("the hosts line");
+    let frames = report.find("Window frames:").expect("the frames line");
+    assert!(hosts < frames, "the frame counts follow the hosts");
+    std::fs::remove_file(&ws.settings_path).ok();
+}
+
+/// Every field of every instance, as bits: what `Presented::same` compares byte for byte.
+/// `Instance` is `#[repr(C)]` plain data, so the fields are the buffer.
+fn instance_bits(rt: &Runtime<Workspace>) -> Vec<u64> {
+    fn quad(a: &[f32; 4]) -> [u64; 4] {
+        a.map(|v| v.to_bits() as u64)
+    }
+    rt.instances
+        .iter()
+        .flat_map(|i| {
+            quad(&i.rect)
+                .into_iter()
+                .chain(quad(&i.radii))
+                .chain(quad(&i.fill))
+                .chain(quad(&i.border))
+                .chain(quad(&i.params))
+                .chain(quad(&i.uv))
+                .chain(quad(&i.clip))
+                .chain(i.fade.iter().map(|v| *v as u64))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The freeze: output arrives, the terminal copies it, and the window keeps showing the old
+/// screen. What the wake thread does for a new frame is `handle.update(refresh_terminal)`,
+/// which copies the frame into the terminal and must leave the view owing a commit. This
+/// drives exactly that sequence headlessly and checks the screen follows the frame.
+#[test]
+fn a_new_terminal_frame_reaches_the_screen_through_the_wake_threads_update() {
+    fn terminal(
+        text: &[u8],
+    ) -> (
+        ghostty_vt::Terminal,
+        std::sync::Arc<rex_linux::terminal::Frame>,
+    ) {
+        let mut t = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
+            cols: 40,
+            rows: 4,
+            ..Default::default()
+        })
+        .unwrap();
+        t.vt_write(text);
+        let frame = std::sync::Arc::new(
+            rex_linux::terminal::Renderer::new()
+                .unwrap()
+                .frame(&t)
+                .unwrap(),
+        );
+        (t, frame)
+    }
+    let (mut ws, _rx) = tabbed_workspace("single");
+    let key = ws.term_key("block:a");
+    let (_t1, frame1) = terminal(b"first line");
+    use rex_linux::connection::{Connection, TerminalSender};
+    let (sender, _sent) = flume::unbounded();
+    let connection = Connection {
+        model: Default::default(),
+        commands: TerminalSender::new(sender, "s".into(), "block:a".into()),
+        wake: flume::unbounded().1,
+    };
+    {
+        let mut m = connection.model.lock().unwrap();
+        m.connected = true;
+        m.control_connected = true;
+        m.frame = Some(frame1.clone());
+    }
+    ws.terminals
+        .insert(key.clone(), super::term::Term::new(connection.clone()));
+    let shown = |rt: &Runtime<Workspace>| -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .filter(|t| t.contains("line"))
+            .collect()
+    };
+    let mut rt = runtime(ws);
+    rt.frame(1. / 60.);
+    assert_eq!(
+        shown(&rt),
+        vec!["first line".to_owned()],
+        "the first frame is on screen"
+    );
+
+    // Output arrives: the host worker stores a new frame, and the wake thread copies it.
+    let (_t2, frame2) = terminal(b"second line");
+    {
+        let mut m = connection.model.lock().unwrap();
+        m.frame = Some(frame2.clone());
+    }
+    let before_bytes = instance_bits(&rt);
+    assert!(
+        !before_bytes.is_empty(),
+        "the view drew instances for the first frame"
+    );
+    let k = key.clone();
+    rt.update(move |s, _| s.refresh_terminal(&k));
+    rt.frame(1. / 60.);
+    assert_ne!(
+        instance_bits(&rt),
+        before_bytes,
+        "the rebuild produced a different frame"
+    );
+    assert!(
+        std::sync::Arc::ptr_eq(rt.state.terminals[&key].frame.as_ref().unwrap(), &frame2),
+        "the terminal holds the new frame"
+    );
+    assert_eq!(
+        shown(&rt),
+        vec!["second line".to_owned()],
+        "and the screen shows it: a copied frame that never reaches the screen is the freeze"
+    );
+    std::fs::remove_file(&rt.state.settings_path).ok();
 }

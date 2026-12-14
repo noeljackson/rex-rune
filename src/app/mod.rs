@@ -12,6 +12,7 @@ mod find;
 mod floating;
 mod font_size;
 mod fonts;
+mod frame_watch;
 mod help;
 mod input;
 mod integrations;
@@ -27,6 +28,7 @@ mod panes;
 mod popups;
 mod remote;
 mod remote_workspace;
+mod rex_cli;
 mod settings_icons;
 mod settings_kit;
 mod settings_navigation;
@@ -37,6 +39,7 @@ mod splits;
 mod sprites;
 mod ssh_setup;
 mod stats;
+mod tab_drag;
 mod tabs;
 mod term;
 mod theme;
@@ -217,6 +220,8 @@ fn poll(s: &mut Workspace, _: f64, tx: &mut Tx) -> bool {
     if s.expire_notices() {
         changed = true;
     }
+    // A window that stopped drawing while on screen is counted here, for Copy debug info.
+    s.poll_frame_watch(now);
     let failed: Vec<String> = s
         .terminals
         .values_mut()
@@ -296,6 +301,7 @@ fn build_app(
         fonts: fonts.files,
         families: fonts.families,
         setup: Some(|s: &mut Workspace, wake| {
+            s.watch_ui_thread();
             let images = rune::ImageCache::new(wake);
             s.logo = Some(images.load(APP_ICON));
             s.images = Some(images);
