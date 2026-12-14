@@ -25,7 +25,13 @@ impl<S: 'static> Runtime<S> {
     }
     pub(crate) fn live_visible(&self) -> bool { self.surface_visible }
     pub fn live_pending(&self) -> bool {
-        self.surface_visible && (self.live_dirty || self.live_wake.pending.load(std::sync::atomic::Ordering::Acquire))
+        // A `live_only` event sets `live_dirty` so its frame latches live values; with none
+        // bound there is nothing to latch, and the frame it asks for draws what is on screen.
+        // Counting it as pending kept every such frame (a pointer moving over a terminal) from
+        // being compared with the last and skipped (`Presented::unchanged`).
+        self.surface_visible
+            && ((self.live_dirty && !self.live_subscriptions.is_empty())
+                || self.live_wake.pending.load(std::sync::atomic::Ordering::Acquire))
     }
 
     pub(super) fn subscribe_live(&mut self) {

@@ -126,3 +126,14 @@ out of memory and the window's textures were lost. So a replacement happens once
 and the next only after a frame presents, after focus or input (which a sleeping display doesn't
 get), or after a minute. `RUNE_TEST_ASLEEP=<secs>` (debug) keeps every surface stuck for that long,
 as a sleeping display does; the lab check runs it for 120 and 200 s.
+
+### A pointer move that changes nothing draws nothing
+
+`window/events.rs`, `runtime/motion/live_latch.rs`. A pointer moving over a terminal presented a
+frame on every move (about 65 a second) though nothing on screen changed. Two things forced it: a
+`CursorMoved` marked the next frame not quiet, so it never compared its built instances with the
+last frame's (`Presented::unchanged`); and a `live_only` handler set `live_dirty`, which made
+`live_pending` true with no live value bound, so every such frame counted as moving. A move with
+no button held now asks for a quiet frame, and `live_dirty` counts as pending only when a live
+value is bound. Measured with `scripts/perf-bench.py` (pointer sweeping the window): 65.7 to 13.7
+frames a second. `scripts/hover-check.py` checks that hover feedback still draws.
