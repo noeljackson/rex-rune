@@ -10,7 +10,7 @@ drawn per second, and frame CPU p50/p95 (REX_FRAME_STATS).
 
 Usage: perf-bench.py <rex-linux> <new scratch dir> [WINDOW]   -> prints a table, writes bench.json
 """
-import json, os, re, subprocess, sys, time
+import hashlib, json, os, re, subprocess, sys, time
 from pathlib import Path
 
 def main():
@@ -78,8 +78,9 @@ def run(app, work, tabs, cmd, window):
             for k in range(5):
                 rex("api", "call", "session.create", json.dumps({"label": f"s{k}", "initial_windows": [
                     {"window_label": f"S{k}T{i}", "layout": shell} for i in range(3 if os.environ.get("BENCH_SCENARIO") == "sessions" else 5)]}))
-        first = next(w for l in rex("session", "inspect", sid).splitlines() if l.startswith("window:")
-                     for w in l.split() if w.startswith("block:"))
+        windows = [(l.split()[0], next(w for w in l.split() if w.startswith("block:")))
+                   for l in rex("session", "inspect", sid).splitlines() if l.startswith("window:")]
+        first = windows[0][1]
         comp = work / "labwc"; comp.mkdir()
         (comp / "rc.xml").write_text('<labwc_config><core><decoration>client</decoration></core></labwc_config>')
         marker = work / "wd"
@@ -157,6 +158,29 @@ def run(app, work, tabs, cmd, window):
         dt = t1 - t0
         rss = int(re.search(r"VmRSS:\s+(\d+)", Path(f"/proc/{pid}/status").read_text()).group(1)) / 1024
         threads = len(os.listdir(f"/proc/{pid}/task"))
+        if os.environ.get("BENCH_VISIT"):
+            # Click every tab in the sidebar, so each pane's worker starts, as a working day does;
+            # then count. (The server's session.focus_window doesn't move a desktop client, which
+            # pins its own tab.) Rows start at y 130, 32 apart, in a sidebar about 235 wide.
+            vptr = Path(__file__).resolve().parents[1] / "tools/vptr/target/release/vptr"
+            keymap = work / "us.xkb"; keymap.write_text(call(["xkbcli", "compile-keymap", "--layout", "us"]))
+            drv = subprocess.Popen([str(vptr), "1400", "900", str(keymap)], env=env, stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, text=True)
+            procs.append(drv); assert drv.stdout.readline().strip() == "ready"
+            for i in range(len(windows)):
+                y = 130 + 32 * i
+                if y > 860: break
+                drv.stdin.write(f"move 90 {y}\ndown 272\nup 272\n"); drv.stdin.flush()
+                time.sleep(0.6)
+            time.sleep(2)
+            threads = len(os.listdir(f"/proc/{pid}/task"))
+            call(["grim", "-o", "HEADLESS-1", work / "visited.png"], env)
+            # Each visited pane still draws its output: type into the first, read the screen.
+            drv.stdin.write("move 90 130\ndown 272\nup 272\n"); drv.stdin.flush(); time.sleep(1)
+            a = hashlib.sha256((work / "visited.png").read_bytes()).hexdigest()
+            rex("send", "-b", windows[0][1], "echo visited-ok\n"); time.sleep(1.5)
+            call(["grim", "-o", "HEADLESS-1", work / "after.png"], env)
+            assert hashlib.sha256((work / "after.png").read_bytes()).hexdigest() != a, "a visited pane didn't draw its output"
         stats = log.read_bytes()[mark:].decode(errors="replace")
         lines = re.findall(r"frame-stats n=(\d+) p50=([\d.]+)ms p95=([\d.]+)ms", stats)
         frames = (f1 - f0) if f0 is not None and f1 is not None else sum(int(n) for n, _, _ in lines)

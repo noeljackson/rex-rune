@@ -83,6 +83,8 @@ pub struct Workspace {
     frame_watch: super::frame_watch::Watch,
     /// How many stalls the watchdog has seen this run; Copy debug info reports it.
     pub(super) stalls: u32,
+    /// The thread that wakes the UI for every pane (`wakes.rs`).
+    pub(super) terminal_wakes: super::wakes::TerminalWakes,
     pub(super) tab_drag: Option<super::desktop::TabDrag>,
     /// Where the sidebar last laid out the rows of the session whose tab is being reordered,
     /// in that session's tab order, in window points. Written by the sidebar view, read by the
@@ -273,6 +275,7 @@ impl Workspace {
             drag: None,
             frame_watch: super::frame_watch::Watch::default(),
             stalls: 0,
+            terminal_wakes: super::wakes::TerminalWakes::start(handle.clone()),
             tab_drag: None,
             reorder_rows: std::cell::RefCell::new(Vec::new()),
             tab_press_suppressed: false,
@@ -595,18 +598,8 @@ impl Workspace {
         for (block, connection) in &model.terminals {
             let key = (id, block.clone());
             if !self.terminals.contains_key(&key) {
-                let receiver = connection.wake.clone();
-                let handle = self.handle.clone();
-                let wake_key = key.clone();
-                std::thread::Builder::new()
-                    .name("rex-terminal".into())
-                    .spawn(move || {
-                        while receiver.recv().is_ok() {
-                            let key = wake_key.clone();
-                            handle.update(move |s, _| s.refresh_terminal(&key));
-                        }
-                    })
-                    .expect("terminal wake thread");
+                self.terminal_wakes
+                    .add(key.clone(), connection.wake.clone());
                 let mut term = Term::new(connection.clone());
                 term.cache_images(self.images.as_ref());
                 self.terminals.insert(key, term);

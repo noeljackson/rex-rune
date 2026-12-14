@@ -46,6 +46,7 @@ mod theme;
 mod toolbar;
 mod updates;
 mod upload;
+mod wakes;
 mod widgets;
 mod workspace;
 
