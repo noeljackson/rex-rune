@@ -235,6 +235,7 @@ impl<S: 'static> Host<S> {
             surface_ok: true,
             surface_retries: SurfaceRetries::default(),
             missing_since: None,
+            stuck: StuckSurface::default(),
             window,
             backoff: Backoff::default(),
             hidden_pace: HiddenPace::default(),

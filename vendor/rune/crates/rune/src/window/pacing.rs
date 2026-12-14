@@ -285,7 +285,9 @@ pub(crate) fn acquire_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu:
 }
 
 /// `RUNE_TEST_STUCK_SURFACE` (debug builds): whether the stuck spell is on. It starts that many
-/// seconds after the first call and ends when a surface is replaced (`end_test_stuck`).
+/// seconds after the first call and ends when a surface is replaced (`end_test_stuck`), or,
+/// with `RUNE_TEST_ASLEEP=<secs>`, not before that many seconds have passed in it: a display
+/// asleep, where every surface, new or old, gives no drawable.
 #[cfg(debug_assertions)]
 pub(super) static TEST_STUCK_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(debug_assertions)]
@@ -296,7 +298,12 @@ fn stuck_for_test(_surface: &wgpu::Surface) -> bool {
         std::env::var("RUNE_TEST_STUCK_SURFACE").ok()?.parse::<u64>().ok().map(|s| (Instant::now(), Duration::from_secs(s)))
     }) else { return false };
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let stuck = !TEST_STUCK_OVER.load(std::sync::atomic::Ordering::Relaxed) && start.elapsed() >= after;
+    static ASLEEP: OnceLock<Option<Duration>> = OnceLock::new();
+    let asleep = ASLEEP.get_or_init(|| std::env::var("RUNE_TEST_ASLEEP").ok()?.parse::<u64>().ok().map(Duration::from_secs));
+    let stuck = match asleep {
+        Some(asleep) => start.elapsed() >= after && start.elapsed() < after + *asleep,
+        None => !TEST_STUCK_OVER.load(std::sync::atomic::Ordering::Relaxed) && start.elapsed() >= after,
+    };
     if stuck && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) { eprintln!("rune: test: the surface is stuck now"); }
     stuck
 }

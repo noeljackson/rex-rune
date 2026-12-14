@@ -119,3 +119,10 @@ app restarts. A shown window whose surface has given no drawable for 3 s now mar
 `replace_lost_surface`, as a restart would. Debug builds take `RUNE_TEST_STUCK_SURFACE=<secs>` to
 make the first surface stuck from that many seconds after start, for the lab check
 (`scripts/stuck-surface-check.py`).
+
+A display that is asleep gives no drawable either, and a new surface can't draw there. Replacing on
+the timer alone remade the device every few seconds all night (16,016 times) until the driver ran
+out of memory and the window's textures were lost. So a replacement happens once (`StuckSurface`),
+and the next only after a frame presents, after focus or input (which a sleeping display doesn't
+get), or after a minute. `RUNE_TEST_ASLEEP=<secs>` (debug) keeps every surface stuck for that long,
+as a sleeping display does; the lab check runs it for 120 and 200 s.

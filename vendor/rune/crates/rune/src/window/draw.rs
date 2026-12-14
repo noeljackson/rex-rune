@@ -201,7 +201,7 @@ impl<S: 'static> Host<S> {
                 // replaced on its next frame (`replace_lost_surface`), and that frame is soon.
                 let now = Instant::now();
                 let since = *l.missing_since.get_or_insert(now);
-                if now.duration_since(since) >= STUCK_SURFACE {
+                if now.duration_since(since) >= STUCK_SURFACE && l.stuck.replace(now) {
                     eprintln!("rune: no drawable for {}s, replacing the window's surface", STUCK_SURFACE.as_secs());
                     self.shared.frame_notes.count(FrameNote::SurfaceReplaced);
                     l.surface_ok = false;
@@ -343,6 +343,7 @@ impl<S: 'static> Host<S> {
         // The frame reached the screen: a surface replaced by `replace_lost_surface` works, and
         // the next loss starts its retries over.
         l.surface_retries.worked();
+        l.stuck.ready();
         self.shared.frame_notes.count(FrameNote::Drawn);
         #[cfg(target_os = "macos")]
         if let Some(shadow) = &l.native.shadow { shadow.presented(); }

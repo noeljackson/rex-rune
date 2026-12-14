@@ -64,7 +64,8 @@ def main():
         stub = work/"bin"; stub.mkdir(); (stub/"tailscale").write_text("#!/bin/sh\nexit 1\n"); (stub/"tailscale").chmod(0o755)
         app_p = spawn([app, "--endpoint", endpoint, "--session", sid, "--config", cfg, "--window-size", "1000x700"], "app",
                       dict(env, PATH=f"{stub}:{env['PATH']}", REX_LINUX_NO_UPDATE_CHECK="1", REX_TRACE_PIPE="1",
-                      **({"RUNE_TEST_STUCK_SURFACE": os.environ["STUCK"]} if os.environ.get("STUCK") else {})))
+                      **({"RUNE_TEST_STUCK_SURFACE": os.environ["STUCK"]} if os.environ.get("STUCK") else {}),
+                      **({"RUNE_TEST_ASLEEP": os.environ["ASLEEP"]} if os.environ.get("ASLEEP") else {})))
         launched = time.monotonic()
         time.sleep(4)
         def shot(tag):
@@ -79,6 +80,20 @@ def main():
             return False
         assert typed("awake1"), "the pane did not update even before sleep"
         print("before sleep: screen updates: ok")
+        if os.environ.get("ASLEEP"):
+            # A display asleep for ASLEEP seconds: every surface gives no drawable. The window
+            # must not replace its surface in a loop, must raise no GPU errors, and must draw
+            # again once the display is back.
+            asleep = float(os.environ["ASLEEP"])
+            time.sleep(max(0, float(os.environ["STUCK"]) + asleep + 2 - (time.monotonic() - launched)))
+            log = (work/"app.log").read_text()
+            replaced = log.count("replacing the window"); errors = log.count("GPU error went uncaptured")
+            print(f"asleep {asleep:.0f}s: replacements={replaced} gpu-errors={errors}")
+            ok = typed("woke")
+            print("after the display is back, screen updates:", "ok" if ok else "FROZEN")
+            good = ok and replaced <= 1 + int(asleep // 60) and errors == 0
+            print("PASS" if good else "FAIL")
+            return
         if os.environ.get("STUCK"):
             time.sleep(max(0, float(os.environ["STUCK"]) + 1 - (time.monotonic() - launched)))
             print("surface now stuck (test switch)")
