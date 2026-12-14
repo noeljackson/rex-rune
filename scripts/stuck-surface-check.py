@@ -65,7 +65,8 @@ def main():
         app_p = spawn([app, "--endpoint", endpoint, "--session", sid, "--config", cfg, "--window-size", "1000x700"], "app",
                       dict(env, PATH=f"{stub}:{env['PATH']}", REX_LINUX_NO_UPDATE_CHECK="1", REX_TRACE_PIPE="1",
                       **({"RUNE_TEST_STUCK_SURFACE": os.environ["STUCK"]} if os.environ.get("STUCK") else {}),
-                      **({"RUNE_TEST_ASLEEP": os.environ["ASLEEP"]} if os.environ.get("ASLEEP") else {})))
+                      **({"RUNE_TEST_ASLEEP": os.environ["ASLEEP"]} if os.environ.get("ASLEEP") else {}),
+                      **({"WINIT_TEST_DROP_FRAME_CALLBACKS": os.environ["UNSHOWN"]} if os.environ.get("UNSHOWN") else {})))
         launched = time.monotonic()
         time.sleep(4)
         def shot(tag):
@@ -80,6 +81,23 @@ def main():
             return False
         assert typed("awake1"), "the pane did not update even before sleep"
         print("before sleep: screen updates: ok")
+        if os.environ.get("UNSHOWN"):
+            # The compositor stops answering frame callbacks for UNSHOWN seconds from start+FROM
+            # (WINIT_TEST_DROP_FRAME_CALLBACKS, debug builds): frames present and nothing shows.
+            # The window must replace its surface once, and draw once callbacks come back.
+            frm, length = map(float, os.environ["UNSHOWN"].split(","))
+            time.sleep(max(0, frm + 1 - (time.monotonic() - launched)))
+            during = typed("during")
+            print("while callbacks are dropped, screen updates:", "ok" if during else "FROZEN")
+            time.sleep(max(0, frm + length + 2 - (time.monotonic() - launched)))
+            log = (work/"app.log").read_text()
+            unshown = log.count("went unshown")
+            ok = typed("after")
+            print(f"callbacks dropped {length:.0f}s: unshown-replacements={unshown} gpu-errors={log.count('GPU error went uncaptured')}")
+            print("after callbacks come back, screen updates:", "ok" if ok else "FROZEN")
+            good = ok and 1 <= unshown <= 1 + int(length // 60)
+            print("PASS" if good else "FAIL")
+            return
         if os.environ.get("ASLEEP"):
             # A display asleep for ASLEEP seconds: every surface gives no drawable. The window
             # must not replace its surface in a loop, must raise no GPU errors, and must draw

@@ -557,6 +557,11 @@ impl Window {
     }
 
     #[inline]
+    pub fn frame_callback_pending(&self) -> bool {
+        x11_or_wayland!(match self; Window(w) => w.frame_callback_pending())
+    }
+
+    #[inline]
     pub fn current_monitor(&self) -> Option<MonitorHandle> {
         Some(x11_or_wayland!(match self; Window(w) => w.current_monitor()?; as MonitorHandle))
     }

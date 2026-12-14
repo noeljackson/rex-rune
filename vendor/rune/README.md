@@ -146,3 +146,13 @@ frames a second. `scripts/hover-check.py` checks that hover feedback still draws
 asks the compositor about every adapter, which once held the UI thread 21 s after a display woke,
 and it drops every texture the window draws with. A device that is lost, or a new surface that
 won't take the old configuration, still goes through `reattach`.
+
+### A present the compositor never shows replaces the surface
+
+`window/any_host.rs` (`Host::check_unshown`, `unshown_deadline`), `window/win.rs`
+(`UNSHOWN_FRAME`, `Win::unanswered_since`, `Win::unshown_stuck`), `window/draw.rs`. After a
+workspace switch on NVIDIA/Hyprland, frames went on presenting and nothing reached the screen until
+something else made the compositor draw. On Wayland a shown window whose last present the compositor
+hasn't answered (`Window::frame_callback_pending`, vendored winit) for 2 s now replaces its surface
+on the same device, once; again only after an answered frame, input or focus, or a minute, so a
+window on a hidden workspace (never answered, correctly) doesn't churn.

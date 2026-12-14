@@ -230,7 +230,7 @@ impl<S: 'static> Host<S> {
         // Someone is at the screen: a surface that stayed stuck after a replacement may be
         // replaced again (`StuckSurface`). A sleeping display gets none of these.
         if matches!(&event, WindowEvent::Focused(true) | WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::CursorEntered { .. })
-            && let Some(w) = &mut self.win { w.stuck.ready(); }
+            && let Some(w) = &mut self.win { w.stuck.ready(); w.unshown_stuck.ready(); }
         match event {
             WindowEvent::Focused(focused) => {
                 if !focused && let Some(w) = &mut self.win { w.clear_drag_preview(); }

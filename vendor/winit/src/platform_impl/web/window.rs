@@ -138,6 +138,10 @@ impl Inner {
     /// No frame callbacks on this platform (`Window::reset_frame_callback`).
     pub fn reset_frame_callback(&self) {}
 
+    pub fn frame_callback_pending(&self) -> bool {
+        false
+    }
+
     pub fn outer_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError> {
         Ok(self.canvas.borrow().position().to_physical(self.scale_factor()))
     }

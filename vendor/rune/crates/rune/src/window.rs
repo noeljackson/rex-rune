@@ -37,7 +37,7 @@ mod create;
 mod native;
 use native::Native;
 mod win;
-use win::{StuckSurface, SurfaceRetries, SurfaceStep, STUCK_SURFACE, SURFACE_TRIES, Win};
+use win::{StuckSurface, SurfaceRetries, SurfaceStep, STUCK_SURFACE, SURFACE_TRIES, UNSHOWN_FRAME, Win};
 mod first_frame;
 use first_frame::FirstFrame;
 mod draw;

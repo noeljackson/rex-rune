@@ -32,6 +32,10 @@ pub(super) const STUCK_SURFACE: Duration = Duration::from_secs(3);
 /// After a replacement that didn't present, the wait before the next one may happen without
 /// the user coming back (`StuckSurface`).
 pub(super) const STUCK_RETRY: Duration = Duration::from_secs(60);
+/// How long a shown window's present may go unanswered by the compositor before the window
+/// counts it as not shown (Wayland): after a workspace switch on NVIDIA/Hyprland, frames went on
+/// presenting and nothing reached the screen until something else made the compositor draw.
+pub(super) const UNSHOWN_FRAME: Duration = Duration::from_secs(2);
 
 /// Whether a surface with no drawable may be replaced. A display that is asleep gives no
 /// drawable either, and a new surface can't draw there: replacing on a timer alone remade the
@@ -116,6 +120,14 @@ pub(super) struct Win {
     pub(super) missing_since: Option<Instant>,
     /// Whether a stuck surface may be replaced now (`StuckSurface`).
     pub(super) stuck: StuckSurface,
+    /// When the last present went out, while the compositor hasn't answered its frame callback.
+    /// A shown window whose present stays unanswered for `UNSHOWN_FRAME` is not being shown: the
+    /// surface is replaced, as for one that gives no drawable (`Host::check_unshown`).
+    pub(super) unanswered_since: std::cell::Cell<Option<Instant>>,
+    /// Whether an unshown surface may be replaced now. Its own guard, reset only by a frame the
+    /// compositor answered or by the user: a present proves nothing here (a window on a hidden
+    /// workspace presents and is never answered), so sharing `stuck` would replace every 2 s.
+    pub(super) unshown_stuck: StuckSurface,
     /// The surface is being replaced because it gave no drawable, not because its device went:
     /// `replace_lost_surface` makes a new surface on the same device (`Host::resurface`).
     pub(super) stuck_replace: std::cell::Cell<bool>,

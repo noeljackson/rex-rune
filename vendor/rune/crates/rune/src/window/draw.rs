@@ -345,6 +345,7 @@ impl<S: 'static> Host<S> {
         // the next loss starts its retries over.
         l.surface_retries.worked();
         l.stuck.ready();
+        if l.unanswered_since.get().is_none() { l.unanswered_since.set(Some(Instant::now())); }
         self.shared.frame_notes.count(FrameNote::Drawn);
         #[cfg(target_os = "macos")]
         if let Some(shadow) = &l.native.shadow { shadow.presented(); }

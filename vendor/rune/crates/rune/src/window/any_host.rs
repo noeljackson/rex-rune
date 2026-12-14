@@ -44,6 +44,7 @@ impl<S: 'static> AnyHost for Host<S> {
             .chain(win.filter(|_| shown.is_none()).and_then(|w| w.hidden_pace.deadline()))
             .chain(self.files.pointer.as_ref().filter(|_| shown.is_some()).map(|_| now + DROP_SAMPLE))
             .chain(shown.and_then(|w| w.cursor.reassert_at(now)))
+            .chain(self.unshown_deadline())
             .min()
     }
 
@@ -80,6 +81,7 @@ impl<S: 'static> Host<S> {
     /// Windows behind another's paints, on Wayland behind a frame callback the compositor
     /// never answered.
     fn turn_ends_in_turn(&mut self, event_loop: &ActiveEventLoop, now: Instant) {
+        self.check_unshown(event_loop, now);
         let Some(w) = &self.win else { return };
         let paints = self.life.uncovered() && !w.minimized();
         let (next, effect) = w.redraw.get().step(RedrawEvent::TurnEnds { now, paints });
@@ -100,6 +102,40 @@ impl<S: 'static> Host<S> {
                 self.paint(event_loop);
             }
         }
+    }
+
+    /// A shown window's last present that the compositor hasn't answered for `UNSHOWN_FRAME`
+    /// (Wayland): the frames go out and nothing shows. The surface is replaced on the next frame,
+    /// once per `StuckSurface`, as for a surface that gives no drawable. A present it answers
+    /// clears the watch; so does the window leaving the screen.
+    fn check_unshown(&mut self, event_loop: &ActiveEventLoop, now: Instant) {
+        let shown = self.life.uncovered();
+        let Some(w) = self.win.as_mut() else { return };
+        let Some(since) = w.unanswered_since.get() else { return };
+        if !shown || w.minimized() || !is_wayland(event_loop) {
+            w.unanswered_since.set(None);
+            return;
+        }
+        if !w.window.frame_callback_pending() {
+            // The compositor drew the frame: frames reach the screen.
+            w.unanswered_since.set(None);
+            w.unshown_stuck.ready();
+            return;
+        }
+        if now.duration_since(since) < UNSHOWN_FRAME || !w.unshown_stuck.replace(now) { return; }
+        eprintln!("rune: a frame went unshown for {}s, replacing the window's surface", UNSHOWN_FRAME.as_secs());
+        self.shared.frame_notes.count(FrameNote::SurfaceReplaced);
+        w.unanswered_since.set(None);
+        w.surface_ok = false;
+        w.stuck_replace.set(true);
+        w.window.reset_frame_callback();
+        w.request_redraw();
+    }
+
+    /// When the unshown-frame watch next needs the loop awake (`check_unshown`).
+    pub(super) fn unshown_deadline(&self) -> Option<Instant> {
+        let w = self.shown_win()?;
+        w.unanswered_since.get().map(|since| since + UNSHOWN_FRAME)
     }
 
     /// Runs `f` inside the app's turn scope, entered once however deep the turn's calls go.

@@ -395,6 +395,13 @@ impl CompositorHandler for WinitState {
             self.dispatched_events = true;
         }
 
+        // Debug builds only: `WINIT_TEST_DROP_FRAME_CALLBACKS=<from>,<secs>` drops every frame
+        // callback for `secs` seconds starting `from` seconds after the first one, as a compositor
+        // that stopped drawing the surface does. A lab check uses it.
+        #[cfg(debug_assertions)]
+        if test_drop_frame_callbacks() {
+            return;
+        }
         window.lock().unwrap().frame_callback_received();
     }
 }
@@ -478,4 +485,20 @@ mod configure_occlusion_tests {
             .collect();
         assert_eq!(labels, vec!["blur", "occluded", "visible", "focus", "occluded"]);
     }
+}
+
+#[cfg(debug_assertions)]
+fn test_drop_frame_callbacks() -> bool {
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+    static SPEC: OnceLock<Option<(Instant, Duration, Duration)>> = OnceLock::new();
+    let Some((start, from, length)) = *SPEC.get_or_init(|| {
+        let spec = std::env::var("WINIT_TEST_DROP_FRAME_CALLBACKS").ok()?;
+        let (from, length) = spec.split_once(',')?;
+        Some((Instant::now(), Duration::from_secs(from.parse().ok()?), Duration::from_secs(length.parse().ok()?)))
+    }) else {
+        return false;
+    };
+    let t = start.elapsed();
+    t >= from && t < from + length
 }

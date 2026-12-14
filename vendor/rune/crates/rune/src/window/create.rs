@@ -237,6 +237,8 @@ impl<S: 'static> Host<S> {
             missing_since: None,
             stuck: StuckSurface::default(),
             stuck_replace: std::cell::Cell::new(false),
+            unanswered_since: std::cell::Cell::new(None),
+            unshown_stuck: StuckSurface::default(),
             window,
             backoff: Backoff::default(),
             hidden_pace: HiddenPace::default(),
@@ -326,6 +328,7 @@ impl<S: 'static> Host<S> {
         w.config = config;
         w.surface_ok = true;
         w.missing_since = None;
+        w.unanswered_since.set(None);
         if let Some(alpha) = &mut w.alpha { alpha.resize(&gpu.device, (size.width.max(1), size.height.max(1))); }
         #[cfg(debug_assertions)]
         super::pacing::TEST_STUCK_OVER.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -377,6 +380,7 @@ impl<S: 'static> Host<S> {
         w.config = config;
         w.surface_ok = true;
         w.missing_since = None;
+        w.unanswered_since.set(None);
         #[cfg(debug_assertions)]
         super::pacing::TEST_STUCK_OVER.store(true, std::sync::atomic::Ordering::Relaxed);
         w.alpha = alpha;
