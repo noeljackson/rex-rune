@@ -44,8 +44,9 @@ def main():
               f"dirty={short[4] if len(short)>4 else '?'} backoff={short[5] if len(short)>5 else '?'}")
     try:
         home = work/"home"; home.mkdir()
+        for rc in (".bashrc", ".zshrc"): (home / rc).write_text("PS1='$ '\n")
         spawn(["rex", "server", "run", "--listen", endpoint, "--restore=false", "--state-dir", work/"server"],
-              "server", dict(base, HOME=str(home), SHELL="/bin/bash", PS1="$ "))
+              "server", dict(base, HOME=str(home), SHELL="/bin/bash", ZDOTDIR=str(home)))
         wait(lambda: (work/"rex.sock").exists(), "server")
         sid = json.loads(rex("api", "call", "session.create", json.dumps({"label": "sleep", "initial_windows": [
             {"window_label": "A", "layout": {"block": {"flavor": "com.superlogical.terminal.shell"}}}]})))["session_id"]
@@ -65,7 +66,9 @@ def main():
         app_p = spawn([app, "--endpoint", endpoint, "--session", sid, "--config", cfg, "--window-size", "1000x700"], "app",
                       dict(env, PATH=f"{stub}:{env['PATH']}", REX_LINUX_NO_UPDATE_CHECK="1", REX_TRACE_PIPE="1",
                       **({"RUNE_TEST_STUCK_SURFACE": os.environ["STUCK"]} if os.environ.get("STUCK") else {}),
-                      **({"RUNE_TEST_ASLEEP": os.environ["ASLEEP"]} if os.environ.get("ASLEEP") else {})))
+                      **({"RUNE_TEST_ASLEEP": os.environ["ASLEEP"]} if os.environ.get("ASLEEP") else {}),
+                      **({"WINIT_TEST_DROP_FRAME_CALLBACKS": os.environ["UNSHOWN"]} if os.environ.get("UNSHOWN") else {}),
+                      **({"RUNE_PRESENT_MODE": os.environ["RUNE_PRESENT_MODE"]} if os.environ.get("RUNE_PRESENT_MODE") else {})))
         launched = time.monotonic()
         time.sleep(4)
         def shot(tag):
@@ -80,6 +83,23 @@ def main():
             return False
         assert typed("awake1"), "the pane did not update even before sleep"
         print("before sleep: screen updates: ok")
+        if os.environ.get("UNSHOWN"):
+            # The compositor stops answering frame callbacks for UNSHOWN seconds from start+FROM
+            # (WINIT_TEST_DROP_FRAME_CALLBACKS, debug builds): frames present and nothing shows.
+            # The window must replace its surface once, and draw once callbacks come back.
+            frm, length = map(float, os.environ["UNSHOWN"].split(","))
+            time.sleep(max(0, frm + 1 - (time.monotonic() - launched)))
+            during = typed("during")
+            print("while callbacks are dropped, screen updates:", "ok" if during else "FROZEN")
+            time.sleep(max(0, frm + length + 2 - (time.monotonic() - launched)))
+            log = (work/"app.log").read_text()
+            unshown = log.count("went unshown")
+            ok = typed("after")
+            print(f"callbacks dropped {length:.0f}s: unshown-replacements={unshown} gpu-errors={log.count('GPU error went uncaptured')}")
+            print("after callbacks come back, screen updates:", "ok" if ok else "FROZEN")
+            good = ok and 1 <= unshown <= 1 + int(length // 60)
+            print("PASS" if good else "FAIL")
+            return
         if os.environ.get("ASLEEP"):
             # A display asleep for ASLEEP seconds: every surface gives no drawable. The window
             # must not replace its surface in a loop, must raise no GPU errors, and must draw
@@ -88,6 +108,7 @@ def main():
             time.sleep(max(0, float(os.environ["STUCK"]) + asleep + 2 - (time.monotonic() - launched)))
             log = (work/"app.log").read_text()
             replaced = log.count("replacing the window"); errors = log.count("GPU error went uncaptured")
+            if "making both again" in log: print("note: a surface-only replacement fell back to a new device")
             print(f"asleep {asleep:.0f}s: replacements={replaced} gpu-errors={errors}")
             ok = typed("woke")
             print("after the display is back, screen updates:", "ok" if ok else "FROZEN")
@@ -116,17 +137,20 @@ def main():
                   re.findall(r"\((\d+)\)", line))
             print("PASS" if ok else "FAIL")
             return
-        probe(app_p.pid, "before off")
+        if os.environ.get("PROBE"): probe(app_p.pid, "before off")
         call(["wlr-randr", "--output", "HEADLESS-1", "--off"], env)
         print(f"output off for {off}s"); time.sleep(off / 2)
         rex("send", "-b", block, "echo while-asleep\n"); time.sleep(off / 2)
-        probe(app_p.pid, "end of off")
+        if os.environ.get("PROBE"): probe(app_p.pid, "end of off")
         call(["wlr-randr", "--output", "HEADLESS-1", "--on"], env)
         time.sleep(2)
-        probe(app_p.pid, "2s after on")
+        if os.environ.get("PROBE"): probe(app_p.pid, "2s after on")
         ok = typed("awake2")
-        probe(app_p.pid, "after typing")
+        if os.environ.get("PROBE"): probe(app_p.pid, "after typing")
         wchan = Path(f"/proc/{app_p.pid}/wchan").read_text()
+        stalls = list((work / "XDG_STATE_HOME" / "rex-linux" / "stalls").glob("*.txt")) if (work / "XDG_STATE_HOME" / "rex-linux" / "stalls").exists() else []
+        print(f"stall reports: {len(stalls)}")
+        if stalls: ok = False
         if not ok and os.environ.get("GDB_STATE"):
             sym = next(l.split()[2] for l in subprocess.check_output(["nm", f"/proc/{app_p.pid}/exe"], text=True).splitlines()
                        if l.split()[-1:] and "4rune6window9lifecycle" in l.split()[-1] and "4Host" in l.split()[-1] and "E5drain" in l.split()[-1])

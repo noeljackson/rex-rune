@@ -195,6 +195,10 @@ impl Window {
     /// No frame callbacks on this platform (`Window::reset_frame_callback`).
     pub fn reset_frame_callback(&self) {}
 
+    pub fn frame_callback_pending(&self) -> bool {
+        false
+    }
+
     #[inline]
     pub fn reset_dead_keys(&self) {
         // TODO?

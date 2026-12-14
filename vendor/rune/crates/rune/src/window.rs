@@ -37,7 +37,7 @@ mod create;
 mod native;
 use native::Native;
 mod win;
-use win::{StuckSurface, SurfaceRetries, SurfaceStep, STUCK_SURFACE, SURFACE_TRIES, Win};
+use win::{StuckSurface, SurfaceRetries, SurfaceStep, STUCK_SURFACE, SURFACE_TRIES, UNSHOWN_FRAME, Win};
 mod first_frame;
 use first_frame::FirstFrame;
 mod draw;
@@ -676,9 +676,41 @@ pub(crate) fn surface_config(surface: &wgpu::Surface, adapter: &wgpu::Adapter, (
     // backdrops, rune-fx blend modes). On Metal it costs `framebufferOnly`, but without it they
     // quietly fall back.
     config.usage |= caps.usages & wgpu::TextureUsages::COPY_SRC;
-    config.present_mode = wgpu::PresentMode::AutoVsync;
+    config.present_mode = present_mode(&caps.present_modes);
     config.desired_maximum_frame_latency = 2;
     Some((config, crate::render::translucency::mode(surface, adapter)))
+}
+
+/// How the window's frames go to the screen. Mailbox on Linux when the driver offers it: under
+/// FIFO, a present on NVIDIA/Wayland while the display is off waits inside the driver for the
+/// compositor, holding the UI thread for 20 s and more, and the window often stays frozen after the
+/// display wakes (4 of 6 runs of a 45 s display-off in the lab, against none with mailbox). Mailbox
+/// replaces a waiting frame instead of queueing behind it, so a present never blocks, and frames are
+/// still paced by frame callbacks (`pre_present_notify`), so nothing draws faster than before.
+/// `RUNE_PRESENT_MODE=fifo|mailbox|immediate|auto` overrides it.
+pub(crate) fn present_mode(offered: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    use wgpu::PresentMode::*;
+    let wanted = match std::env::var("RUNE_PRESENT_MODE").as_deref() {
+        Ok("fifo") => Some(Fifo),
+        Ok("mailbox") => Some(Mailbox),
+        Ok("immediate") => Some(Immediate),
+        Ok("auto") => Some(AutoVsync),
+        _ => None,
+    };
+    if let Some(mode) = wanted.filter(|m| *m == AutoVsync || offered.contains(m)) { return mode; }
+    if cfg!(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))) && offered.contains(&Mailbox) {
+        return Mailbox;
+    }
+    AutoVsync
+}
+
+#[cfg(test)]
+#[test]
+fn mailbox_is_taken_on_linux_when_offered() {
+    use wgpu::PresentMode::*;
+    let linux = cfg!(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")));
+    assert_eq!(present_mode(&[Fifo, Mailbox]), if linux { Mailbox } else { AutoVsync });
+    assert_eq!(present_mode(&[Fifo]), AutoVsync, "FIFO-only drivers keep vsync");
 }
 
 /// Follows a blend switch (`Tx::set_srgb_blend`) on a configured surface: reconfigures it for

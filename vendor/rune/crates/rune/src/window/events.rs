@@ -214,7 +214,13 @@ impl<S: 'static> Host<S> {
             return;
         }
         self.a11y_window_event(&event);
-        if !matches!(event, WindowEvent::RedrawRequested) && let Some(w) = &mut self.win { w.timer_frame.no_longer_quiet(); }
+        // A pointer moving with no button down may change nothing on screen; its frame builds
+        // first and takes no drawable if it draws what is there (`TimerFrame::quiet`), as a
+        // timer's does. A pointer sweeping a terminal presented every frame for nothing.
+        let quiet_move = matches!(event, WindowEvent::CursorMoved { .. }) && !self.rt.pointer_captured();
+        if !matches!(event, WindowEvent::RedrawRequested) && let Some(w) = &mut self.win {
+            if quiet_move { w.timer_frame.asked_quiet(Instant::now()); } else { w.timer_frame.no_longer_quiet(); }
+        }
         #[cfg(target_os = "macos")]
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(_))
             && let Some(w) = &mut self.win && let Some(pacing) = &mut w.native.pacing {
@@ -224,7 +230,7 @@ impl<S: 'static> Host<S> {
         // Someone is at the screen: a surface that stayed stuck after a replacement may be
         // replaced again (`StuckSurface`). A sleeping display gets none of these.
         if matches!(&event, WindowEvent::Focused(true) | WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::CursorEntered { .. })
-            && let Some(w) = &mut self.win { w.stuck.ready(); }
+            && let Some(w) = &mut self.win { w.stuck.ready(); w.unshown_stuck.ready(); }
         match event {
             WindowEvent::Focused(focused) => {
                 if !focused && let Some(w) = &mut self.win { w.clear_drag_preview(); }

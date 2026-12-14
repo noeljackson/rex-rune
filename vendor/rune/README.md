@@ -126,3 +126,44 @@ out of memory and the window's textures were lost. So a replacement happens once
 and the next only after a frame presents, after focus or input (which a sleeping display doesn't
 get), or after a minute. `RUNE_TEST_ASLEEP=<secs>` (debug) keeps every surface stuck for that long,
 as a sleeping display does; the lab check runs it for 120 and 200 s.
+
+### A pointer move that changes nothing draws nothing
+
+`window/events.rs`, `runtime/motion/live_latch.rs`. A pointer moving over a terminal presented a
+frame on every move (about 65 a second) though nothing on screen changed. Two things forced it: a
+`CursorMoved` marked the next frame not quiet, so it never compared its built instances with the
+last frame's (`Presented::unchanged`); and a `live_only` handler set `live_dirty`, which made
+`live_pending` true with no live value bound, so every such frame counted as moving. A move with
+no button held now asks for a quiet frame, and `live_dirty` counts as pending only when a live
+value is bound. Measured with `scripts/perf-bench.py` (pointer sweeping the window): 65.7 to 13.7
+frames a second. `scripts/hover-check.py` checks that hover feedback still draws.
+
+### A stuck surface is replaced on the same device
+
+`window/create.rs` (`Host::resurface`), `window/win.rs` (`Win::stuck_replace`), `window/notes.rs`
+(`FrameNote::Resurfaced`). A surface replaced because it gave no drawable gets a new
+`wgpu::Surface` on the device it already has, instead of a new device too. Making the device again
+asks the compositor about every adapter, which once held the UI thread 21 s after a display woke,
+and it drops every texture the window draws with. A device that is lost, or a new surface that
+won't take the old configuration, still goes through `reattach`.
+
+### A present the compositor never shows replaces the surface
+
+`window/any_host.rs` (`Host::check_unshown`, `unshown_deadline`), `window/win.rs`
+(`UNSHOWN_FRAME`, `Win::unanswered_since`, `Win::unshown_stuck`), `window/draw.rs`. After a
+workspace switch on NVIDIA/Hyprland, frames went on presenting and nothing reached the screen until
+something else made the compositor draw. On Wayland a shown window whose last present the compositor
+hasn't answered (`Window::frame_callback_pending`, vendored winit) for 2 s now replaces its surface
+on the same device, once; again only after an answered frame, input or focus, or a minute, so a
+window on a hidden workspace (never answered, correctly) doesn't churn.
+
+### Mailbox presentation on Linux
+
+`window.rs` (`present_mode`). Under FIFO, a present on NVIDIA/Wayland while the display is off
+waits inside the driver for the compositor (the UI thread sat in `vkQueuePresentKHR` ->
+`wl_display_dispatch_queue` for 20 s and more), and the window often stayed frozen after the
+display woke: 4 of 6 runs of a 45 s display-off in Rex Linux's lab
+(`scripts/stuck-surface-check.py <app> <dir> 45`), against 0 of 6 with mailbox. Mailbox replaces a
+waiting frame instead of queueing behind it, and frames are still paced by Wayland frame callbacks,
+so the frame rate is unchanged (`scripts/perf-bench.py`). Linux takes mailbox when the driver offers
+it and otherwise keeps `AutoVsync`; `RUNE_PRESENT_MODE=fifo|mailbox|immediate|auto` overrides it.

@@ -663,6 +663,21 @@ impl Window {
         self.window.maybe_queue_on_main(|w| w.reset_frame_callback());
     }
 
+    /// Whether a frame callback was requested (by
+    /// [`pre_present_notify`](Self::pre_present_notify)) and the compositor hasn't answered it.
+    /// A compositor answers once it has drawn the surface: one that stays unanswered while the
+    /// window is on screen means presented frames are not being shown.
+    ///
+    /// ## Platform-specific
+    /// - **Wayland:** As above.
+    /// - **Android / iOS / X11 / Web / Windows / macOS / Orbital:** Always `false`.
+    #[inline]
+    pub fn frame_callback_pending(&self) -> bool {
+        let _span = tracing::debug_span!("winit::Window::frame_callback_pending",).entered();
+
+        self.window.maybe_wait_on_main(|w| w.frame_callback_pending())
+    }
+
     /// Reset the dead key state of the keyboard.
     ///
     /// This is useful when a dead key is bound to trigger an action. Then

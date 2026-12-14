@@ -1855,6 +1855,11 @@ impl UnownedWindow {
         // X11 has no frame callbacks.
     }
 
+    #[inline]
+    pub fn frame_callback_pending(&self) -> bool {
+        false
+    }
+
     #[cfg(feature = "rwh_04")]
     #[inline]
     pub fn raw_window_handle_rwh_04(&self) -> rwh_04::RawWindowHandle {

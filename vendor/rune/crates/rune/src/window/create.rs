@@ -236,6 +236,9 @@ impl<S: 'static> Host<S> {
             surface_retries: SurfaceRetries::default(),
             missing_since: None,
             stuck: StuckSurface::default(),
+            stuck_replace: std::cell::Cell::new(false),
+            unanswered_since: std::cell::Cell::new(None),
+            unshown_stuck: StuckSurface::default(),
             window,
             backoff: Backoff::default(),
             hidden_pace: HiddenPace::default(),
@@ -297,6 +300,41 @@ impl<S: 'static> Host<S> {
     /// for presentation"). The same goes for a surface whose configuration a driver refused.
     /// The next frame draws with what this makes; `replace_lost_surface` gives the window up if
     /// this keeps failing.
+    /// Replaces only the window's surface, keeping the device and renderer that draw into it: for
+    /// a surface that stopped giving drawables while its device is fine (`STUCK_SURFACE`). Making
+    /// a device again is the slow part of `reattach` (it asks the compositor about every adapter,
+    /// which held the UI thread for 21 s once after a display woke), and the textures it holds
+    /// would have to be uploaded again. Falls back to `reattach` if the new surface won't take the
+    /// device's configuration.
+    pub(super) fn resurface(&mut self) -> Result<(), String> {
+        let Some((gpu, _)) = self.gpu.as_ref() else { return self.reattach() };
+        if gpu.is_lost() { return self.reattach(); }
+        let gpu = gpu.clone();
+        let Some(w) = self.win.as_mut() else { return Err("there is no window to draw into".into()) };
+        let window = w.window.clone();
+        w.presented = None;
+        drop(w.surface.take());
+        let surface = gpu.instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
+        if !gpu.adapter.is_surface_supported(&surface) { return self.reattach(); }
+        let size = window.inner_size();
+        let Some(w) = self.win.as_mut() else { return Err("the window closed while it made a new surface".into()) };
+        let mut config = w.config.clone();
+        (config.width, config.height) = (size.width.max(1), size.height.max(1));
+        if configure(&surface, &gpu, &config).is_err() {
+            drop(surface);
+            return self.reattach();
+        }
+        w.surface = Some(surface);
+        w.config = config;
+        w.surface_ok = true;
+        w.missing_since = None;
+        w.unanswered_since.set(None);
+        if let Some(alpha) = &mut w.alpha { alpha.resize(&gpu.device, (size.width.max(1), size.height.max(1))); }
+        #[cfg(debug_assertions)]
+        super::pacing::TEST_STUCK_OVER.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
     pub(super) fn reattach(&mut self) -> Result<(), String> {
         let Some(w) = self.win.as_mut() else { return Err("there is no window to draw into".into()) };
         let window = w.window.clone();
@@ -342,6 +380,7 @@ impl<S: 'static> Host<S> {
         w.config = config;
         w.surface_ok = true;
         w.missing_since = None;
+        w.unanswered_since.set(None);
         #[cfg(debug_assertions)]
         super::pacing::TEST_STUCK_OVER.store(true, std::sync::atomic::Ordering::Relaxed);
         w.alpha = alpha;
@@ -370,6 +409,18 @@ impl<S: 'static> Host<S> {
         let lost = self.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost());
         let surface_missing = self.win.as_ref().is_some_and(|w| !w.surface_ok || w.surface.is_none());
         if !lost && !surface_missing { return true; }
+        // A surface that gave no drawable on a device that is fine: a new surface on the same
+        // device, without the cost or risk of making the device again.
+        if !lost && self.win.as_ref().is_some_and(|w| w.stuck_replace.replace(false)) {
+            match self.resurface() {
+                Ok(()) => {
+                    self.shared.frame_notes.count(FrameNote::Resurfaced);
+                    eprintln!("rune: the window has a new surface on the same device");
+                    return true;
+                }
+                Err(error) => eprintln!("rune: a new surface on the same device failed, making both again: {error}"),
+            }
+        }
         let now = Instant::now();
         let Some(step) = self.win.as_mut().map(|w| w.surface_retries.attempt()) else { return false };
         if step == SurfaceStep::GiveUp {
