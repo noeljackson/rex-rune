@@ -59,13 +59,14 @@ Rune depends on, drop this directory and the `[patch.crates-io]` entry in the ro
 The `SUSPENDED` change is already in Rune upstream's own `vendor/winit.patch`. When Rex moves
 its Rune pin past `4b84c8bbf`, it carries the hunk itself and this backport goes with it.
 
-## `Window::frame_callback_pending`
+## `Window::frame_callbacks_answered`
 
-`src/window.rs`, `src/platform_impl/linux/{mod.rs, wayland/window/mod.rs, x11/window.rs}`, and a
-`false` stub on every other platform. Says whether a frame callback was requested and the compositor
-hasn't answered it, so an app can tell that presented frames are not being shown (a window on
-screen whose present stays unanswered). Rune uses it to replace a surface the compositor stopped
-drawing (`Host::check_unshown`).
+`src/window.rs`, `src/platform_impl/linux/{mod.rs, wayland/window/{mod.rs,state.rs}, x11/window.rs}`,
+and a `0` stub on every other platform. Counts the frame callbacks the compositor has answered, so
+an app can tell that presented frames are not being shown: a count that stops moving while the
+window presents on screen. (A first version reported whether a callback was outstanding; a window
+that presents continuously always has one, so it read every animating window as unshown.) Rune uses
+it to replace a surface the compositor stopped drawing (`Host::check_unshown`).
 
 Debug builds also read `WINIT_TEST_DROP_FRAME_CALLBACKS=<from>,<secs>` in
 `wayland/state.rs`: frame callbacks are dropped for `secs` seconds starting `from` seconds after the

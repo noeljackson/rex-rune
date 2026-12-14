@@ -1856,8 +1856,8 @@ impl UnownedWindow {
     }
 
     #[inline]
-    pub fn frame_callback_pending(&self) -> bool {
-        false
+    pub fn frame_callbacks_answered(&self) -> u64 {
+        0
     }
 
     #[cfg(feature = "rwh_04")]
