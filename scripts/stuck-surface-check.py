@@ -88,6 +88,7 @@ def main():
             time.sleep(max(0, float(os.environ["STUCK"]) + asleep + 2 - (time.monotonic() - launched)))
             log = (work/"app.log").read_text()
             replaced = log.count("replacing the window"); errors = log.count("GPU error went uncaptured")
+            if "making both again" in log: print("note: a surface-only replacement fell back to a new device")
             print(f"asleep {asleep:.0f}s: replacements={replaced} gpu-errors={errors}")
             ok = typed("woke")
             print("after the display is back, screen updates:", "ok" if ok else "FROZEN")

@@ -116,6 +116,9 @@ pub(super) struct Win {
     pub(super) missing_since: Option<Instant>,
     /// Whether a stuck surface may be replaced now (`StuckSurface`).
     pub(super) stuck: StuckSurface,
+    /// The surface is being replaced because it gave no drawable, not because its device went:
+    /// `replace_lost_surface` makes a new surface on the same device (`Host::resurface`).
+    pub(super) stuck_replace: std::cell::Cell<bool>,
     pub(super) window: Arc<Window>,
     /// When to redraw after a frame that had no drawable, or the next frame of motion when no
     /// display link paces it (macOS) (`Backoff`).

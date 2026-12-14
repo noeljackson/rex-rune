@@ -137,3 +137,12 @@ last frame's (`Presented::unchanged`); and a `live_only` handler set `live_dirty
 no button held now asks for a quiet frame, and `live_dirty` counts as pending only when a live
 value is bound. Measured with `scripts/perf-bench.py` (pointer sweeping the window): 65.7 to 13.7
 frames a second. `scripts/hover-check.py` checks that hover feedback still draws.
+
+### A stuck surface is replaced on the same device
+
+`window/create.rs` (`Host::resurface`), `window/win.rs` (`Win::stuck_replace`), `window/notes.rs`
+(`FrameNote::Resurfaced`). A surface replaced because it gave no drawable gets a new
+`wgpu::Surface` on the device it already has, instead of a new device too. Making the device again
+asks the compositor about every adapter, which once held the UI thread 21 s after a display woke,
+and it drops every texture the window draws with. A device that is lost, or a new surface that
+won't take the old configuration, still goes through `reattach`.

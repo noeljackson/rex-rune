@@ -5193,6 +5193,7 @@ fn debug_info_carries_the_window_frame_counts() {
         "stale suspensions cleared by a paint",
         "frame callbacks reset",
         "surfaces replaced after no drawable",
+        "of those, on the same device",
         "last drawn at",
         "stalls noticed while on screen",
     ] {

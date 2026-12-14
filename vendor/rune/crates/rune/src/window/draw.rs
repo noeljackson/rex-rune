@@ -205,6 +205,7 @@ impl<S: 'static> Host<S> {
                     eprintln!("rune: no drawable for {}s, replacing the window's surface", STUCK_SURFACE.as_secs());
                     self.shared.frame_notes.count(FrameNote::SurfaceReplaced);
                     l.surface_ok = false;
+                    l.stuck_replace.set(true);
                     l.missing_since = None;
                     l.backoff_step(BackoffEvent::At(now + OCCLUDED_RETRY));
                     self.frame_reports.skipped();
