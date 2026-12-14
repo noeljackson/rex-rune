@@ -123,7 +123,7 @@ pub(super) struct Win {
     /// When the last present went out, while the compositor hasn't answered its frame callback.
     /// A shown window whose present stays unanswered for `UNSHOWN_FRAME` is not being shown: the
     /// surface is replaced, as for one that gives no drawable (`Host::check_unshown`).
-    pub(super) unanswered_since: std::cell::Cell<Option<Instant>>,
+    pub(super) unanswered_since: std::cell::Cell<Option<(Instant, u64)>>,
     /// Whether an unshown surface may be replaced now. Its own guard, reset only by a frame the
     /// compositor answered or by the user: a present proves nothing here (a window on a hidden
     /// workspace presents and is never answered), so sharing `stuck` would replace every 2 s.

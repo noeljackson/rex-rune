@@ -27,7 +27,10 @@ def main():
                  ("mouse", 6, "__mouse__"),
                  # Like a working day: 6 sessions, 30 tabs, a big window, the pointer moving and one
                  # pane printing.
-                 ("real", 5, "__real__"))
+                 ("real", 5, "__real__"),
+                 # An agent's spinner: one short line redrawn in place ten times a second, in a big
+                 # window, the way a coding agent's status line animates.
+                 ("spinner", 1, "while :; do for c in '|' / - '\\\\'; do printf '\\r%s working' \"$c\"; sleep 0.1; done; done"))
     only = os.environ.get("ONLY")
     for name, tabs, cmd in scenarios:
         if only and name != only:
@@ -84,7 +87,7 @@ def run(app, work, tabs, cmd, window):
               dict(base, WLR_BACKENDS="headless", WLR_RENDERER="vulkan", WLR_HEADLESS_OUTPUTS="1"))
         wait(lambda: marker.exists() and marker.read_text().strip(), "compositor")
         env = dict(base, WAYLAND_DISPLAY=marker.read_text().strip())
-        big = os.environ.get("BENCH_SCENARIO") == "real"
+        big = os.environ.get("BENCH_SCENARIO") in ("real", "spinner")
         call(["wlr-randr", "--output", "HEADLESS-1", "--custom-mode", "1720x1400@60" if big else "1400x900@60"], env)
         cfg = work / "ws.json"
         cfg.write_text(json.dumps({"hosts": [{"label": "B", "endpoint": endpoint}], "last_host": endpoint,

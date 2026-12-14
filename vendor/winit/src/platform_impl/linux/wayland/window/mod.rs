@@ -308,11 +308,10 @@ impl Window {
         self.window_state.lock().unwrap().frame_callback_reset();
     }
 
-    /// Whether a frame callback was asked for and the compositor hasn't answered it
-    /// (`Window::frame_callback_pending`).
+    /// How many frame callbacks the compositor has answered (`Window::frame_callbacks_answered`).
     #[inline]
-    pub fn frame_callback_pending(&self) -> bool {
-        self.window_state.lock().unwrap().frame_callback_state() == state::FrameCallbackState::Requested
+    pub fn frame_callbacks_answered(&self) -> u64 {
+        self.window_state.lock().unwrap().frame_callbacks_answered()
     }
 
     #[inline]

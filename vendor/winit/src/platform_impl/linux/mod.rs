@@ -557,8 +557,8 @@ impl Window {
     }
 
     #[inline]
-    pub fn frame_callback_pending(&self) -> bool {
-        x11_or_wayland!(match self; Window(w) => w.frame_callback_pending())
+    pub fn frame_callbacks_answered(&self) -> u64 {
+        x11_or_wayland!(match self; Window(w) => w.frame_callbacks_answered())
     }
 
     #[inline]

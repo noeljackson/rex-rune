@@ -111,13 +111,13 @@ impl<S: 'static> Host<S> {
     fn check_unshown(&mut self, event_loop: &ActiveEventLoop, now: Instant) {
         let shown = self.life.uncovered();
         let Some(w) = self.win.as_mut() else { return };
-        let Some(since) = w.unanswered_since.get() else { return };
+        let Some((since, answered)) = w.unanswered_since.get() else { return };
         if !shown || w.minimized() || !is_wayland(event_loop) {
             w.unanswered_since.set(None);
             return;
         }
-        if !w.window.frame_callback_pending() {
-            // The compositor drew the frame: frames reach the screen.
+        if w.window.frame_callbacks_answered() != answered {
+            // The compositor answered a callback since: frames reach the screen.
             w.unanswered_since.set(None);
             w.unshown_stuck.ready();
             return;
@@ -135,7 +135,7 @@ impl<S: 'static> Host<S> {
     /// When the unshown-frame watch next needs the loop awake (`check_unshown`).
     pub(super) fn unshown_deadline(&self) -> Option<Instant> {
         let w = self.shown_win()?;
-        w.unanswered_since.get().map(|since| since + UNSHOWN_FRAME)
+        w.unanswered_since.get().map(|(since, _)| since + UNSHOWN_FRAME)
     }
 
     /// Runs `f` inside the app's turn scope, entered once however deep the turn's calls go.

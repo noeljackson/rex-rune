@@ -152,8 +152,9 @@ won't take the old configuration, still goes through `reattach`.
 `window/any_host.rs` (`Host::check_unshown`, `unshown_deadline`), `window/win.rs`
 (`UNSHOWN_FRAME`, `Win::unanswered_since`, `Win::unshown_stuck`), `window/draw.rs`. After a
 workspace switch on NVIDIA/Hyprland, frames went on presenting and nothing reached the screen until
-something else made the compositor draw. On Wayland a shown window whose last present the compositor
-hasn't answered (`Window::frame_callback_pending`, vendored winit) for 2 s now replaces its surface
+something else made the compositor draw. On Wayland a shown window whose presents the compositor
+hasn't answered for 2 s (no callback answered since, `Window::frame_callbacks_answered`, vendored
+winit) now replaces its surface
 on the same device, once; again only after an answered frame, input or focus, or a minute, so a
 window on a hidden workspace (never answered, correctly) doesn't churn.
 

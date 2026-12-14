@@ -663,19 +663,20 @@ impl Window {
         self.window.maybe_queue_on_main(|w| w.reset_frame_callback());
     }
 
-    /// Whether a frame callback was requested (by
-    /// [`pre_present_notify`](Self::pre_present_notify)) and the compositor hasn't answered it.
-    /// A compositor answers once it has drawn the surface: one that stays unanswered while the
-    /// window is on screen means presented frames are not being shown.
+    /// How many frame callbacks (requested by [`pre_present_notify`](Self::pre_present_notify))
+    /// the compositor has answered since the window was made. A compositor answers once it has
+    /// drawn the surface, so a count that stops moving while the window presents on screen
+    /// means its frames are not being shown. Whether one is outstanding at a given moment says
+    /// nothing: a window that presents continuously always has one.
     ///
     /// ## Platform-specific
     /// - **Wayland:** As above.
-    /// - **Android / iOS / X11 / Web / Windows / macOS / Orbital:** Always `false`.
+    /// - **Android / iOS / X11 / Web / Windows / macOS / Orbital:** Always `0`.
     #[inline]
-    pub fn frame_callback_pending(&self) -> bool {
-        let _span = tracing::debug_span!("winit::Window::frame_callback_pending",).entered();
+    pub fn frame_callbacks_answered(&self) -> u64 {
+        let _span = tracing::debug_span!("winit::Window::frame_callbacks_answered",).entered();
 
-        self.window.maybe_wait_on_main(|w| w.frame_callback_pending())
+        self.window.maybe_wait_on_main(|w| w.frame_callbacks_answered())
     }
 
     /// Reset the dead key state of the keyboard.
