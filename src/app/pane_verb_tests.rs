@@ -460,7 +460,9 @@ fn select_all_selects_the_whole_terminal_through_its_worker_and_copy_takes_it() 
     let mut frame = renderer.frame(&terminal).unwrap();
     frame.selection_revision = controller.revision;
     model.lock().unwrap().frame = Some(Arc::new(frame));
-    rt.update(move |s, _| s.refresh_terminal(&key));
+    rt.update(move |s, _| {
+        s.refresh_terminal(&key);
+    });
     rt.frame(1. / 60.);
 
     secondary_click(&mut rt, "grid:block:a");

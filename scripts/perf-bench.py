@@ -30,6 +30,9 @@ def main():
                  ("real", 5, "__real__"),
                  # An agent's spinner: one short line redrawn in place ten times a second, in a big
                  # window, the way a coding agent's status line animates.
+                 # 20 tabs, every one printing, each visited once, one on screen: what hidden
+                 # panes with output cost.
+                 ("allout", 20, "__allout__"),
                  ("spinner", 1, "while :; do for c in '|' / - '\\\\'; do printf '\\r%s working' \"$c\"; sleep 0.1; done; done"))
     only = os.environ.get("ONLY")
     for name, tabs, cmd in scenarios:
@@ -105,6 +108,11 @@ def run(app, work, tabs, cmd, window):
                                      env=base, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             procs.append(typer)
             cmd = None
+        if cmd == "__allout__":
+            for _, block in windows:
+                rex("send", "-b", block, "while :; do seq 1 20; sleep 0.1; done\n")
+            os.environ["BENCH_VISIT"] = "1"
+            cmd = None
         real = cmd == "__real__"
         if real:
             cmd = "__mouse__"
@@ -132,32 +140,7 @@ def run(app, work, tabs, cmd, window):
         time.sleep(4)
         pid = app_p.pid
         def ticks(path): return sum(int(x) for x in Path(path).read_text().rsplit(")", 1)[1].split()[11:13])
-        def drawn():
-            # The window's own count of frames that reached the screen (FrameNotes), read once.
-            sym = next(l.split()[-1] for l in subprocess.check_output(["nm", f"/proc/{pid}/exe"], text=True).splitlines()
-                       if "4rune6window9lifecycle" in l and "4Host" in l and "E5drain" in l)
-            out = subprocess.run(["sudo", "-n", "gdb", "-nx", "-batch", "-p", str(pid), "-ex", "set pagination off",
-                "-ex", f"break {sym}", "-ex", "continue", "-ex", "frame 1",
-                "-ex", "p (*self).shared.ptr.pointer.data.frame_notes.counts[0].v.value", "-ex", "detach"],
-                capture_output=True, text=True, timeout=60).stdout
-            m = re.search(r"^\$1 = .*\((\d+)\)", out, re.M)
-            return int(m.group(1)) if m else None
-        f0 = drawn()
-        p0, u0, t0 = ticks(f"/proc/{pid}/stat"), ticks(f"/proc/{pid}/task/{pid}/stat"), time.monotonic()
-        log = work / "app.log"; mark = log.stat().st_size
-        time.sleep(window)
-        p1, u1, t1 = ticks(f"/proc/{pid}/stat"), ticks(f"/proc/{pid}/task/{pid}/stat"), time.monotonic()
-        f1 = drawn()
-        (work / "probe.txt").write_text(f"frames {f0} -> {f1}\n")
-        if cmd:
-            screen = rex("block", "call", "format", '{"format":"text","trim":true,"max_bytes":4000}', "-b", first)
-            (work / "screen.txt").write_text(screen)
-            call(["grim", "-o", "HEADLESS-1", work / "shot.png"], env)
-            assert "parse error" not in screen and screen.count("\\n1") + screen.count("\n1") > 0 or any(ch.isdigit() for ch in screen[-120:]), \
-                f"the output command did not reach the pane: {screen[-300:]}"
-        dt = t1 - t0
-        rss = int(re.search(r"VmRSS:\s+(\d+)", Path(f"/proc/{pid}/status").read_text()).group(1)) / 1024
-        threads = len(os.listdir(f"/proc/{pid}/task"))
+        visited_threads = None
         if os.environ.get("BENCH_VISIT"):
             # Click every tab in the sidebar, so each pane's worker starts, as a working day does;
             # then count. (The server's session.focus_window doesn't move a desktop client, which
@@ -173,7 +156,7 @@ def run(app, work, tabs, cmd, window):
                 drv.stdin.write(f"move 90 {y}\ndown 272\nup 272\n"); drv.stdin.flush()
                 time.sleep(0.6)
             time.sleep(2)
-            threads = len(os.listdir(f"/proc/{pid}/task"))
+            visited_threads = len(os.listdir(f"/proc/{pid}/task"))
             call(["grim", "-o", "HEADLESS-1", work / "visited.png"], env)
             # Each visited pane still draws its output: type into the first, read the screen.
             drv.stdin.write("move 90 130\ndown 272\nup 272\n"); drv.stdin.flush(); time.sleep(1)
@@ -181,6 +164,39 @@ def run(app, work, tabs, cmd, window):
             rex("send", "-b", windows[0][1], "echo visited-ok\n"); time.sleep(1.5)
             call(["grim", "-o", "HEADLESS-1", work / "after.png"], env)
             assert hashlib.sha256((work / "after.png").read_bytes()).hexdigest() != a, "a visited pane didn't draw its output"
+        def drawn():
+            # The window's own count of frames that reached the screen (FrameNotes), read once.
+            sym = next(l.split()[-1] for l in subprocess.check_output(["nm", f"/proc/{pid}/exe"], text=True).splitlines()
+                       if "4rune6window9lifecycle" in l and "4Host" in l and "E5drain" in l)
+            out = subprocess.run(["sudo", "-n", "gdb", "-nx", "-batch", "-p", str(pid), "-ex", "set pagination off",
+                "-ex", f"break {sym}", "-ex", "continue", "-ex", "frame 1",
+                "-ex", "p (*self).shared.ptr.pointer.data.frame_notes.counts[0].v.value", "-ex", "detach"],
+                capture_output=True, text=True, timeout=60).stdout
+            m = re.search(r"^\$1 = .*\((\d+)\)", out, re.M)
+            return int(m.group(1)) if m else None
+        f0 = drawn()
+        if os.environ.get("BENCH_SAMPLE"):
+            # Where the UI thread's time goes: stack samples, written to samples.txt.
+            with (work / "samples.txt").open("w") as f:
+                for _ in range(int(os.environ["BENCH_SAMPLE"])):
+                    r = subprocess.run(["sudo", "-n", "gdb", "-nx", "-batch", "-p", str(pid), "-ex", "set pagination off",
+                                        "-ex", "thread 1", "-ex", "bt 60", "-ex", "detach"], capture_output=True, text=True, timeout=30)
+                    f.write("=== sample\n" + "\n".join(l for l in r.stdout.splitlines() if l.startswith("#")) + "\n")
+        p0, u0, t0 = ticks(f"/proc/{pid}/stat"), ticks(f"/proc/{pid}/task/{pid}/stat"), time.monotonic()
+        log = work / "app.log"; mark = log.stat().st_size
+        time.sleep(window)
+        p1, u1, t1 = ticks(f"/proc/{pid}/stat"), ticks(f"/proc/{pid}/task/{pid}/stat"), time.monotonic()
+        f1 = drawn()
+        (work / "probe.txt").write_text(f"frames {f0} -> {f1}\n")
+        if cmd:
+            screen = rex("block", "call", "format", '{"format":"text","trim":true,"max_bytes":4000}', "-b", first)
+            (work / "screen.txt").write_text(screen)
+            call(["grim", "-o", "HEADLESS-1", work / "shot.png"], env)
+            assert "parse error" not in screen and screen.count("\\n1") + screen.count("\n1") > 0 or any(ch.isdigit() for ch in screen[-120:]), \
+                f"the output command did not reach the pane: {screen[-300:]}"
+        dt = t1 - t0
+        rss = int(re.search(r"VmRSS:\s+(\d+)", Path(f"/proc/{pid}/status").read_text()).group(1)) / 1024
+        threads = visited_threads or len(os.listdir(f"/proc/{pid}/task"))
         stats = log.read_bytes()[mark:].decode(errors="replace")
         lines = re.findall(r"frame-stats n=(\d+) p50=([\d.]+)ms p95=([\d.]+)ms", stats)
         frames = (f1 - f0) if f0 is not None and f1 is not None else sum(int(n) for n, _, _ in lines)
