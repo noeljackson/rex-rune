@@ -7,6 +7,20 @@ use tokio_tungstenite::tungstenite::Message;
 
 pub const PROTOCOL: &str = "rex.data.terminal.v1";
 
+/// The WebSocket settings for a terminal's data connection. tungstenite zero-fills its read
+/// buffer up to the buffer's size before every read (`FrameCodec::read_in`); at the 128 KiB
+/// default, twenty panes printing spent a tenth of the host thread's time in that memset for
+/// messages of a few hundred bytes. A terminal message is at most 64 KiB, so 16 KiB reads
+/// cover the usual message in one and a large one in a few.
+pub fn data_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default().read_buffer_size(16 * 1024)
+}
+
+/// A terminal data connection to `endpoint`, with `data_config`.
+pub async fn data_socket(endpoint: &str) -> anyhow::Result<Socket> {
+    crate::transport::socket_with_config(endpoint, "/api/data", PROTOCOL, Some(data_config())).await
+}
+
 #[derive(Debug)]
 pub struct HandshakeRejected(pub u8);
 impl std::fmt::Display for HandshakeRejected {

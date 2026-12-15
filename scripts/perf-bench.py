@@ -41,7 +41,7 @@ def main():
         os.environ["BENCH_SCENARIO"] = name
         results[name] = run(app, work / name, tabs, cmd, window)
         r = results[name]
-        print(f"{name:<7} cpu {r['cpu']:5.1f}%  ui {r['ui']:5.1f}%  rss {r['rss']:4.0f} MB  threads {r['threads']:3d}  "
+        print(f"{name:<7} cpu {r['cpu']:5.1f}%  ui {r['ui']:5.1f}%  host {r['host']:5.1f}%  rss {r['rss']:4.0f} MB  threads {r['threads']:3d}  "
               f"frames/s {r['fps']:5.1f}  frame p50 {r['p50']}  p95 {r['p95']}", flush=True)
     (work / "bench.json").write_text(json.dumps(results, indent=1))
 
@@ -175,6 +175,11 @@ def run(app, work, tabs, cmd, window):
             m = re.search(r"^\$1 = .*\((\d+)\)", out, re.M)
             return int(m.group(1)) if m else None
         f0 = drawn()
+        if os.environ.get("BENCH_PERF"):
+            # A CPU profile of the whole process over the window (perf, call graphs).
+            subprocess.run(["sudo", "-n", "perf", "record", "-F", "999", "-g", "--call-graph", "dwarf,16384",
+                            "-p", str(pid), "-o", str(work / "perf.data"), "--", "sleep", os.environ["BENCH_PERF"]],
+                           capture_output=True, timeout=120)
         if os.environ.get("BENCH_SAMPLE"):
             # Where the UI thread's time goes: stack samples, written to samples.txt.
             with (work / "samples.txt").open("w") as f:
@@ -182,10 +187,15 @@ def run(app, work, tabs, cmd, window):
                     r = subprocess.run(["sudo", "-n", "gdb", "-nx", "-batch", "-p", str(pid), "-ex", "set pagination off",
                                         "-ex", "thread 1", "-ex", "bt 60", "-ex", "detach"], capture_output=True, text=True, timeout=30)
                     f.write("=== sample\n" + "\n".join(l for l in r.stdout.splitlines() if l.startswith("#")) + "\n")
+        def host_ticks():
+            return sum(ticks(f"/proc/{pid}/task/{t}/stat") for t in os.listdir(f"/proc/{pid}/task")
+                       if Path(f"/proc/{pid}/task/{t}/comm").read_text().strip() == "rex-host")
+        h0 = host_ticks()
         p0, u0, t0 = ticks(f"/proc/{pid}/stat"), ticks(f"/proc/{pid}/task/{pid}/stat"), time.monotonic()
         log = work / "app.log"; mark = log.stat().st_size
         time.sleep(window)
         p1, u1, t1 = ticks(f"/proc/{pid}/stat"), ticks(f"/proc/{pid}/task/{pid}/stat"), time.monotonic()
+        h1 = host_ticks()
         f1 = drawn()
         (work / "probe.txt").write_text(f"frames {f0} -> {f1}\n")
         if cmd:
@@ -202,7 +212,7 @@ def run(app, work, tabs, cmd, window):
         frames = (f1 - f0) if f0 is not None and f1 is not None else sum(int(n) for n, _, _ in lines)
         p50 = f"{max(float(x) for _, x, _ in lines):.2f}ms" if lines else "-"
         p95 = f"{max(float(x) for _, _, x in lines):.2f}ms" if lines else "-"
-        return {"cpu": (p1 - p0) / dt, "ui": (u1 - u0) / dt, "rss": rss, "threads": threads,
+        return {"cpu": (p1 - p0) / dt, "ui": (u1 - u0) / dt, "host": (h1 - h0) / dt, "rss": rss, "threads": threads,
                 "fps": frames / dt, "p50": p50, "p95": p95}
     finally:
         for p in reversed(procs): p.terminate()

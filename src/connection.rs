@@ -2503,7 +2503,7 @@ async fn run_data(
         let result: Result<bool> = async {
             let mut socket = None;
             if let (Some(previous), Some(state)) = (&welcome, &stream) {
-                let mut next = transport::socket(&endpoint, "/api/data", wire::PROTOCOL).await?;
+                let mut next = wire::data_socket(&endpoint).await?;
                 if let Ok(resumed) = wire::resume(&mut next, &previous.token, state.received).await {
                     anyhow::ensure!(resumed.nonce == previous.nonce, "Rex changed nonce during resume");
                     welcome = Some(resumed); socket = Some(next);
@@ -2658,7 +2658,7 @@ async fn open_data(
             .await
             .context("Rex host did not hand out a data ticket in time")??
             .map_err(anyhow::Error::msg)?;
-        let mut next = transport::socket(endpoint, "/api/data", wire::PROTOCOL).await?;
+        let mut next = wire::data_socket(endpoint).await?;
         match wire::handshake(&mut next, &ticket.token).await {
             Ok(welcome) => return Ok((next, welcome)),
             // The pool removed this single-use token before handing it out. The
