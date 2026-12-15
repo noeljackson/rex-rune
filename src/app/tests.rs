@@ -5304,7 +5304,8 @@ fn a_new_terminal_frame_reaches_the_screen_through_the_wake_threads_update() {
         "the view drew instances for the first frame"
     );
     let k = key.clone();
-    rt.update(move |s, _| s.refresh_terminal(&k));
+    // As the wake thread does it: a pane on screen says its frame changed the view.
+    rt.update_if(move |s, _| s.refresh_terminal(&k));
     rt.frame(1. / 60.);
     assert_ne!(
         instance_bits(&rt),
@@ -5321,4 +5322,47 @@ fn a_new_terminal_frame_reaches_the_screen_through_the_wake_threads_update() {
         "and the screen shows it: a copied frame that never reaches the screen is the freeze"
     );
     std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn a_pane_off_screen_copies_its_frame_without_redrawing_the_window() {
+    // Twenty tabs printing, one on screen: the nineteen others must not rebuild the window on
+    // every frame they store. Their frame is copied (switching to the tab shows it at once),
+    // and refresh_terminal says the view didn't change.
+    let mut ws = workspace();
+    let (sender, _commands) = flume::unbounded();
+    live_terminal(&mut ws, "block:off-screen", &sender);
+    let key = ws.term_key("block:off-screen");
+    assert!(
+        !ws.visible_terminal_keys().contains(&key),
+        "the fixture pane is not on screen"
+    );
+    let frame = {
+        let term = &ws.terminals[&key];
+        let mut m = term.connection.model.lock().unwrap();
+        let mut t = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
+            cols: 20,
+            rows: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        t.vt_write(b"hidden output");
+        let f = std::sync::Arc::new(
+            rex_linux::terminal::Renderer::new()
+                .unwrap()
+                .frame(&t)
+                .unwrap(),
+        );
+        m.frame = Some(f.clone());
+        f
+    };
+    assert!(
+        !ws.refresh_terminal(&key),
+        "an off-screen pane changes nothing the window draws"
+    );
+    assert!(
+        std::sync::Arc::ptr_eq(ws.terminals[&key].frame.as_ref().unwrap(), &frame),
+        "but it holds the new frame, ready for when its tab is shown"
+    );
+    std::fs::remove_file(&ws.settings_path).ok();
 }

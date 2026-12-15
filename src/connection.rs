@@ -149,8 +149,11 @@ pub struct PaneNotes {
 pub(crate) struct StreamWatch {
     /// Input went to the pane and no output followed for this long.
     pub echo: Duration,
-    /// The pane is on screen and its stream has been silent this long.
+    /// The pane is on screen and its stream has been silent this long: it is pinged, and
+    /// resumed only if the ping goes unanswered for `pong`.
     pub quiet: Duration,
+    /// How long a ping may go unanswered before the stream counts as dead.
+    pub pong: Duration,
     /// A pane that is not on screen still draws output this often, so a pane whose
     /// visibility was never updated cannot keep an old frame.
     pub hidden_frame: Duration,
@@ -158,9 +161,26 @@ pub(crate) struct StreamWatch {
     pub check: Duration,
 }
 impl StreamWatch {
+    /// `DEFAULT`, with `REX_TEST_QUIET_SECS` (debug builds) shortening the quiet limit for a
+    /// lab check against a real server.
+    pub fn configured() -> Self {
+        #[cfg(debug_assertions)]
+        if let Some(secs) = std::env::var("REX_TEST_QUIET_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            return Self {
+                quiet: Duration::from_secs(secs),
+                ..Self::DEFAULT
+            };
+        }
+        Self::DEFAULT
+    }
+
     pub const DEFAULT: Self = Self {
         echo: Duration::from_secs(3),
         quiet: Duration::from_secs(30),
+        pong: Duration::from_secs(10),
         hidden_frame: Duration::from_secs(1),
         check: Duration::from_secs(1),
     };
@@ -1133,7 +1153,7 @@ fn reconcile(
                 sender.clone(),
                 data_commands,
                 pane,
-                StreamWatch::DEFAULT,
+                StreamWatch::configured(),
             ));
             workers.insert(
                 id.clone(),
@@ -2483,7 +2503,7 @@ async fn run_data(
         let result: Result<bool> = async {
             let mut socket = None;
             if let (Some(previous), Some(state)) = (&welcome, &stream) {
-                let mut next = transport::socket(&endpoint, "/api/data", wire::PROTOCOL).await?;
+                let mut next = wire::data_socket(&endpoint).await?;
                 if let Ok(resumed) = wire::resume(&mut next, &previous.token, state.received).await {
                     anyhow::ensure!(resumed.nonce == previous.nonce, "Rex changed nonce during resume");
                     welcome = Some(resumed); socket = Some(next);
@@ -2510,14 +2530,16 @@ async fn run_data(
             let mut heard = Instant::now();
             let mut drawn = Instant::now();
             let mut awaiting_echo: Option<Instant> = None;
+            let mut pinged: Option<Instant> = None;
             loop {
                 // A pane on screen draws on the next tick; one that is not draws at most once
                 // per `hidden_frame`, so a stale visibility can delay a frame, never keep it.
                 let may_draw = visible || drawn.elapsed() >= watch.hidden_frame;
                 tokio::select! {
-                    bytes = wire::next_binary(&mut socket) => {
-                        let bytes = bytes?;
+                    data = wire::next_data(&mut socket) => {
                         heard = Instant::now();
+                        pinged = None;
+                        let wire::Data::Binary(bytes) = data? else { continue };
                         awaiting_echo = None;
                         shared.note(|n| { n.messages += 1; n.bytes += bytes.len() as u64; });
                         if let Err(error) = stream.feed(&bytes) { welcome = None; return Err(error); }
@@ -2548,10 +2570,18 @@ async fn run_data(
                             crate::pipe_trace::event("resync", format!("{} echo", crate::pipe_trace::block(&block)));
                             return Ok(false);
                         }
-                        if visible && now - heard >= watch.quiet {
+                        // A pane on screen that has been quiet a while is asked whether its
+                        // connection is alive; a quiet terminal answers the ping and stays. Only
+                        // a ping left unanswered resumes the stream.
+                        if let Some(at) = pinged && now - at >= watch.pong {
                             shared.note(|n| n.quiet_resyncs += 1);
-                            crate::pipe_trace::event("resync", format!("{} quiet", crate::pipe_trace::block(&block)));
+                            crate::pipe_trace::event("resync", format!("{} no pong", crate::pipe_trace::block(&block)));
                             return Ok(false);
+                        }
+                        if visible && pinged.is_none() && now - heard >= watch.quiet {
+                            use futures_util::SinkExt;
+                            socket.send(tokio_tungstenite::tungstenite::Message::Ping(Vec::new().into())).await?;
+                            pinged = Some(now);
                         }
                     }
                     _ = tick.tick(), if may_draw && commands.is_empty() && (dirty || stream.terminal.as_ref().is_some_and(|t| selection.autoscrolling(t))) => {
@@ -2628,7 +2658,7 @@ async fn open_data(
             .await
             .context("Rex host did not hand out a data ticket in time")??
             .map_err(anyhow::Error::msg)?;
-        let mut next = transport::socket(endpoint, "/api/data", wire::PROTOCOL).await?;
+        let mut next = wire::data_socket(endpoint).await?;
         match wire::handshake(&mut next, &ticket.token).await {
             Ok(welcome) => return Ok((next, welcome)),
             // The pool removed this single-use token before handing it out. The

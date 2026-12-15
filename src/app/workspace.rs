@@ -869,17 +869,23 @@ impl Workspace {
         self.share_preferences();
     }
 
-    pub fn refresh_terminal(&mut self, key: &(HostId, String)) {
+    /// Copies `key`'s new frame. Returns whether the window shows anything it changed: a pane
+    /// on screen, a find bar over it, or a notice the frame carried. A pane off screen draws
+    /// nothing, and its tab's title and activity come through the host model, not its frame.
+    pub fn refresh_terminal(&mut self, key: &(HostId, String)) -> bool {
         let visible = self.visible_terminal_keys().contains(key);
         let font = self.settings.font_size;
+        let mut shown = visible;
         if let Some(term) = self.terminals.get_mut(key) {
             term.refresh();
             term.cache_images(self.images.as_ref());
+            shown |= term.notice.is_some() || term.search.is_some();
             if self.window_focused && visible {
                 term.resize_if_owner(font);
             }
         }
         self.place_find(key);
+        shown
     }
 
     pub fn update_title(&mut self, tx: &mut Tx) {
