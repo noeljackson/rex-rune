@@ -122,10 +122,14 @@ impl<S: 'static> Host<S> {
             w.unshown_stuck.ready();
             return;
         }
-        if now.duration_since(since) < UNSHOWN_FRAME || !w.unshown_stuck.replace(now) { return; }
+        if now.duration_since(since) < UNSHOWN_FRAME { return; }
+        // Past the bound either way: the watch ends here, so its deadline can't stay in the past
+        // and turn the loop at once forever (a window on a hidden workspace, never answered,
+        // spun a core). The next present starts a new watch.
+        w.unanswered_since.set(None);
+        if !w.unshown_stuck.replace(now) { return; }
         eprintln!("rune: a frame went unshown for {}s, replacing the window's surface", UNSHOWN_FRAME.as_secs());
         self.shared.frame_notes.count(FrameNote::SurfaceReplaced);
-        w.unanswered_since.set(None);
         w.surface_ok = false;
         w.stuck_replace.set(true);
         w.window.reset_frame_callback();
