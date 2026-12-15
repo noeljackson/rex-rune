@@ -75,9 +75,25 @@ impl std::fmt::Display for DataClosed {
 impl std::error::Error for DataClosed {}
 
 pub async fn next_binary(socket: &mut Socket) -> Result<Vec<u8>> {
+    Ok(match next_data(socket).await? {
+        Data::Binary(bytes) => bytes,
+        Data::Pong => Vec::new(),
+    })
+}
+
+/// What a data connection delivered: terminal bytes, or the answer to a ping.
+pub enum Data {
+    Binary(Vec<u8>),
+    Pong,
+}
+
+/// `next_binary`, also reporting a pong, which says the connection is alive while the
+/// terminal is quiet. The server answers a WebSocket ping on a data connection.
+pub async fn next_data(socket: &mut Socket) -> Result<Data> {
     loop {
         match socket.next().await {
-            Some(Ok(Message::Binary(bytes))) => return Ok(bytes.to_vec()),
+            Some(Ok(Message::Binary(bytes))) => return Ok(Data::Binary(bytes.to_vec())),
+            Some(Ok(Message::Pong(_))) => return Ok(Data::Pong),
             Some(Ok(Message::Close(frame))) => {
                 return Err(DataClosed {
                     code: frame.as_ref().map(|f| f.code.into()),

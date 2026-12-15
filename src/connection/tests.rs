@@ -1811,6 +1811,16 @@ async fn a_worker_gets_its_search_whatever_the_control_connection_is_doing() {
 /// WELCOME and then silence (a stream the server has stopped feeding); each later one is
 /// reported as the first byte of its opening message (1 HELLO, 2 RESUME).
 async fn silent_data_server(listener: TcpListener, opened: flume::Sender<u8>) {
+    data_server(listener, opened, false).await
+}
+
+/// `silent_data_server` whose connections are alive: they send nothing, and answer pings, as
+/// the Rex server does for a quiet terminal.
+async fn quiet_data_server(listener: TcpListener, opened: flume::Sender<u8>) {
+    data_server(listener, opened, true).await
+}
+
+async fn data_server(listener: TcpListener, opened: flume::Sender<u8>, answers: bool) {
     let mut held = Vec::new();
     loop {
         let mut ws = accept(&listener, wire::PROTOCOL).await;
@@ -1821,7 +1831,12 @@ async fn silent_data_server(listener: TcpListener, opened: flume::Sender<u8>) {
         welcome[1..17].copy_from_slice(&[7; 16]);
         welcome[24] = 1;
         ws.send(Message::Binary(welcome.into())).await.unwrap();
-        held.push(ws);
+        if answers {
+            // tungstenite answers a ping while the stream is read.
+            tokio::spawn(async move { while let Some(Ok(_)) = ws.next().await {} });
+        } else {
+            held.push(ws);
+        }
     }
 }
 
@@ -1832,10 +1847,23 @@ async fn pane_worker(
     before: impl FnOnce(&flume::Sender<DataCommand>, &Arc<Mutex<Model>>),
     until: impl AsyncFnOnce(flume::Receiver<u8>, Arc<Mutex<Model>>),
 ) -> Arc<Mutex<Model>> {
+    pane_worker_on(false, watch, before, until).await
+}
+
+async fn pane_worker_on(
+    alive: bool,
+    watch: StreamWatch,
+    before: impl FnOnce(&flume::Sender<DataCommand>, &Arc<Mutex<Model>>),
+    until: impl AsyncFnOnce(flume::Receiver<u8>, Arc<Mutex<Model>>),
+) -> Arc<Mutex<Model>> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let (opened, openings) = flume::unbounded();
-    let server = tokio::spawn(silent_data_server(listener, opened));
+    let server = if alive {
+        tokio::spawn(quiet_data_server(listener, opened))
+    } else {
+        tokio::spawn(silent_data_server(listener, opened))
+    };
     let (host, tickets) = flume::unbounded();
     let answer = tokio::spawn(async move {
         while let Ok(command) = tickets.recv_async().await {
@@ -1875,6 +1903,7 @@ async fn pane_worker(
 }
 
 const QUICK: StreamWatch = StreamWatch {
+    pong: Duration::from_millis(300),
     echo: Duration::from_millis(300),
     quiet: Duration::from_secs(3600),
     hidden_frame: Duration::from_secs(1),
@@ -1980,4 +2009,30 @@ async fn a_host_that_never_answers_a_ticket_does_not_hold_the_pane_forever() {
     .expect("open_data gave up on its own");
     let error = format!("{:#}", result.err().expect("an error"));
     assert!(error.contains("data ticket"), "{error}");
+}
+
+#[tokio::test]
+async fn a_quiet_pane_whose_connection_answers_pings_keeps_its_stream() {
+    // An idle terminal on screen sends nothing for hours. Its connection is asked if it is
+    // alive and answers; it must not be resumed (which re-sends the whole screen) every 30 s.
+    let watch = StreamWatch {
+        quiet: Duration::from_millis(200),
+        ..QUICK
+    };
+    let model = pane_worker_on(
+        true,
+        watch,
+        |_, _| {},
+        async |openings, _| {
+            assert_eq!(openings.recv_async().await.unwrap(), 1);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(1500), openings.recv_async())
+                    .await
+                    .is_err(),
+                "a live quiet connection must not be resumed"
+            );
+        },
+    )
+    .await;
+    assert_eq!(model.lock().unwrap().notes.quiet_resyncs, 0);
 }

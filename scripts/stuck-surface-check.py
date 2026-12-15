@@ -68,7 +68,8 @@ def main():
                       **({"RUNE_TEST_STUCK_SURFACE": os.environ["STUCK"]} if os.environ.get("STUCK") else {}),
                       **({"RUNE_TEST_ASLEEP": os.environ["ASLEEP"]} if os.environ.get("ASLEEP") else {}),
                       **({"WINIT_TEST_DROP_FRAME_CALLBACKS": os.environ["UNSHOWN"]} if os.environ.get("UNSHOWN") else {}),
-                      **({"RUNE_PRESENT_MODE": os.environ["RUNE_PRESENT_MODE"]} if os.environ.get("RUNE_PRESENT_MODE") else {})))
+                      **({"RUNE_PRESENT_MODE": os.environ["RUNE_PRESENT_MODE"]} if os.environ.get("RUNE_PRESENT_MODE") else {}),
+                      **({"REX_TEST_QUIET_SECS": "5"} if os.environ.get("QUIET") else {})))
         launched = time.monotonic()
         time.sleep(4)
         def shot(tag):
@@ -83,6 +84,16 @@ def main():
             return False
         assert typed("awake1"), "the pane did not update even before sleep"
         print("before sleep: screen updates: ok")
+        if os.environ.get("QUIET"):
+            # An idle pane on screen with a short quiet limit (REX_TEST_QUIET_SECS): the real
+            # server answers the pings, so the pane is never resumed, and still updates.
+            time.sleep(float(os.environ["QUIET"]))
+            log = (work/"app.log").read_text()
+            resyncs = log.count(" resync ")
+            ok = typed("after-quiet")
+            print(f"idle {os.environ['QUIET']}s with a 5 s quiet limit: resyncs={resyncs}; screen updates after: {'ok' if ok else 'FROZEN'}")
+            print("PASS" if ok and resyncs == 0 else "FAIL")
+            return
         if os.environ.get("UNSHOWN"):
             # The compositor stops answering frame callbacks for UNSHOWN seconds from start+FROM
             # (WINIT_TEST_DROP_FRAME_CALLBACKS, debug builds): frames present and nothing shows.
