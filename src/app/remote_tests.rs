@@ -475,3 +475,36 @@ fn remote_control_choice_is_per_host_and_survives_save() {
     );
     assert!(rt.state.settings.hosts[1].remote_control);
 }
+
+#[test]
+fn a_repeated_empty_preedit_draws_no_frame() {
+    // fcitx5 sent Preedit("") ~60 times a second to an idle window, and each one drew a frame:
+    // the window's IME hook said every one changed the view.
+    let (mut ws, _rx) = tabbed_workspace("split");
+    let (sender, _sent) = flume::unbounded();
+    super::pane_verb_tests::framed_terminal(&mut ws, "block:b", &sender, b"hello");
+    assert!(ws.active_terminal().is_some(), "a pane to type into");
+    let mut tx = rune::Tx::default();
+    let empty = rune::Ime::Preedit(String::new(), None);
+    for _ in 0..5 {
+        assert!(
+            !crate::app::input::on_ime(&mut ws, &empty, &mut tx),
+            "an unchanged preedit changes nothing on screen"
+        );
+    }
+    let composing = rune::Ime::Preedit("あ".into(), Some((0, 3)));
+    assert!(
+        crate::app::input::on_ime(&mut ws, &composing, &mut tx),
+        "a new preedit draws"
+    );
+    assert!(
+        !crate::app::input::on_ime(&mut ws, &composing, &mut tx),
+        "the same one again doesn't"
+    );
+    assert_eq!(ws.active_terminal().map(|t| t.preedit.as_str()), Some("あ"));
+    assert!(
+        crate::app::input::on_ime(&mut ws, &rune::Ime::Commit("あ".into()), &mut tx),
+        "a commit is taken"
+    );
+    assert_eq!(ws.active_terminal().map(|t| t.preedit.as_str()), Some(""));
+}

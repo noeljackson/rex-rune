@@ -347,6 +347,9 @@ impl<S: 'static> Host<S> {
         l.stuck.ready();
         if l.unanswered_since.get().is_none() { l.unanswered_since.set(Some((Instant::now(), l.window.frame_callbacks_answered()))); }
         self.shared.frame_notes.count(FrameNote::Drawn);
+        // Nothing else reads the bits on a window (a headless run's profile does), so they are
+        // taken here: each drawn frame counts what made it commit since the last one.
+        self.shared.frame_notes.drawn_because(std::mem::take(&mut rt.commit_why));
         #[cfg(target_os = "macos")]
         if let Some(shadow) = &l.native.shadow { shadow.presented(); }
         // The frame landed with this present; later ones needn't wait for a transaction.
