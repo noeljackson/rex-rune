@@ -91,13 +91,21 @@ def main():
             time.sleep(max(0, frm + 1 - (time.monotonic() - launched)))
             during = typed("during")
             print("while callbacks are dropped, screen updates:", "ok" if during else "FROZEN")
+            # Callbacks still dropped, the replacement spent: the process must be near idle.
+            time.sleep(4)
+            def ticks(): return sum(int(x) for x in Path(f"/proc/{app_p.pid}/stat").read_text().rsplit(")", 1)[1].split()[11:13])
+            t0 = ticks(); time.sleep(5); spin = (ticks() - t0) / 5
+            print(f"CPU while callbacks stay dropped: {spin:.0f}% of a core")
+            spinning = spin > 30
             time.sleep(max(0, frm + length + 2 - (time.monotonic() - launched)))
             log = (work/"app.log").read_text()
             unshown = log.count("went unshown")
+            # The loop must not spin while callbacks stay unanswered past a replacement: measure
+            # the process's CPU over a few seconds with callbacks still dropped (UNSHOWN long).
             ok = typed("after")
             print(f"callbacks dropped {length:.0f}s: unshown-replacements={unshown} gpu-errors={log.count('GPU error went uncaptured')}")
             print("after callbacks come back, screen updates:", "ok" if ok else "FROZEN")
-            good = ok and 1 <= unshown <= 1 + int(length // 60)
+            good = ok and 1 <= unshown <= 1 + int(length // 60) and not spinning
             print("PASS" if good else "FAIL")
             return
         if os.environ.get("ASLEEP"):
