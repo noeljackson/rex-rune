@@ -61,6 +61,10 @@ impl FrameNote {
 #[derive(Debug, Default)]
 pub struct FrameNotes {
     counts: [AtomicU64; 7],
+    /// Drawn frames by why they committed (`CommitWhy` bits, one count per bit), and in the
+    /// last slot the drawn frames that committed nothing (motion, a timer, a resize): what asks
+    /// a window for frames it keeps drawing.
+    why: [AtomicU64; 11],
     /// The last frame drawn, on the host's monotonic clock, so a reader can tell a window that
     /// rests from one that is stuck.
     last_drawn_ticks: AtomicU64,
@@ -101,7 +105,32 @@ impl FrameNotes {
             out.push_str(&format!("\n  {}: {}", note.label(), self.get(note)));
         }
         out.push_str(&format!("\n  last drawn at: {}", self.last_drawn()));
+        out.push_str(&format!("\n  drawn frames by cause: {}", self.why_report()));
         out
+    }
+
+    /// A drawn frame's `CommitWhy` bits (0 when it committed nothing).
+    pub(crate) fn drawn_because(&self, why: u16) {
+        if why == 0 {
+            self.why[10].fetch_add(1, Ordering::Relaxed);
+        }
+        for bit in 0..10 {
+            if why & (1 << bit) != 0 {
+                self.why[bit].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// `name n, ...` for every cause that drew a frame.
+    pub fn why_report(&self) -> String {
+        let names = crate::runtime::CommitWhy::NAMES.iter().copied().chain(["no commit (motion, timer)"]);
+        let parts: Vec<String> = names
+            .zip(&self.why)
+            .map(|(n, c)| (n, c.load(Ordering::Relaxed)))
+            .filter(|(_, c)| *c > 0)
+            .map(|(n, c)| format!("{n} {c}"))
+            .collect();
+        if parts.is_empty() { "none".into() } else { parts.join(", ") }
     }
 }
 

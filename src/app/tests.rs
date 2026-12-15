@@ -5195,6 +5195,7 @@ fn debug_info_carries_the_window_frame_counts() {
         "surfaces replaced after no drawable",
         "of those, on the same device",
         "last drawn at",
+        "drawn frames by cause",
         "stalls noticed while on screen",
     ] {
         assert!(

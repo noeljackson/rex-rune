@@ -366,20 +366,30 @@ pub fn on_key_up(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
+/// Returns whether the event was taken (and the view may have changed). An input method can
+/// repeat the same preedit without end (fcitx5 sent an empty one about 60 times a second to a
+/// window nobody typed in): an unchanged preedit is not taken, so it draws no frame. A commit,
+/// or a preedit that changed, is taken, which also keeps the key that confirmed it local.
 pub fn on_ime(s: &mut Workspace, ime: &Ime, _: &mut Tx) -> bool {
     let Some(term) = s.active_terminal_mut() else {
         return false;
     };
     match ime {
-        Ime::Preedit(text, _) => term.preedit = text.clone(),
+        Ime::Preedit(text, _) => {
+            if term.preedit == *text {
+                return false;
+            }
+            term.preedit = text.clone();
+            true
+        }
         Ime::Commit(text) => {
             term.preedit.clear();
             if term.status().live && !text.is_empty() {
                 term.send(Command::Paste(text.clone()));
                 s.last_keypress = Some(std::time::Instant::now());
             }
+            true
         }
-        _ => {}
+        _ => true,
     }
-    true
 }
