@@ -63,6 +63,7 @@ fn stub_host(ws: &mut Workspace, index: usize) -> flume::Receiver<HostCommand> {
         model,
         commands: tx,
         wake: wake_rx,
+        beat: Default::default(),
     };
     ws.hosts[index].model.connected = true;
     ws.hosts[index].model.status = "Connected".into();

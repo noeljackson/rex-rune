@@ -1,5 +1,6 @@
 //! The Rune front end.
 mod about;
+mod wakes;
 mod actions;
 mod activity;
 mod activity_chip;
@@ -560,6 +561,9 @@ pub fn run(
         fonts: fonts.files,
         families: fonts.families,
         setup: Some(|s: &mut Workspace, wake| {
+            if !cfg!(test) {
+                s.watch_ui_thread();
+            }
             let images = rune::ImageCache::new(wake);
             s.logo = Some(images.load(APP_ICON));
             s.images = Some(images);

@@ -385,6 +385,7 @@ mod tests {
             model: Default::default(),
             commands,
             wake: flume::unbounded().1,
+            beat: Default::default(),
         };
         let model = &mut ws.hosts[0].model;
         model.connected = true;

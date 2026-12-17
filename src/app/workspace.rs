@@ -156,6 +156,8 @@ pub struct Workspace {
     /// Panes this window has taken size ownership of since it last came forward.
     pub claimed: HashSet<(HostId, String)>,
     pub handle: AppHandle<Workspace>,
+    /// The thread that wakes the UI for every pane (`wakes.rs`).
+    pub(super) terminal_wakes: super::wakes::TerminalWakes,
     pub window_focused: bool,
     /// Whether Rex draws the window's frame (`platform::chrome`): its own window buttons and
     /// resize bands. Headless tests draw it on every platform unless they turn it off.
@@ -480,6 +482,7 @@ impl Workspace {
             remote_mutes: Vec::new(),
             next_fetch_id: 0,
             claimed: HashSet::new(),
+            terminal_wakes: super::wakes::TerminalWakes::start(handle.clone()),
             handle,
             // Rune reports an already focused window at creation, but a background
             // window can receive no focus event at all until it comes forward.
@@ -690,6 +693,18 @@ impl Workspace {
                 }
             })
             .expect("host wake thread");
+        // A worker thread that stops running is replaced: its panes reconnect under a new
+        // worker, and the stall report records where the old one was stuck.
+        let stalled = self.handle.clone();
+        let beat = connection.beat.downgrade();
+        rex_rune::stall::watch(
+            format!("host worker {}", id.0),
+            &connection.beat,
+            Some(Box::new(move || {
+                let beat = beat.clone();
+                stalled.update(move |s, _| s.replace_stalled_host(id, &beat));
+            })),
+        );
         let model = connection.model.lock().expect("host model").clone();
         model.rtt.enable(
             self.settings.terminal.local_echo != rex_rune::settings::terminal::LocalEcho::Off,
@@ -704,6 +719,44 @@ impl Workspace {
             session_close_checks: HashSet::new(),
             url_opens: Default::default(),
         }
+    }
+
+    /// Watch the UI thread: a probe goes through `handle.update_if` every two seconds and stamps
+    /// a beat when the UI runs it. A UI thread stuck anywhere (in the GPU driver, on a lock)
+    /// leaves the beat to age, and the stall report records where it is.
+    pub(super) fn watch_ui_thread(&self) {
+        let beat = rex_rune::stall::Beat::default();
+        rex_rune::stall::watch("UI thread", &beat, None);
+        let handle = self.handle.clone();
+        let _ = std::thread::Builder::new()
+            .name("rex-ui-probe".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    let beat = beat.clone();
+                    handle.update_if(move |_, _| {
+                        beat.beat();
+                        false
+                    });
+                }
+            });
+    }
+
+    /// Replace host `id`'s worker after its thread stopped running (`stall.rs`). Nothing
+    /// happens if the host was removed, or its worker was already replaced, since.
+    pub(super) fn replace_stalled_host(&mut self, id: HostId, beat: &rex_rune::stall::WeakBeat) {
+        let Some(index) = self.host_index(id) else {
+            return;
+        };
+        if !beat.is(&self.hosts[index].connection.beat) {
+            return;
+        }
+        let state = self.spawn_host(index, false);
+        let old = std::mem::replace(&mut self.hosts[index], state);
+        // The stuck thread may never read its Shutdown; its sockets close with the process.
+        self.forget_host(old);
+        self.update_visibility();
+        self.inform("A connection stopped responding and was restarted.");
     }
 
     /// Forget a host's terminals and claims; dropping its `HostState` shuts its worker down.
@@ -933,18 +986,7 @@ impl Workspace {
             if self.terminals.get(&key).is_none_or(|term| {
                 !std::sync::Arc::ptr_eq(&term.connection.model, &connection.model)
             }) {
-                let receiver = connection.wake.clone();
-                let handle = self.handle.clone();
-                let wake_key = key.clone();
-                std::thread::Builder::new()
-                    .name("rex-terminal".into())
-                    .spawn(move || {
-                        while receiver.recv().is_ok() {
-                            let key = wake_key.clone();
-                            handle.update(move |s, tx| s.terminal_woke(&key, tx));
-                        }
-                    })
-                    .expect("terminal wake thread");
+                self.terminal_wakes.add(key.clone(), connection.wake.clone());
                 let mut term = Term::new(connection.clone());
                 term.set_cursor_style(self.settings.terminal.cursor_style.shape());
                 term.set_local_echo(self.settings.terminal.local_echo);

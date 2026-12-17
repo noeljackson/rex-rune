@@ -289,6 +289,7 @@ fn offline_launch(
                     model: Default::default(),
                     commands: flume::unbounded().0,
                     wake: flume::unbounded().1,
+                    beat: Default::default(),
                 },
                 model: Default::default(),
                 prefetch: Default::default(),
@@ -1425,6 +1426,7 @@ fn capture_host(ws: &mut Workspace, index: usize) -> flume::Receiver<HostCommand
         model: Default::default(),
         commands,
         wake,
+        beat: Default::default(),
     };
     receiver
 }
