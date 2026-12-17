@@ -396,6 +396,43 @@ without default features.
   Bare-region window menus no longer need a patch: X11 opens on release when
   the WM supports the menu, Wayland on press while the compositor serial is valid.
 
+- **Windows that stop drawing on Wayland (Rex's freezes after a display sleeps or a
+  workspace switch on NVIDIA/Hyprland):** five pieces, each checked by
+  `scripts/stuck-surface-check.py` on a private server and headless labwc, and each failing
+  that check with it turned off. They use the frame-callback reset and count in
+  [`vendor/winit`](../winit/REX-RUNE.md).
+  - *A paint the compositor never answers* (`surface/redraw.rs` `Redraw::deadline`,
+    `host/any_host/turn.rs`, `host/any_host.rs`): winit withholds `RedrawRequested` while a
+    frame callback is outstanding, and one requested for a surface that leaves the screen
+    before it is drawn may never be answered. The `STARVE` paint that upstream runs on
+    Windows now runs on Wayland too, the ask gives the loop a wake deadline, and the paint
+    first forgets the unanswered callback (`Window::reset_frame_callback`), so the present
+    that follows is throttled again. Without it the window stays frozen after callbacks come
+    back (`UNSHOWN=8,30`).
+  - *A resume from a compositor suspension* (`host/lifecycle.rs` `set_cover`): the resume's
+    redraw is held back behind the callback the suspension left unanswered, so it is
+    forgotten first. *A suspension that never lifts* (`host/events/paint.rs`,
+    `Life::suspended_only`): Hyprland composites a suspended surface again without saying
+    so; a system paint refutes a suspension nothing else covers.
+  - *A surface that gives no drawable* (`host/draw/frame.rs`, `surface/win.rs`
+    `SurfaceWatch`, `StuckSurface`, `STUCK_SURFACE`): after a display wakes, NVIDIA can leave
+    every `get_current_texture` timing out for good. A shown window with no drawable for 3 s
+    gets a new surface on the same device (upstream's `recreate_surface_same_device`, reached
+    from `replace_lost_surface`), falling back to a new device too. Once per `StuckSurface`:
+    a display asleep gives no drawable either, and replacing on the timer alone once remade
+    the device 16,016 times in a night until the driver ran out of memory. The next
+    replacement waits for a present, input or focus (`host/events/window/mod.rs`), or a
+    minute. Debug builds read `RUNE_TEST_STUCK_SURFACE=<secs>` and `RUNE_TEST_ASLEEP=<secs>`
+    (`stuck_for_test`) for the lab check (`STUCK=8`, `STUCK=8 ASLEEP=130`).
+  - *Frames the compositor never shows* (`host/any_host/turn.rs` `check_unshown`): a shown
+    window whose presents get no answered frame callback for 2 s (`UNSHOWN_FRAME`,
+    `Window::frame_callbacks_answered`) replaces its surface the same way, under its own
+    guard, cleared by an answered callback or the user. The watch always ends at its bound,
+    so a window on a hidden workspace (never answered) neither churns nor spins a core.
+  - *Counts* (`window/notes.rs`, `AppHandle::frame_notes`): what the host did with each frame
+    (drawn, skipped, no drawable, callbacks reset, surfaces replaced) and what made drawn
+    frames commit (`CommitWhy`), for Rex's Copy debug info.
+
 ## Retired patches
 
 - **Tooltip image uploads in release builds:** at `1830f3f9` Rex compared
