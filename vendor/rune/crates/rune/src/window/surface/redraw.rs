@@ -181,6 +181,6 @@ mod rex_starve_tests {
         assert_eq!(state.step(TurnEnds { now: t0 + Duration::from_secs(60), paints: false }), (Asked { at: t0 }, None));
         let (painting, effect) = state.step(TurnEnds { now: t0 + STARVE, paints: true });
         assert_eq!((painting, effect), (Painting, PaintNow));
-        assert_eq!(painting.deadline(), None, "a paint in progress owes the loop no turn");
+        assert_eq!(painting.deadline(), Option::None, "a paint in progress owes the loop no turn");
     }
 }
