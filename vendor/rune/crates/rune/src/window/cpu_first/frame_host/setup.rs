@@ -87,6 +87,7 @@ pub(in crate::window) fn install_cpu_win(
         surface_ok: true,
         swap_generation: 0,
         surface_retries: SurfaceRetries::default(),
+        watch: crate::window::surface::SurfaceWatch::default(),
         window,
         backoff: Backoff::default(),
         hidden_pace: HiddenPace::default(),

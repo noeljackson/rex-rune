@@ -665,6 +665,7 @@ impl Host {
             surface_ok: true,
             swap_generation: crate::window::surface::configure::next_generation(),
             surface_retries: SurfaceRetries::for_mode(initial_mode),
+            watch: crate::window::surface::SurfaceWatch::default(),
             window,
             backoff: Backoff::default(),
             hidden_pace: HiddenPace::default(),

@@ -119,6 +119,19 @@ impl Host {
         {
             w.invalidate_display_hz();
         }
+        // Rex: someone is at the screen, so a surface that stayed stuck after a replacement may
+        // be replaced again (`StuckSurface`). A sleeping display gets none of these.
+        if matches!(
+            event,
+            WindowEvent::Focused(true)
+                | WindowEvent::KeyboardInput { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::CursorEntered { .. }
+        ) && let Some(w) = &mut self.win
+        {
+            w.watch.stuck.ready();
+            w.watch.unshown_stuck.ready();
+        }
         #[cfg(any(
             target_os = "windows",
             all(

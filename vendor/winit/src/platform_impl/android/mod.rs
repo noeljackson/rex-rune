@@ -825,6 +825,13 @@ impl Window {
 
     pub fn pre_present_notify(&self) {}
 
+    /// No frame callbacks on this platform (`Window::reset_frame_callback`).
+    pub fn reset_frame_callback(&self) {}
+
+    pub fn frame_callbacks_answered(&self) -> u64 {
+        0
+    }
+
     pub fn inner_position(&self) -> Result<PhysicalPosition<i32>, error::NotSupportedError> {
         Err(error::NotSupportedError::new())
     }

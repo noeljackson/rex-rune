@@ -639,6 +639,44 @@ impl Window {
         self.window.maybe_queue_on_main(|w| w.pre_present_notify());
     }
 
+    /// Forgets a frame callback the compositor never answered, so the next
+    /// [`pre_present_notify`](Self::pre_present_notify) asks for a fresh one and
+    /// [`WindowEvent::RedrawRequested`] is no longer held back for it.
+    ///
+    /// A compositor answers a frame callback once it has drawn the surface. One requested for a
+    /// surface that leaves the screen before that (a workspace switch, a sleeping display) may
+    /// never be answered, and winit withholds every redraw while it is outstanding.
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **Android / iOS / X11 / Web / Windows / macOS / Orbital:** No frame callbacks are
+    ///   used, so this does nothing.
+    ///
+    /// [`WindowEvent::RedrawRequested`]: crate::event::WindowEvent::RedrawRequested
+    #[inline]
+    pub fn reset_frame_callback(&self) {
+        let _span = crate::tracing::debug_span!("winit::Window::reset_frame_callback",).entered();
+
+        self.window.maybe_queue_on_main(|w| w.reset_frame_callback());
+    }
+
+    /// How many frame callbacks (requested by [`pre_present_notify`](Self::pre_present_notify))
+    /// the compositor has answered since the window was made. A compositor answers once it has
+    /// drawn the surface, so a count that stops moving while the window presents on screen
+    /// means its frames are not being shown. Whether one is outstanding at a given moment says
+    /// nothing: a window that presents continuously always has one.
+    ///
+    /// ## Platform-specific
+    /// - **Wayland:** As above.
+    /// - **Android / iOS / X11 / Web / Windows / macOS / Orbital:** Always `0`.
+    #[inline]
+    pub fn frame_callbacks_answered(&self) -> u64 {
+        let _span =
+            crate::tracing::debug_span!("winit::Window::frame_callbacks_answered",).entered();
+
+        self.window.maybe_wait_on_main(|w| w.frame_callbacks_answered())
+    }
+
     /// Reset the dead key state of the keyboard.
     ///
     /// This is useful when a dead key is bound to trigger an action. Then

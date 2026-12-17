@@ -21,6 +21,12 @@ impl CommitState {
         std::mem::take(&mut self.commit_why)
     }
 
+    /// Rex: `commit_why` for `FrameNotes`, in every build.
+    #[inline]
+    pub(crate) fn commit_why_bits(&self) -> u16 {
+        self.commit_why
+    }
+
     #[inline]
     pub(crate) fn clear_commit_why(&mut self) {
         self.commit_why = 0;

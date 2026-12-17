@@ -84,8 +84,12 @@ impl Host {
     pub(super) fn turn_ends_in_turn(&mut self, event_loop: &ActiveEventLoop, now: Instant) {
         if self.poll_gpu_loss() { return; }
         self.paint_wayland_recovery_if_due(event_loop, now);
+        self.check_unshown(now);
         let Some(w) = &self.win else { return };
-        let paints = cfg!(target_os = "windows") && self.life.uncovered() && !w.minimized();
+        // Rex: on Wayland too, a paint the system owes past `STARVE` is painted here. winit
+        // withholds `RedrawRequested` while a frame callback is outstanding, and one the
+        // compositor never answers (a workspace switch, a sleeping display) held it back for good.
+        let paints = (cfg!(target_os = "windows") || self.wayland) && self.life.uncovered() && !w.minimized();
         let (next, effect) = w.advance_redraw(RedrawEvent::TurnEnds { now, paints });
         w.redraw.set(next);
         match effect {
@@ -94,6 +98,12 @@ impl Host {
             RedrawEffect::PaintNow => {
                 #[cfg(target_os = "windows")]
                 crate::platform::win32::drop_paint(&w.window);
+                // Rex: the paint winit held back for a frame callback is still owed after this
+                // one: without a reset every later frame would come the same way, unthrottled.
+                if self.wayland {
+                    self.shared.frame_notes.count(crate::window::FrameNote::CallbackReset);
+                    w.window.reset_frame_callback();
+                }
                 self.paint(event_loop);
                 self.a11y_turn();
             }
@@ -117,6 +127,48 @@ impl Host {
         self.sync_poll_pace(now);
         #[cfg(target_os = "windows")]
         self.sync_modal_tick();
+    }
+
+    /// Rex: a shown window's last present that the compositor hasn't answered for
+    /// `UNSHOWN_FRAME` (Wayland): the frames go out and nothing shows. The surface is replaced on
+    /// the next frame, once per `StuckSurface`, as for a surface that gives no drawable. A present
+    /// it answers clears the watch; so does the window leaving the screen.
+    fn check_unshown(&mut self, now: Instant) {
+        let shown = self.life.uncovered();
+        let wayland = self.wayland;
+        let Some(w) = self.win.as_mut() else { return };
+        let Some((since, answered)) = w.watch.unanswered_since.get() else { return };
+        if !shown || w.minimized() || !wayland {
+            w.watch.unanswered_since.set(None);
+            return;
+        }
+        if w.window.frame_callbacks_answered() != answered {
+            // The compositor answered a callback since: frames reach the screen.
+            w.watch.unanswered_since.set(None);
+            w.watch.unshown_stuck.ready();
+            return;
+        }
+        if now.saturating_duration_since(since) < crate::window::surface::UNSHOWN_FRAME { return; }
+        // Past the bound either way: the watch ends here, so its deadline can't stay in the past
+        // and turn the loop at once forever (a window on a hidden workspace, never answered, spun
+        // a core). The next present starts a new watch.
+        w.watch.unanswered_since.set(None);
+        if !w.watch.unshown_stuck.replace(now) { return; }
+        eprintln!(
+            "rune: a frame went unshown for {}s, replacing the window's surface",
+            crate::window::surface::UNSHOWN_FRAME.as_secs()
+        );
+        self.shared.frame_notes.count(crate::window::FrameNote::SurfaceReplaced);
+        w.surface_ok = false;
+        w.watch.replace_on_same_device = true;
+        w.window.reset_frame_callback();
+        w.request_redraw();
+    }
+
+    /// Rex: when the unshown-frame watch next needs the loop awake (`check_unshown`).
+    pub(in crate::window::host) fn unshown_deadline(&self) -> Option<Instant> {
+        let w = self.shown_win()?;
+        w.watch.unanswered_since.get().map(|(since, _)| since + crate::window::surface::UNSHOWN_FRAME)
     }
 
     /// Windows/Linux: whether the window is shown, uncovered, not minimized and not waiting on a

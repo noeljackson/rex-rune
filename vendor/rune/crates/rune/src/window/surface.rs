@@ -152,6 +152,9 @@ pub(crate) use wide_color::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) use win::{SurfaceRetries, SurfaceStep, SURFACE_TRIES, Win};
+pub(in crate::window) use win::{SurfaceWatch, STUCK_SURFACE, UNSHOWN_FRAME};
+#[cfg(debug_assertions)]
+pub(in crate::window) use win::{stuck_for_test, TEST_STUCK_OVER};
 
 #[cfg(test)]
 #[path = "surface/backoff_tests.rs"]

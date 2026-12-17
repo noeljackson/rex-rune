@@ -721,6 +721,14 @@ impl Host {
             crate::platform::display_link::DisplayLink::rebuild_or_create_slot(&mut l.native.pacing, &l.window, &self.frame_wake, |p| self.pacing_config.apply(p));
         }
         if was {
+            // Rex: a resumed Wayland surface has no drawable yet, and winit holds its redraw back
+            // behind the callback the suspension left unanswered. Forget that one, so the redraw
+            // winit already owes for this configure is delivered, and the present that follows
+            // asks for a fresh callback against a ready surface.
+            if self.wayland && cover == Cover::System {
+                self.shared.frame_notes.count(crate::window::FrameNote::CallbackReset);
+                l.window.reset_frame_callback();
+            }
             self.app.rt_mut().settle_reveal(); l.request_redraw(); self.reset_frame_hold();
         } else if self.app.rt().stale() {
             l.request_redraw(); self.reset_frame_hold();

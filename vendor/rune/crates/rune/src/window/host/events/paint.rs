@@ -48,6 +48,14 @@ impl Host {
     }
 
     pub(in crate::window) fn paint(&mut self, event_loop: &ActiveEventLoop) {
+        // Rex: the system asked for a paint, so the surface is on screen: a suspension the
+        // compositor never lifted is stale, and this paint is its resume (Hyprland composites a
+        // suspended surface again without saying so). Without this the window waits for a resume
+        // that never comes and never draws again.
+        if self.wayland && self.life.suspended_only() {
+            self.shared.frame_notes.count(crate::window::FrameNote::StaleCoverCleared);
+            self.set_cover(crate::window::state::Cover::System, false);
+        }
         // An unrequested platform/OS expose or Wayland configure arrives while `redraw` is `Idle`:
         // record unsolicited OS provenance for the duration of this paint and clear any latched
         // quiet flag so OS expose and Wayland configure commits always draw and present.

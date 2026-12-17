@@ -557,7 +557,17 @@ impl FrameHost for WindowFrame<'_> {
                 &mut self.host.meter,
                 &mut self.state.timeout_cause,
             );
-            #[cfg(not(target_os = "macos"))]
+            // Rex, debug builds only: `RUNE_TEST_STUCK_SURFACE` makes the surface give no drawable,
+            // as one does after a display sleeps on NVIDIA under Wayland (the driver waits, then
+            // times out). No image is taken from the swap chain meanwhile.
+            #[cfg(all(not(target_os = "macos"), debug_assertions))]
+            let acquired = if crate::window::surface::stuck_for_test() {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                Err(Missed::Timeout)
+            } else {
+                acquire(surface, gpu, &l.config, l.surface_ok, 1, &mut self.host.meter)
+            };
+            #[cfg(all(not(target_os = "macos"), not(debug_assertions)))]
             let acquired = acquire(
                 surface,
                 gpu,
@@ -568,6 +578,28 @@ impl FrameHost for WindowFrame<'_> {
             );
             if self.host.meter.totals().configures != configures_before {
                 l.bump_swap_generation();
+            }
+            // Rex: a shown window whose surface has given no drawable for `STUCK_SURFACE` gets a
+            // new surface on its next frame (`replace_lost_surface`), once per `StuckSurface`.
+            match &acquired {
+                Ok(_) => l.watch.missing_since = None,
+                Err(Missed::Timeout | Missed::Outdated) if !self.state.hidden => {
+                    let now = crate::time::now();
+                    let since = *l.watch.missing_since.get_or_insert(now);
+                    if now.saturating_duration_since(since) >= crate::window::surface::STUCK_SURFACE
+                        && l.watch.stuck.replace(now)
+                    {
+                        eprintln!(
+                            "rune: no drawable for {}s, replacing the window's surface",
+                            crate::window::surface::STUCK_SURFACE.as_secs()
+                        );
+                        self.host.shared.frame_notes.count(crate::window::FrameNote::SurfaceReplaced);
+                        l.surface_ok = false;
+                        l.watch.missing_since = None;
+                        l.watch.replace_on_same_device = true;
+                    }
+                }
+                Err(_) => {}
             }
             match acquired {
                 Ok(frame) => {

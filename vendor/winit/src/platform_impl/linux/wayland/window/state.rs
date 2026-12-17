@@ -157,6 +157,9 @@ pub struct WindowState {
     /// The state of the frame callback.
     frame_callback_state: FrameCallbackState,
 
+    /// Frame callbacks the compositor answered, ever.
+    frame_callbacks_answered: u64,
+
     viewport: Option<WpViewport>,
     fractional_scale: Option<WpFractionalScaleV1>,
     blur: Option<OrgKdeKwinBlur>,
@@ -217,6 +220,7 @@ impl WindowState {
             fractional_scale,
             frame: None,
             frame_callback_state: FrameCallbackState::None,
+            frame_callbacks_answered: 0,
             seat_focus: Default::default(),
             has_pending_move: None,
             ime_allowed: false,
@@ -287,6 +291,12 @@ impl WindowState {
     /// The frame callback was received, but not yet sent to the user.
     pub fn frame_callback_received(&mut self) {
         self.frame_callback_state = FrameCallbackState::Received;
+        self.frame_callbacks_answered = self.frame_callbacks_answered.wrapping_add(1);
+    }
+
+    /// How many frame callbacks the compositor has answered (`Window::frame_callbacks_answered`).
+    pub fn frame_callbacks_answered(&self) -> u64 {
+        self.frame_callbacks_answered
     }
 
     /// Reset the frame callbacks state.

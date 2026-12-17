@@ -241,6 +241,12 @@ impl RuntimeCore {
         self.commit.take_commit_why()
     }
 
+    /// Rex: why this frame committed so far (`CommitWhy` bits), left for the frame log.
+    #[inline]
+    pub(crate) fn commit_why_now(&self) -> u16 {
+        self.commit.commit_why_bits()
+    }
+
     /// Reset once per recorded frame, across all its timer and settle passes.
     pub(crate) fn begin_motion_gate_frame(&mut self) {
         self.commit.clear_commit_why();

@@ -175,6 +175,10 @@ impl AnyHost for Host {
             .chain(dxgi_present_deadline(win, self.frame_presented.has_pending() || self.after_presented.has_pending_drawable() || self.app.rt().has_pending_present_confirmations()))
             .chain(win.and_then(|w| w.a11y.as_ref().and_then(crate::a11y::Adapter::sync_deadline)))
             .chain(self.window_script_next_at()).chain(self.retained_present_wake_deadline())
+            // Rex: only a window that would paint itself when its ask has starved needs to wake
+            // for it (Wayland); a covered or minimized one would only turn the loop for nothing.
+            .chain(shown.filter(|w| self.wayland && self.life.uncovered() && !w.minimized()).and_then(Win::redraw_deadline))
+            .chain(self.unshown_deadline())
             .min()
     }
 

@@ -35,6 +35,13 @@ impl Life {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn covered_by(self, cover: Cover) -> bool { matches!(self, Life::Shown { sight } if sight.has(cover)) }
 
+    /// Rex: covered by the system's own word only, with no drawable refusal of ours standing:
+    /// the suspension a system paint refutes (`Host::paint`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn suspended_only(self) -> bool {
+        self == Life::Shown { sight: Sight::Seen.step(Cover::System, true) }
+    }
+
     pub(crate) fn finished(self) -> bool { self == Life::Finished }
 
     /// When it last hid, for reopening.

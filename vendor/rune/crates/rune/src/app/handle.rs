@@ -170,6 +170,12 @@ impl<S: 'static> AppHandle<S> {
     #[inline]
     pub fn window_error(&self) -> Option<String> { self.shared.core.window_error() }
 
+    /// What the window host did with each frame it was asked for, and why it skipped: counts a
+    /// bug report or an app's own watchdog can print (`FrameNotes::report`). Any thread.
+    pub fn frame_notes(&self) -> crate::window::FrameNotes {
+        crate::window::FrameNotes::snapshot(&self.shared.core.frame_notes)
+    }
+
     /// Dynamically mount an additional web island sharing this app's state `S` into
     /// `<canvas id="…">` while the app is running (or at startup if called before `App::run`).
     ///

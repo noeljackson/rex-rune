@@ -449,6 +449,16 @@ impl Host {
     /// Giving the window up leaves it hidden (`Life::Hidden`, as `hide` does), gives back its
     /// device and surface, and records why (`AppHandle::window_error`); opening it again makes a
     /// window, a device and a surface. False when there is nothing to draw with this frame.
+    /// Rex: a replaced surface starts its watches over, and ends the lab's stuck spell.
+    fn on_surface_replaced_for_rex(&mut self) {
+        if let Some(w) = self.win.as_mut() {
+            w.watch.missing_since = None;
+            w.watch.unanswered_since.set(None);
+        }
+        #[cfg(debug_assertions)]
+        crate::window::surface::TEST_STUCK_OVER.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(in crate::window) fn replace_lost_surface(&mut self) -> bool {
         let lost = self.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost());
         #[cfg(target_os = "windows")]
@@ -491,6 +501,21 @@ impl Host {
             }
             RecoveryGate::Proceed => {}
         }
+        // Rex: a surface that stopped giving drawables, or whose frames stopped being shown, on a
+        // device that is fine (`SurfaceWatch`): a new surface on the same device. Making the
+        // device again (`reattach`) asks the compositor about every adapter, which once held the
+        // UI thread 21 s after a display woke, and drops every texture the window draws with.
+        if !lost
+            && self.win.as_mut().is_some_and(|w| std::mem::take(&mut w.watch.replace_on_same_device))
+        {
+            if self.recreate_surface_same_device() {
+                self.shared.frame_notes.count(crate::window::FrameNote::Resurfaced);
+                eprintln!("rune: the window has a new surface on the same device");
+                self.on_surface_replaced_for_rex();
+                return true;
+            }
+            eprintln!("rune: a new surface on the same device failed, making both again");
+        }
         let now = crate::time::now();
         if action == crate::window::host::gpu_loss::LostSurfaceAction::RecreateSurfaceSameDevice {
             let Some(retry) = self.win.as_mut().map(|w| charge_terminal_surface_retry(&mut w.surface_retries, now)) else {
@@ -521,6 +546,7 @@ impl Host {
         };
         match self.reattach(mode) {
             Ok(()) => {
+                self.on_surface_replaced_for_rex();
                 let gpu_tier = self.gpu.as_ref().map(|(gpu, _)| crate::render::render_tier_for_adapter(&gpu.adapter.get_info()));
                 let on_software = self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu);
                 if let Some(w) = self.win.as_mut() {

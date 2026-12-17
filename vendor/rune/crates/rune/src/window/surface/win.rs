@@ -124,6 +124,86 @@ fn platform_monitor_id(_monitor: Option<&winit::monitor::MonitorHandle>) -> Opti
 pub(in crate::window) use super::retries::SURFACE_BACKOFF;
 pub(in crate::window) use super::retries::{SURFACE_TRIES, SurfaceRetries, SurfaceStep};
 
+/// Rex: how long a shown window may go without a drawable before its surface is replaced. A
+/// surface can stop giving drawables for good while everything else about it reads healthy:
+/// after a display sleeps and wakes (NVIDIA on Wayland), each `get_current_texture` times out
+/// and the window never draws again. A new surface draws at once, as restarting the app did.
+pub(in crate::window) const STUCK_SURFACE: Duration = Duration::from_secs(3);
+/// Rex: after a replacement that didn't present, the wait before the next one may happen
+/// without the user coming back (`StuckSurface`).
+pub(in crate::window) const STUCK_RETRY: Duration = Duration::from_secs(60);
+/// Rex: how long a shown window's present may go unanswered by the compositor before the window
+/// counts it as not shown (Wayland): after a workspace switch on NVIDIA/Hyprland, frames went on
+/// presenting and nothing reached the screen until something else made the compositor draw.
+pub(in crate::window) const UNSHOWN_FRAME: Duration = Duration::from_secs(2);
+
+/// Rex: whether a surface with no drawable may be replaced. A display that is asleep gives no
+/// drawable either, and a new surface can't draw there: replacing on a timer alone remade the
+/// device every few seconds all night, until the driver ran out of memory and the textures the
+/// window draws with were lost (16,016 replacements before a morning wake). So a replacement
+/// happens once, and the next only after a frame presented, after the user came back (input or
+/// focus, which a sleeping display doesn't get), or after `STUCK_RETRY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(in crate::window) enum StuckSurface {
+    /// The last replacement presented, or there was none: the next may happen.
+    #[default]
+    Ready,
+    /// A replacement at `at` hasn't presented yet.
+    Spent { at: crate::time::Instant },
+}
+
+impl StuckSurface {
+    /// Whether a surface stuck at `now` may be replaced; records the replacement if so.
+    pub(in crate::window) fn replace(&mut self, now: crate::time::Instant) -> bool {
+        match *self {
+            Self::Spent { at } if now < at + STUCK_RETRY => false,
+            _ => {
+                *self = Self::Spent { at: now };
+                true
+            }
+        }
+    }
+    /// A frame presented, or the user came back: the next stuck surface may be replaced.
+    pub(in crate::window) fn ready(&mut self) { *self = Self::Ready; }
+}
+
+/// Rex: a window's watch over a surface that stopped working while it reads healthy
+/// (`vendor/rune/README.md`).
+#[derive(Debug, Default)]
+pub(in crate::window) struct SurfaceWatch {
+    /// When the current run of frames with no drawable began; `None` once a frame presents.
+    /// A run past `STUCK_SURFACE` replaces the surface, once per `StuckSurface`.
+    pub(in crate::window) missing_since: Option<crate::time::Instant>,
+    /// Whether a stuck surface may be replaced now (`StuckSurface`).
+    pub(in crate::window) stuck: StuckSurface,
+    /// When the last present went out, with the count of answered frame callbacks then, while
+    /// none has been answered since. A shown window whose present stays unanswered for
+    /// `UNSHOWN_FRAME` is not being shown: the surface is replaced (`Host::check_unshown`).
+    pub(in crate::window) unanswered_since: std::cell::Cell<Option<(crate::time::Instant, u64)>>,
+    /// Whether an unshown surface may be replaced now. Its own guard, reset only by a frame the
+    /// compositor answered or by the user: a present proves nothing here (a window on a hidden
+    /// workspace presents and is never answered), so sharing `stuck` would replace every 2 s.
+    pub(in crate::window) unshown_stuck: StuckSurface,
+    /// The surface is being replaced because it stopped working, not because its device went:
+    /// `replace_lost_surface` makes a new surface on the same device first.
+    pub(in crate::window) replace_on_same_device: bool,
+}
+
+#[cfg(test)]
+#[test]
+fn a_stuck_surface_is_replaced_once_until_a_present_or_the_user_comes_back() {
+    let t0 = crate::time::now();
+    let mut stuck = StuckSurface::default();
+    assert!(stuck.replace(t0), "the first stuck surface is replaced");
+    // A display still asleep: no further replacement for a minute, however often it misses.
+    for s in [3, 10, 30, 59] {
+        assert!(!stuck.replace(t0 + Duration::from_secs(s)), "replaced again at {s}s");
+    }
+    assert!(stuck.replace(t0 + STUCK_RETRY), "once a minute at most while nobody is there");
+    stuck.ready();
+    assert!(stuck.replace(t0 + STUCK_RETRY + Duration::from_secs(1)), "input or a present allows the next at once");
+}
+
 /// The open window. Fields drop in order: what's native to the OS, then the surface before its
 /// window. On Windows, `Drop` tears down `a11y`, swap-chain waits/tracking, video layers, `alpha`,
 /// and `surface` first so the DXGI swap chain drops before `native`'s DirectComposition `Handover`
@@ -156,6 +236,9 @@ pub(in crate::window) struct Win {
     /// How many times in a row a frame tried to replace that surface and device, and the wait
     /// between tries (`SurfaceRetries`).
     pub(in crate::window) surface_retries: SurfaceRetries,
+    /// Rex: a surface that stopped giving drawables, or whose frames stopped being shown
+    /// (`SurfaceWatch`).
+    pub(in crate::window) watch: SurfaceWatch,
     pub(in crate::window) window: Arc<Window>,
     /// When to redraw after a frame that had no drawable, or the next frame of motion when no
     /// display link paces it (macOS) (`Backoff`).
@@ -368,6 +451,12 @@ impl Win {
     }
 
     #[cfg_attr(feature = "frame-profile", track_caller)]
+    /// Rex: when the loop must turn to see whether the paint the system still owes the window
+    /// has waited long enough to paint itself (`Redraw::deadline`).
+    pub(in crate::window) fn redraw_deadline(&self) -> Option<crate::time::Instant> {
+        self.redraw.get().deadline()
+    }
+
     pub(in crate::window) fn redraw_step(&self, event: RedrawEvent) {
         let (next, effect) = self.advance_redraw(event);
         self.redraw.set(next);
@@ -690,3 +779,34 @@ impl Win {
 #[cfg(test)]
 #[path = "win_tests.rs"]
 mod tests;
+
+/// Rex, debug builds only: `RUNE_TEST_STUCK_SURFACE=<secs>` makes the window's surface give no
+/// drawable from that many seconds after the first frame until the surface is replaced (or, with
+/// `RUNE_TEST_ASLEEP=<secs>`, for that many seconds whatever is replaced, as a display asleep
+/// does). A lab check uses it (Rex's `scripts/stuck-surface-check.py`).
+#[cfg(debug_assertions)]
+pub(in crate::window) static TEST_STUCK_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(debug_assertions)]
+pub(in crate::window) fn stuck_for_test() -> bool {
+    use std::sync::OnceLock;
+    use std::sync::atomic::Ordering;
+    static START: OnceLock<Option<(std::time::Instant, Duration)>> = OnceLock::new();
+    let Some((start, after)) = *START.get_or_init(|| {
+        std::env::var("RUNE_TEST_STUCK_SURFACE").ok()?.parse::<u64>().ok().map(|s| (std::time::Instant::now(), Duration::from_secs(s)))
+    }) else {
+        return false;
+    };
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static ASLEEP: OnceLock<Option<Duration>> = OnceLock::new();
+    let asleep = ASLEEP.get_or_init(|| std::env::var("RUNE_TEST_ASLEEP").ok()?.parse::<u64>().ok().map(Duration::from_secs));
+    let elapsed = start.elapsed();
+    let stuck = match asleep {
+        Some(asleep) => elapsed >= after && elapsed < after + *asleep,
+        None => !TEST_STUCK_OVER.load(Ordering::Relaxed) && elapsed >= after,
+    };
+    if stuck && !SAID.swap(true, Ordering::Relaxed) {
+        eprintln!("rune: test: the surface is stuck now");
+    }
+    stuck
+}

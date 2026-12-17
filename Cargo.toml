@@ -142,7 +142,8 @@ rexrs = { path = "vendor/rexrs" }
 # Wayland frame is created hidden and never drawn. With nothing in the graph using it, that patch
 # would be a `[[patch.unused]]` entry the offline Nix vendor tree cannot resolve, so it is left
 # out. Add it back with the feature.
-winit = { git = "https://github.com/anomalyco/rune.git", rev = "b6370e54e9d383dc86559bfcff6ac5f9dedf7acf" }
+# Rune's winit at the same revision, plus a frame-callback reset and count (vendor/winit/REX-RUNE.md).
+winit = { path = "vendor/winit" }
 parley_engine = { git = "https://github.com/anomalyco/rune.git", rev = "b6370e54e9d383dc86559bfcff6ac5f9dedf7acf" }
 wgpu = { git = "https://github.com/anomalyco/rune.git", rev = "b6370e54e9d383dc86559bfcff6ac5f9dedf7acf" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune.git", rev = "b6370e54e9d383dc86559bfcff6ac5f9dedf7acf" }

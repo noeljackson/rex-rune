@@ -2074,6 +2074,16 @@ impl UnownedWindow {
         // TODO timer
     }
 
+    #[inline]
+    pub fn reset_frame_callback(&self) {
+        // X11 has no frame callbacks.
+    }
+
+    #[inline]
+    pub fn frame_callbacks_answered(&self) -> u64 {
+        0
+    }
+
     #[cfg(feature = "rwh_04")]
     #[inline]
     pub fn raw_window_handle_rwh_04(&self) -> rwh_04::RawWindowHandle {

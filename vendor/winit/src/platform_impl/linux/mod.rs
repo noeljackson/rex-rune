@@ -552,6 +552,16 @@ impl Window {
     }
 
     #[inline]
+    pub fn reset_frame_callback(&self) {
+        x11_or_wayland!(match self; Window(w) => w.reset_frame_callback())
+    }
+
+    #[inline]
+    pub fn frame_callbacks_answered(&self) -> u64 {
+        x11_or_wayland!(match self; Window(w) => w.frame_callbacks_answered())
+    }
+
+    #[inline]
     pub fn current_monitor(&self) -> Option<MonitorHandle> {
         Some(x11_or_wayland!(match self; Window(w) => w.current_monitor()?; as MonitorHandle))
     }

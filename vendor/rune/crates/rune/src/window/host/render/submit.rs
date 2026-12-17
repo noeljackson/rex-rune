@@ -467,6 +467,16 @@ pub(in crate::window::host) fn submit_and_present_window(
                 renderer.surface_drew_isolated(key)
             });
         l.note_gpu_frame_presented();
+        // Rex: the frame presented, so the next stuck surface may be replaced, and the
+        // compositor's answer to this present is watched (`Host::check_unshown`). Each drawn frame
+        // counts what made it commit since the last (`FrameNotes`).
+        l.watch.stuck.ready();
+        l.watch.missing_since = None;
+        if l.watch.unanswered_since.get().is_none() {
+            l.watch.unanswered_since.set(Some((crate::time::now(), l.window.frame_callbacks_answered())));
+        }
+        host.shared.frame_notes.count(crate::window::FrameNote::Drawn);
+        host.shared.frame_notes.drawn_because(host.app.rt().commit_why_now());
         #[cfg(target_os = "macos")]
         if let Some(shadow) = &l.native.shadow {
             shadow.presented(transactional);

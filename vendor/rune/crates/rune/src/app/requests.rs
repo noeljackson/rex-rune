@@ -232,6 +232,8 @@ pub(crate) struct SharedCore {
     /// Incoming shared content queued for `App::on_share`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     shares: Mutex<Vec<crate::SharedContent>>,
+    /// Rex: what the window host did with each frame, for `AppHandle::frame_notes`.
+    pub(crate) frame_notes: crate::window::FrameNotes,
 }
 
 impl SharedCore {

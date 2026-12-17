@@ -549,6 +549,7 @@ pub use window::heap_trim_test as __heap_trim;
 #[doc(hidden)]
 pub use window::present::{PresentChoice, choose_present};
 pub use window::wm_state::{DecorationMode, TiledEdges, WindowActions, WindowManagerState};
+pub use window::{FrameNote, FrameNotes};
 pub use window::{
     Attention, ColorScheme, CpuFirst, FrameLanded, KeyboardDispatch, Orientations, PointerDispatch,
     ResizeSync, ScreenEdges, StatusBarStyle, SystemChrome, WideColorBlend, WideColorDepth,

@@ -96,6 +96,9 @@ mod session_lock;
 pub mod spec;
 mod startup;
 mod state;
+// Rex: what the host did with each frame, for `AppHandle::frame_notes` (vendor/rune/README.md).
+mod notes;
+pub use notes::{FrameNote, FrameNotes};
 mod surface;
 mod system_chrome;
 pub(crate) mod titlebar;

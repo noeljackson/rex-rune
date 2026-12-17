@@ -310,6 +310,18 @@ impl Window {
         self.window_state.lock().unwrap().request_frame_callback();
     }
 
+    /// Forgets a frame callback the compositor never answered (`Window::reset_frame_callback`).
+    #[inline]
+    pub fn reset_frame_callback(&self) {
+        self.window_state.lock().unwrap().frame_callback_reset();
+    }
+
+    /// How many frame callbacks the compositor has answered (`Window::frame_callbacks_answered`).
+    #[inline]
+    pub fn frame_callbacks_answered(&self) -> u64 {
+        self.window_state.lock().unwrap().frame_callbacks_answered()
+    }
+
     #[inline]
     pub fn outer_size(&self) -> PhysicalSize<u32> {
         let window_state = self.window_state.lock().unwrap();
