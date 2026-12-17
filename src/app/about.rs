@@ -266,7 +266,11 @@ fn panes_section(s: &Workspace) -> String {
             let model = term.connection.model.lock().expect("terminal model");
             (model.connected, model.notes, model.revision)
         };
-        let host_number = s.hosts.iter().position(|h| h.id == *host).map_or(0, |i| i as u64 + 1);
+        let host_number = s
+            .hosts
+            .iter()
+            .position(|h| h.id == *host)
+            .map_or(0, |i| i as u64 + 1);
         lines.push((
             host_number,
             block.clone(),

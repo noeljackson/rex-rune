@@ -91,19 +91,27 @@ const QUICK: StreamWatch = StreamWatch {
 };
 
 async fn next_opening(openings: &flume::Receiver<u8>, within: Duration) -> Option<u8> {
-    tokio::time::timeout(within, openings.recv_async()).await.ok().map(Result::unwrap)
+    tokio::time::timeout(within, openings.recv_async())
+        .await
+        .ok()
+        .map(Result::unwrap)
 }
 
 #[tokio::test]
 async fn input_without_an_echo_resumes_the_stream() {
     // The freeze this guards: a pane's stream stops delivering while everything above it
     // reads Live. Typing into it is the first thing anyone does, and must bring it back.
-    let model = pane_worker(false, QUICK, |_| {}, async |openings, model| {
-        assert_eq!(openings.recv_async().await.unwrap(), 1, "first a HELLO");
-        model.lock().unwrap().input_events += 1;
-        let next = next_opening(&openings, Duration::from_secs(5)).await;
-        assert_eq!(next, Some(2), "a RESUME, which loses and repeats nothing");
-    })
+    let model = pane_worker(
+        false,
+        QUICK,
+        |_| {},
+        async |openings, model| {
+            assert_eq!(openings.recv_async().await.unwrap(), 1, "first a HELLO");
+            model.lock().unwrap().input_events += 1;
+            let next = next_opening(&openings, Duration::from_secs(5)).await;
+            assert_eq!(next, Some(2), "a RESUME, which loses and repeats nothing");
+        },
+    )
     .await;
     assert_eq!(model.lock().unwrap().notes.echo_resyncs, 1);
 }
@@ -118,7 +126,10 @@ async fn a_hidden_pane_still_resumes_when_typed_into() {
         async |openings, model| {
             assert_eq!(openings.recv_async().await.unwrap(), 1);
             model.lock().unwrap().input_events += 1;
-            assert_eq!(next_opening(&openings, Duration::from_secs(5)).await, Some(2));
+            assert_eq!(
+                next_opening(&openings, Duration::from_secs(5)).await,
+                Some(2)
+            );
         },
     )
     .await;
@@ -126,11 +137,22 @@ async fn a_hidden_pane_still_resumes_when_typed_into() {
 
 #[tokio::test]
 async fn a_visible_pane_whose_ping_goes_unanswered_resumes() {
-    let watch = StreamWatch { quiet: Duration::from_millis(300), ..QUICK };
-    let model = pane_worker(false, watch, |_| {}, async |openings, _| {
-        assert_eq!(openings.recv_async().await.unwrap(), 1);
-        assert_eq!(next_opening(&openings, Duration::from_secs(5)).await, Some(2));
-    })
+    let watch = StreamWatch {
+        quiet: Duration::from_millis(300),
+        ..QUICK
+    };
+    let model = pane_worker(
+        false,
+        watch,
+        |_| {},
+        async |openings, _| {
+            assert_eq!(openings.recv_async().await.unwrap(), 1);
+            assert_eq!(
+                next_opening(&openings, Duration::from_secs(5)).await,
+                Some(2)
+            );
+        },
+    )
     .await;
     assert_eq!(model.lock().unwrap().notes.quiet_resyncs, 1);
 }
@@ -139,15 +161,23 @@ async fn a_visible_pane_whose_ping_goes_unanswered_resumes() {
 async fn a_quiet_pane_whose_connection_answers_pings_keeps_its_stream() {
     // An idle terminal on screen sends nothing for hours. Its connection is asked if it is
     // alive and answers; it must not be resumed (which re-sends the whole screen) every 30 s.
-    let watch = StreamWatch { quiet: Duration::from_millis(200), ..QUICK };
-    let model = pane_worker(true, watch, |_| {}, async |openings, _| {
-        assert_eq!(openings.recv_async().await.unwrap(), 1);
-        assert_eq!(
-            next_opening(&openings, Duration::from_millis(1500)).await,
-            None,
-            "a live quiet connection must not be resumed"
-        );
-    })
+    let watch = StreamWatch {
+        quiet: Duration::from_millis(200),
+        ..QUICK
+    };
+    let model = pane_worker(
+        true,
+        watch,
+        |_| {},
+        async |openings, _| {
+            assert_eq!(openings.recv_async().await.unwrap(), 1);
+            assert_eq!(
+                next_opening(&openings, Duration::from_millis(1500)).await,
+                None,
+                "a live quiet connection must not be resumed"
+            );
+        },
+    )
     .await;
     let notes = model.lock().unwrap().notes;
     assert_eq!((notes.echo_resyncs, notes.quiet_resyncs), (0, 0));
@@ -156,7 +186,10 @@ async fn a_quiet_pane_whose_connection_answers_pings_keeps_its_stream() {
 #[tokio::test]
 async fn a_hidden_idle_pane_keeps_its_stream() {
     // No input and not on screen: silence is just an idle terminal.
-    let watch = StreamWatch { quiet: Duration::from_millis(100), ..QUICK };
+    let watch = StreamWatch {
+        quiet: Duration::from_millis(100),
+        ..QUICK
+    };
     let model = pane_worker(
         false,
         watch,

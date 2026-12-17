@@ -19,8 +19,6 @@ mod hosts_tests;
 mod independent_tab_tests;
 #[path = "input_tests.rs"]
 mod input_tests;
-#[path = "stream_watch_tests.rs"]
-mod stream_watch_tests;
 #[path = "keymap_tests.rs"]
 mod keymap_tests;
 #[path = "launch_tests.rs"]
@@ -55,6 +53,8 @@ mod session_close_tests;
 mod ssh_agent_tests;
 #[path = "status_sweep_tests.rs"]
 mod status_sweep_tests;
+#[path = "stream_watch_tests.rs"]
+mod stream_watch_tests;
 #[path = "tailscale_tests.rs"]
 mod tailscale_tests;
 #[path = "title_wake_tests.rs"]

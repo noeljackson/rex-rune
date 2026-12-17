@@ -6461,7 +6461,12 @@ async fn open_data(
         .map_err(|_| anyhow::anyhow!("host worker stopped"))?;
         let ticket = tokio::time::timeout(ticket_wait, ticket)
             .await
-            .map_err(|_| anyhow::anyhow!("the host gave no data ticket within {}s", ticket_wait.as_secs()))??
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "the host gave no data ticket within {}s",
+                    ticket_wait.as_secs()
+                )
+            })??
             .map_err(anyhow::Error::msg)?;
         let mut next = wire::data_socket(endpoint).await?;
         match wire::handshake(&mut next, &ticket.token).await {

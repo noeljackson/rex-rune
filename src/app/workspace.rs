@@ -986,7 +986,8 @@ impl Workspace {
             if self.terminals.get(&key).is_none_or(|term| {
                 !std::sync::Arc::ptr_eq(&term.connection.model, &connection.model)
             }) {
-                self.terminal_wakes.add(key.clone(), connection.wake.clone());
+                self.terminal_wakes
+                    .add(key.clone(), connection.wake.clone());
                 let mut term = Term::new(connection.clone());
                 term.set_cursor_style(self.settings.terminal.cursor_style.shape());
                 term.set_local_echo(self.settings.terminal.local_echo);

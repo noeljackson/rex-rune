@@ -1,6 +1,5 @@
 //! The Rune front end.
 mod about;
-mod wakes;
 mod actions;
 mod activity;
 mod activity_chip;
@@ -40,6 +39,7 @@ mod server_pairing;
 mod server_tailscale;
 mod session_link;
 mod sounds;
+mod wakes;
 pub use notify::notify_restart_failure;
 mod host_key;
 mod pair_device;
