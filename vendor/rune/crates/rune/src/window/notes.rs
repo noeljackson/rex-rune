@@ -65,9 +65,25 @@ pub struct FrameNotes {
     /// last slot the drawn frames that committed nothing (motion, a timer, a resize): what asks
     /// a window for frames it keeps drawing.
     why: [AtomicU64; 11],
+    /// What asked the window for its paints: the system (`RedrawRequested`), an app wake, a live
+    /// value's wake, the redraw that starved (painted at the turn's end). Each paint counts once.
+    paints: [AtomicU64; 4],
     /// The last frame drawn, on the host's monotonic clock, so a reader can tell a window that
     /// rests from one that is stuck.
     last_drawn_ticks: AtomicU64,
+}
+
+/// What asked the window to paint (`FrameNotes::painted_from`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PaintFrom {
+    /// The system's `RedrawRequested`: a request the compositor let through.
+    System,
+    /// A redraw that waited past `STARVE` and was painted at the turn's end.
+    Starved,
+    /// A display link's tick (macOS).
+    DisplayTick,
+    /// Anything else (the first frame, a resize).
+    Other,
 }
 
 impl FrameNotes {
@@ -106,7 +122,14 @@ impl FrameNotes {
         }
         out.push_str(&format!("\n  last drawn at: {}", self.last_drawn()));
         out.push_str(&format!("\n  drawn frames by cause: {}", self.why_report()));
+        let [system, starved, display, other] = self.paints.each_ref().map(|c| c.load(Ordering::Relaxed));
+        out.push_str(&format!("\n  paints asked by: system {system}, starved redraw {starved}, display tick {display}, other {other}"));
         out
+    }
+
+    /// A paint, by what asked for it (`PaintFrom`).
+    pub(crate) fn painted_from(&self, from: PaintFrom) {
+        self.paints[from as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     /// A drawn frame's `CommitWhy` bits (0 when it committed nothing).

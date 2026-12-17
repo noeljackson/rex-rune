@@ -262,6 +262,7 @@ impl<S: 'static> Host<S> {
             WindowEvent::DroppedFile(path) => { self.files.file(path, true); return; }
             WindowEvent::HoveredFileCancelled => { self.files.steps.push(FileStep::Leave); return; }
             WindowEvent::RedrawRequested => {
+                self.shared.frame_notes.painted_from(super::notes::PaintFrom::System);
                 self.paint(event_loop);
                 return;
             }

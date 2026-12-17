@@ -99,6 +99,7 @@ impl<S: 'static> Host<S> {
                     self.shared.frame_notes.count(FrameNote::CallbackReset);
                     w.window.reset_frame_callback();
                 }
+                self.shared.frame_notes.painted_from(super::notes::PaintFrom::Starved);
                 self.paint(event_loop);
             }
         }
