@@ -62,6 +62,7 @@ async fn showing_a_hidden_terminal_publishes_once_without_a_tick() {
                 host,
                 receiver,
                 pane,
+                StreamWatch::DEFAULT,
             ));
             let HostCommand::Ticket { reply, .. } = requests.recv_async().await.unwrap() else {
                 panic!("expected data ticket request");

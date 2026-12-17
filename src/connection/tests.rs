@@ -19,6 +19,8 @@ mod hosts_tests;
 mod independent_tab_tests;
 #[path = "input_tests.rs"]
 mod input_tests;
+#[path = "stream_watch_tests.rs"]
+mod stream_watch_tests;
 #[path = "keymap_tests.rs"]
 mod keymap_tests;
 #[path = "launch_tests.rs"]
@@ -773,7 +775,7 @@ async fn rejected_bundle_gets_fresh_ticket_and_new_socket() {
             );
         }
     });
-    let (_, welcome) = open_data(&endpoint, SESSION, "block", &sender)
+    let (_, welcome) = open_data(&endpoint, SESSION, "block", &sender, TICKET_WAIT)
         .await
         .unwrap();
     assert_eq!(welcome.nonce, 1);
@@ -2450,6 +2452,7 @@ async fn copy_mode_worker_round_trip_yank_generation_guard_and_auto_exit() {
                 host_tx,
                 cmd_rx,
                 pane,
+                StreamWatch::DEFAULT,
             ));
 
             wait_for(&model, &wake_rx, |m| m.connected && m.frame.is_some()).await;
@@ -2735,6 +2738,7 @@ async fn copy_mode_and_pointer_selection_coordinate_without_clobber_or_orphans()
                 host_tx,
                 cmd_rx,
                 pane,
+                StreamWatch::DEFAULT,
             ));
 
             wait_for(&model, &wake_rx, |m| m.connected && m.frame.is_some()).await;
@@ -2957,6 +2961,7 @@ async fn copy_mode_search_to_match_and_steps_settle_when_queued_without_pre_tick
                 host_tx,
                 cmd_rx,
                 pane,
+                StreamWatch::DEFAULT,
             ));
 
             wait_for(&model, &wake_rx, |m| m.connected && m.frame.is_some()).await;
@@ -3186,6 +3191,7 @@ async fn search_step_with_copy_mode_off_is_never_dropped_while_unsettled() {
                 host_tx,
                 cmd_rx,
                 pane,
+                StreamWatch::DEFAULT,
             ));
 
             wait_for(&model, &wake_rx, |m| m.connected && m.frame.is_some()).await;

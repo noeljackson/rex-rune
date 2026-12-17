@@ -243,7 +243,53 @@ pub fn debug_info(s: &Workspace) -> String {
             &host.model,
         ));
     }
+    // Why the window has or hasn't been drawing, and what each pane's data worker has done. A
+    // window whose screen stops changing while everything above reads healthy leaves the
+    // reason in these counts.
+    info.push('\n');
+    info.push_str(&s.handle.frame_notes().report());
+    info.push('\n');
+    info.push_str(&panes_section(s));
     info
+}
+
+/// One line per pane this window holds: what its data worker has done. The window counts
+/// above say whether a frame reached the screen; these say whether frames were still being
+/// made. Panes are numbered by host and then in an order of their own: no session or block id
+/// goes into a report.
+fn panes_section(s: &Workspace) -> String {
+    let mut out = String::from("Panes:");
+    let mut lines: Vec<(u64, String, String)> = Vec::new();
+    for ((host, block), term) in &s.terminals {
+        // The status text can carry an error naming the endpoint, so it stays out.
+        let (connected, notes, revision) = {
+            let model = term.connection.model.lock().expect("terminal model");
+            (model.connected, model.notes, model.revision)
+        };
+        let host_number = s.hosts.iter().position(|h| h.id == *host).map_or(0, |i| i as u64 + 1);
+        lines.push((
+            host_number,
+            block.clone(),
+            format!(
+                "worker says {connected}, {revision} changes, {messages} messages, {bytes} bytes, {frames} frames built, {reconnects} reconnects, {echo} resumed for a missing echo, {quiet} resumed after an unanswered ping",
+                connected = if connected { "live" } else { "not live" },
+                messages = notes.messages,
+                bytes = notes.bytes,
+                frames = notes.frames,
+                reconnects = notes.reconnects,
+                echo = notes.echo_resyncs,
+                quiet = notes.quiet_resyncs,
+            ),
+        ));
+    }
+    lines.sort();
+    for (n, (host, _, line)) in lines.into_iter().enumerate() {
+        out.push_str(&format!("\n  host {host} pane {}: {line}", n + 1));
+    }
+    if s.terminals.is_empty() {
+        out.push_str("\n  (none)");
+    }
+    out
 }
 
 impl Workspace {

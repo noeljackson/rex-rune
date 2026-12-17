@@ -74,10 +74,51 @@ impl std::fmt::Display for DataClosed {
 }
 impl std::error::Error for DataClosed {}
 
+/// The WebSocket settings for a terminal's data connection. tungstenite zero-fills its read
+/// buffer up to the buffer's size before every read (`FrameCodec::read_in`); at the 128 KiB
+/// default, twenty panes printing spent a tenth of the host thread's time in that memset for
+/// messages of a few hundred bytes. A terminal message is at most 64 KiB, so 16 KiB reads
+/// cover the usual message in one and a large one in a few.
+pub fn data_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default().read_buffer_size(16 * 1024)
+}
+
+/// A terminal data connection to `endpoint`, with `data_config`.
+pub async fn data_socket(endpoint: &str) -> Result<Socket> {
+    crate::transport::socket_with_config(endpoint, "/api/data", PROTOCOL, Some(data_config())).await
+}
+
 pub async fn next_binary(socket: &mut Socket) -> Result<Bytes> {
     loop {
         match socket.next().await {
             Some(Ok(Message::Binary(bytes))) => return Ok(bytes),
+            Some(Ok(Message::Close(frame))) => {
+                return Err(DataClosed {
+                    code: frame.as_ref().map(|f| f.code.into()),
+                    reason: frame.map(|f| f.reason.to_string()).unwrap_or_default(),
+                }
+                .into());
+            }
+            Some(Ok(_)) => socket.flush().await?,
+            Some(Err(error)) => return Err(error.into()),
+            None => bail!("data connection ended"),
+        }
+    }
+}
+
+/// What a data connection delivered: terminal output, or a pong, which says the connection is
+/// alive while the terminal is quiet. The server answers a WebSocket ping on a data connection.
+pub enum Data {
+    Binary(Bytes),
+    Pong,
+}
+
+/// `next_binary`, also reporting a pong (`Data::Pong`).
+pub async fn next_data(socket: &mut Socket) -> Result<Data> {
+    loop {
+        match socket.next().await {
+            Some(Ok(Message::Binary(bytes))) => return Ok(Data::Binary(bytes)),
+            Some(Ok(Message::Pong(_))) => return Ok(Data::Pong),
             Some(Ok(Message::Close(frame))) => {
                 return Err(DataClosed {
                     code: frame.as_ref().map(|f| f.code.into()),
