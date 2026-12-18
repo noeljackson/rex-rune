@@ -422,7 +422,10 @@ without default features.
     a display asleep gives no drawable either, and replacing on the timer alone once remade
     the device 16,016 times in a night until the driver ran out of memory. The next
     replacement waits for a present, input or focus (`host/events/window/mod.rs`), or a
-    minute. Debug builds read `RUNE_TEST_STUCK_SURFACE=<secs>` and `RUNE_TEST_ASLEEP=<secs>`
+    minute, and after `STUCK_LIMIT` (5) replacements in a row with no present or answered
+    callback the timer stops until one of those: a night with the display asleep then made
+    1,166 useless replacements (one a minute), and the driver gave up the morning it woke.
+    Debug builds read `RUNE_TEST_STUCK_SURFACE=<secs>` and `RUNE_TEST_ASLEEP=<secs>`
     (`stuck_for_test`) for the lab check (`STUCK=8`, `STUCK=8 ASLEEP=130`).
   - *Frames the compositor never shows* (`host/any_host/turn.rs` `check_unshown`): a shown
     window whose presents get no answered frame callback for 2 s (`UNSHOWN_FRAME`,

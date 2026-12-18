@@ -143,22 +143,42 @@ pub(in crate::window) const UNSHOWN_FRAME: Duration = Duration::from_secs(2);
 /// window draws with were lost (16,016 replacements before a morning wake). So a replacement
 /// happens once, and the next only after a frame presented, after the user came back (input or
 /// focus, which a sleeping display doesn't get), or after `STUCK_RETRY`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::window) enum StuckSurface {
     /// The last replacement presented, or there was none: the next may happen.
-    #[default]
     Ready,
-    /// A replacement at `at` hasn't presented yet.
-    Spent { at: crate::time::Instant },
+    /// A replacement at `at` hasn't worked yet: it is the `failures`th in a row that no
+    /// present or answered callback followed.
+    Spent { at: crate::time::Instant, failures: u32 },
+}
+
+/// Rex: replacements in a row that didn't help before the timer stops asking for more. A
+/// display that is asleep makes every replacement useless, and the one-minute retry alone
+/// still replaced a surface 1,166 times over one night, until the driver gave up the morning
+/// the display woke and the client exited. Five, then silence until a present, an answered
+/// frame callback or the user says otherwise.
+pub(in crate::window) const STUCK_LIMIT: u32 = 5;
+
+impl Default for StuckSurface {
+    fn default() -> Self { Self::Ready }
 }
 
 impl StuckSurface {
-    /// Whether a surface stuck at `now` may be replaced; records the replacement if so.
+    /// Whether a surface stuck at `now` may be replaced; records the replacement if so. A
+    /// minute after a replacement that didn't work there may be another one, but after
+    /// `STUCK_LIMIT` in a row with no present or answered callback the timer stops: nothing
+    /// says the next one would help, and a display that is asleep makes every one useless.
+    /// A present, an answered callback or input (`ready`) starts over.
     pub(in crate::window) fn replace(&mut self, now: crate::time::Instant) -> bool {
         match *self {
-            Self::Spent { at } if now < at + STUCK_RETRY => false,
+            Self::Spent { at, .. } if now < at + STUCK_RETRY => false,
+            Self::Spent { failures, .. } if failures >= STUCK_LIMIT => false,
             _ => {
-                *self = Self::Spent { at: now };
+                let failures = match *self {
+                    Self::Spent { failures, .. } => failures + 1,
+                    Self::Ready => 1,
+                };
+                *self = Self::Spent { at: now, failures };
                 true
             }
         }
@@ -202,6 +222,27 @@ fn a_stuck_surface_is_replaced_once_until_a_present_or_the_user_comes_back() {
     assert!(stuck.replace(t0 + STUCK_RETRY), "once a minute at most while nobody is there");
     stuck.ready();
     assert!(stuck.replace(t0 + STUCK_RETRY + Duration::from_secs(1)), "input or a present allows the next at once");
+}
+
+/// Rex: a replacement that didn't help is not retried for ever. A display asleep made the
+/// one-minute retry replace a surface all night (1,166 times); after `STUCK_LIMIT` in a row
+/// with nothing working, the timer stops until a present, an answered callback or the user.
+#[test]
+fn useless_replacements_stop_after_a_limit_until_something_works() {
+    let t0 = crate::time::now();
+    let mut stuck = StuckSurface::default();
+    let mut at = t0;
+    for n in 1..=STUCK_LIMIT {
+        assert!(stuck.replace(at), "replacement {n} goes ahead");
+        at += STUCK_RETRY;
+    }
+    for m in 1..10 {
+        assert!(!stuck.replace(at + STUCK_RETRY * m), "the timer stops at the limit");
+    }
+    // Nothing but a present, an answered callback or the user restarts it: the watch ending
+    // (its bound) does not, so a night of silence makes no further replacements.
+    stuck.ready();
+    assert!(stuck.replace(at), "and a present or the user allows the next at once");
 }
 
 /// The open window. Fields drop in order: what's native to the OS, then the surface before its
