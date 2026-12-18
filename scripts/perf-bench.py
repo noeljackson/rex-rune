@@ -99,7 +99,7 @@ def run(app, work, tabs, cmd, window):
         stub = work / "bin"; stub.mkdir()
         (stub / "tailscale").write_text("#!/bin/sh\nexit 1\n"); (stub / "tailscale").chmod(0o755)
         app_p = spawn([app, "--endpoint", endpoint, "--session", sid, "--config", cfg, "--window-size", "1700x1380" if big else "1400x900"], "app",
-                      dict(env, PATH=f"{stub}:{env['PATH']}", REX_LINUX_NO_UPDATE_CHECK="1", REX_FRAME_STATS="1"))
+                      dict(env, PATH=f"{stub}:{env['PATH']}", REX_LINUX_NO_UPDATE_CHECK="1", REX_RUNE_NO_UPDATE_CHECK="1", REX_FRAME_STATS="1"))
         time.sleep(6)
         typer = None
         if cmd == "__typing__":
@@ -108,7 +108,8 @@ def run(app, work, tabs, cmd, window):
                                      env=base, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             procs.append(typer)
             cmd = None
-        if cmd == "__allout__":
+        allout = cmd == "__allout__"
+        if allout:
             for _, block in windows:
                 rex("send", "-b", block, "while :; do seq 1 20; sleep 0.1; done\n")
             os.environ["BENCH_VISIT"] = "1"
@@ -142,32 +143,48 @@ def run(app, work, tabs, cmd, window):
         def ticks(path): return sum(int(x) for x in Path(path).read_text().rsplit(")", 1)[1].split()[11:13])
         visited_threads = None
         if os.environ.get("BENCH_VISIT"):
-            # Click every tab in the sidebar, so each pane's worker starts, as a working day does;
-            # then count. (The server's session.focus_window doesn't move a desktop client, which
-            # pins its own tab.) Rows start at y 130, 32 apart, in a sidebar about 235 wide.
+            # Visit every tab, so each pane's worker starts, as a working day does; then count. (The
+            # server's session.focus_window doesn't move a desktop client, which pins its own tab.)
             vptr = Path(__file__).resolve().parents[1] / "tools/vptr/target/release/vptr"
             keymap = work / "us.xkb"; keymap.write_text(call(["xkbcli", "compile-keymap", "--layout", "us"]))
             drv = subprocess.Popen([str(vptr), "1400", "900", str(keymap)], env=env, stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, text=True)
             procs.append(drv); assert drv.stdout.readline().strip() == "ready"
-            for i in range(len(windows)):
-                y = 130 + 32 * i
-                if y > 860: break
-                drv.stdin.write(f"move 90 {y}\ndown 272\nup 272\n"); drv.stdin.flush()
+            # Next tab (Ctrl+PageDown) once per tab, from the first: every layout has the binding,
+            # where sidebar rows move between versions. Click the terminal first for focus.
+            drv.stdin.write("move 700 500\ndown 272\nup 272\n"); drv.stdin.flush(); time.sleep(0.5)
+            for _ in range(len(windows) + 1):
+                drv.stdin.write("kdown 29\nmods 4\nkdown 109\nkup 109\nkup 29\nmods 0\n"); drv.stdin.flush()
                 time.sleep(0.6)
             time.sleep(2)
             visited_threads = len(os.listdir(f"/proc/{pid}/task"))
             call(["grim", "-o", "HEADLESS-1", work / "visited.png"], env)
             # Each visited pane still draws its output: type into the first, read the screen.
-            drv.stdin.write("move 90 130\ndown 272\nup 272\n"); drv.stdin.flush(); time.sleep(1)
+            time.sleep(1)
             a = hashlib.sha256((work / "visited.png").read_bytes()).hexdigest()
-            rex("send", "-b", windows[0][1], "echo visited-ok\n"); time.sleep(1.5)
+            # Every pane's output must still reach the screen once its tab shows: send to all. Stop
+            # a printing loop first; `seq` scrolled by a full screen looks the same as before.
+            for _, block in windows:
+                rex("send", "-b", block, "\x03")
+            time.sleep(0.3)
+            for _, block in windows:
+                rex("send", "-b", block, "clear; echo visited-ok\n")
+            time.sleep(1.5)
             call(["grim", "-o", "HEADLESS-1", work / "after.png"], env)
             assert hashlib.sha256((work / "after.png").read_bytes()).hexdigest() != a, "a visited pane didn't draw its output"
+            if allout:
+                for _, block in windows:
+                    rex("send", "-b", block, "while :; do seq 1 20; sleep 0.1; done\n")
+                time.sleep(3)
         def drawn():
             # The window's own count of frames that reached the screen (FrameNotes), read once.
-            sym = next(l.split()[-1] for l in subprocess.check_output(["nm", f"/proc/{pid}/exe"], text=True).splitlines()
-                       if "4rune6window9lifecycle" in l and "4Host" in l and "E5drain" in l)
+            # Rex's Rune counts presented frames in `FrameNotes` (`frame_notes.counts[0]`, read in
+            # gdb at the host's drain). Older layouts kept them on the window's `shared`, newer on
+            # `shared.core`; a build without them reports `REX_FRAME_STATS` (frames built).
+            nm = subprocess.check_output(["nm", f"/proc/{pid}/exe"], text=True, stderr=subprocess.DEVNULL).splitlines()
+            sym = next((l.split()[-1] for l in nm if "4rune6window9lifecycle" in l and "4Host" in l and "E5drain" in l), None)
+            if sym is None:
+                return None  # a build without the frame counters: frames/s falls back to frame-stats
             out = subprocess.run(["sudo", "-n", "gdb", "-nx", "-batch", "-p", str(pid), "-ex", "set pagination off",
                 "-ex", f"break {sym}", "-ex", "continue", "-ex", "frame 1",
                 "-ex", "p (*self).shared.ptr.pointer.data.frame_notes.counts[0].v.value", "-ex", "detach"],

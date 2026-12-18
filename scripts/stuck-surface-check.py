@@ -124,11 +124,15 @@ def main():
             # must not replace its surface in a loop, must raise no GPU errors, and must draw
             # again once the display is back.
             asleep = float(os.environ["ASLEEP"])
+            # Output keeps coming while the display sleeps, as it does from a build left running:
+            # the window keeps asking for drawables the whole time.
+            rex("send", "-b", block, "while :; do date +%s%N; sleep 0.2; done\n")
             time.sleep(max(0, float(os.environ["STUCK"]) + asleep + 2 - (time.monotonic() - launched)))
             log = (work/"app.log").read_text()
             replaced = log.count("replacing the window"); errors = log.count("GPU error went uncaptured")
             if "making both again" in log: print("note: a surface-only replacement fell back to a new device")
             print(f"asleep {asleep:.0f}s: replacements={replaced} gpu-errors={errors}")
+            rex("send", "-b", block, "\x03"); time.sleep(0.5)
             ok = typed("woke")
             print("after the display is back, screen updates:", "ok" if ok else "FROZEN")
             good = ok and replaced <= 1 + int(asleep // 60) and errors == 0
@@ -142,18 +146,10 @@ def main():
             time.sleep(4)
             ok = typed("stuck2")
             print("after the replacement window, screen updates:", "ok" if ok else "FROZEN")
-            sym = next(l.split()[-1] for l in subprocess.check_output(["nm", f"/proc/{app_p.pid}/exe"], text=True).splitlines()
-                       if "4rune6window9lifecycle" in l and "4Host" in l and "E5drain" in l)
-            out = subprocess.run(["sudo", "-n", "gdb", "-nx", "-batch", "-p", str(app_p.pid), "-ex", "set pagination off",
-                "-ex", f"break {sym}", "-ex", "continue", "-ex", "frame 1",
-                "-ex", "p (*self).shared.ptr.pointer.data.frame_notes.counts", "-ex", "detach"],
-                capture_output=True, text=True, timeout=60)
-            (work/"counts.txt").write_text(out.stdout + out.stderr)
-            out = out.stdout
-            import re
-            line = next((l for l in out.splitlines() if l.startswith("$1")), "")
-            print("frame counts [drawn, covered, no-drawable, stale-cleared, callback-reset, surface-replaced]:",
-                  re.findall(r"\((\d+)\)", line))
+            log = (work/"app.log").read_text()
+            print(f"replacements={log.count('replacing the window')} same-device={log.count('new surface on the same device')} "
+                  f"new-device={log.count('making both again')} gpu-errors={log.count('GPU error went uncaptured')}")
+            ok = ok and log.count("replacing the window") >= 1
             print("PASS" if ok else "FAIL")
             return
         if os.environ.get("PROBE"): probe(app_p.pid, "before off")
@@ -184,6 +180,10 @@ def main():
         print("after wake: screen updates:", "ok" if ok else "FROZEN", "| ui wchan:", wchan)
         print("PASS" if ok else "FAIL")
     finally:
+        if os.environ.get("HOLD"):
+            # Keep everything running for HOLD seconds, for a look at a failure (gdb, screenshots).
+            print(f"holding {os.environ['HOLD']}s: app pid {app_p.pid}", flush=True)
+            time.sleep(float(os.environ["HOLD"]))
         for p in reversed(procs): p.terminate()
         for p in procs:
             try: p.wait(5)
