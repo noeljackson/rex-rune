@@ -4,7 +4,6 @@
 //! target/perf/examples/cache_pan_zoom [--samples 15] [--cards 25] [--frames 60]
 //!
 //! Prints `METRIC mode=.. case=.. metric=.. median=.. p95=.. n=..` per measurement.
-use std::time::Instant;
 
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use rune::text::TextSystem;
@@ -162,7 +161,10 @@ fn run_sample(
 
     // Frame 0: initial build and rasterize.
     rt.frame(0.0);
-    renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (out.width, out.height));
+    {
+        let paint = rt.paint_buffers_mut();
+        renderer.prepare(&gpu.device, &gpu.queue, paint.atlas, paint.instances, (out.width, out.height));
+    }
     {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &out.view, rt.clear_color());
@@ -175,7 +177,10 @@ fn run_sample(
             break;
         }
     }
-    renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (out.width, out.height));
+    {
+        let paint = rt.paint_buffers_mut();
+        renderer.prepare(&gpu.device, &gpu.queue, paint.atlas, paint.instances, (out.width, out.height));
+    }
     {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &out.view, rt.clear_color());
@@ -192,12 +197,11 @@ fn run_sample(
 
     for f in 0..frames {
         let t = (f + 1) as f32 / frames as f32;
+        let (sin, cos) = (t * std::f32::consts::TAU).sin_cos();
         if case == "pan" {
-            let angle = t * std::f32::consts::TAU;
-            pan.set([angle.cos() * 24.0, angle.sin() * 18.0]);
+            pan.set([cos * 24.0, sin * 18.0]);
         } else {
-            let angle = t * std::f32::consts::TAU;
-            pan.set([angle.cos() * 12.0, angle.sin() * 10.0]);
+            pan.set([cos * 12.0, sin * 10.0]);
             zoom.set(1.0 + 0.25 * t);
         }
         rune::take_frame_phases();
@@ -209,8 +213,11 @@ fn run_sample(
         let phases = rune::take_frame_phases();
         let paint = phases[rune::PHASES + 4];
 
-        let enc0 = Instant::now();
-        renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (out.width, out.height));
+        let enc0 = rune::time::now();
+        {
+            let paint = rt.paint_buffers_mut();
+            renderer.prepare(&gpu.device, &gpu.queue, paint.atlas, paint.instances, (out.width, out.height));
+        }
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &out.view, rt.clear_color());
         renderer.submit(&gpu.queue, enc);
@@ -221,7 +228,7 @@ fn run_sample(
         total_cpu += cpu;
         total_paint += paint;
         total_encode += encode;
-        total_instances += rt.instances.len() as f64;
+        total_instances += rt.instances().len() as f64;
         total_extra_passes += stats.extra_passes as f64;
         total_allocs += allocs;
     }
@@ -259,7 +266,7 @@ fn main() {
                 .collect();
             for (m, name) in METRICS.iter().enumerate() {
                 let mut v: Vec<f64> = rows.iter().map(|r| r[m]).collect();
-                v.sort_by(f64::total_cmp);
+                v.sort_unstable_by(f64::total_cmp);
                 let p95 = v[((v.len() - 1) as f64 * 0.95).round() as usize];
                 println!(
                     "METRIC mode={mode} case={case} metric={name} median={:.4} p95={p95:.4} n={}",

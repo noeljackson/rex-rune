@@ -8,7 +8,7 @@ use super::*;
 
 /// The contents of a growth stack's rows sliding with them, drawn outside the scene.
 #[derive(Clone, Debug, Default)]
-pub(super) struct ContentSlides(Vec<Slide>);
+pub(in crate::runtime) struct ContentSlides(Vec<Slide>);
 
 #[derive(Clone, Copy, Debug)]
 struct Slide {
@@ -34,9 +34,10 @@ impl SlidePhase {
         match self { SlidePhase::Following { dy, .. } | SlidePhase::Settling { dy, .. } => dy }
     }
 
-    /// The phase after row growth `g` stepped `steps` substeps.
-    fn step(self, g: &GrowTrack, spring: Spring, steps: usize) -> SlidePhase {
-        let dt = steps as f32 * SUBSTEP;
+    /// The phase after row growth `g` took `steps`.
+    fn step(self, g: &GrowTrack, spring: Spring, steps: impl Into<crate::growth::Substeps>) -> SlidePhase {
+        let steps = steps.into();
+        let dt: f32 = steps.sum();
         let (mut dy, mut v) = match self {
             SlidePhase::Following { dy, v, at } => {
                 let (was, left) = (g.target - at, g.target - g.h);
@@ -49,8 +50,8 @@ impl SlidePhase {
             }
             SlidePhase::Settling { dy, v } => (dy, v),
         };
-        for _ in 0..steps {
-            (dy, v) = spring.sample(dy, v, 0.0, SUBSTEP);
+        for step in steps {
+            (dy, v) = spring.sample(dy, v, 0.0, step);
         }
         SlidePhase::Settling { dy, v }
     }
@@ -66,8 +67,20 @@ impl SlidePhase {
 
 impl ContentSlides {
     /// Each sliding node and how far down from its layout it shows.
-    pub(super) fn shifts(&self) -> impl Iterator<Item = (NodeId, f32)> + '_ {
+    pub(in crate::runtime) fn shifts(&self) -> impl Iterator<Item = (NodeId, f32)> + '_ {
         self.0.iter().map(|s| (s.node, s.phase.dy()))
+    }
+
+    /// Whether row `row` still has any active content slide.
+    #[inline]
+    pub(in crate::runtime) fn has_row(&self, row: NodeId) -> bool {
+        self.0.iter().any(|s| s.row == row)
+    }
+
+    /// Whether any row other than `row` still has an active content slide.
+    #[inline]
+    pub(in crate::runtime) fn has_other_row(&self, row: NodeId) -> bool {
+        self.0.iter().any(|s| s.row != row)
     }
 
     /// Slides `node`, drawn `dy` points down from its layout plus any slide it still had, with
@@ -84,13 +97,13 @@ impl ContentSlides {
     }
 
     /// Lands row `row`'s slides at once (its growth landed at once).
-    pub(super) fn land(&mut self, row: NodeId) {
+    pub(in crate::runtime) fn land(&mut self, row: NodeId) {
         self.0.retain(|s| s.row != row);
     }
 
-    /// Steps row `row`'s slides after its growth `g` stepped `steps` substeps. Whether any still
+    /// Steps row `row`'s slides after its growth `g` took `steps`. Whether any still
     /// moves.
-    pub(super) fn step(&mut self, row: NodeId, g: &GrowTrack, spring: Spring, steps: usize) -> bool {
+    pub(in crate::runtime) fn step(&mut self, row: NodeId, g: &GrowTrack, spring: Spring, steps: crate::growth::Substeps) -> bool {
         for s in self.0.iter_mut().filter(|s| s.row == row) {
             s.phase = s.phase.step(g, spring, steps);
         }
@@ -99,20 +112,20 @@ impl ContentSlides {
     }
 
     /// Drops the slides of rows that left the stack.
-    pub(super) fn keep(&mut self, rows: &[NodeId]) {
+    pub(in crate::runtime) fn keep(&mut self, rows: &[NodeId]) {
         self.0.retain(|s| rows.contains(&s.row));
     }
 }
 
-impl<S: 'static> Runtime<S> {
+impl tracks::MotionState {
     /// Before node `id`, a child of `parent` whose contents' top moved `dy` points down in its
     /// growth row (drawn less new), takes that slide: with the row's growth where it opens
     /// toward them. How far it still has to slide from where it was drawn.
-    pub(super) fn slide_with_row(&mut self, nodes: &[Node], parent: usize, id: NodeId, dy: f32) -> f32 {
-        let Some(row) = std::iter::successors(Some(parent), |&p| nodes[p].parent)
-            .find(|&r| nodes[r].parent.is_some_and(|c| nodes[c].growth.is_some()))
+    pub(in crate::runtime) fn slide_with_row(&mut self, nodes: &[Node], parent: usize, id: NodeId, dy: f32) -> f32 {
+        let Some(row) = std::iter::successors(Some(parent), |&p| nodes[p].parent())
+            .find(|&r| nodes[r].parent().is_some_and(|c| nodes[c].growth.is_some()))
         else { return dy };
-        let Some(c) = nodes[row].parent else { return dy };
+        let Some(c) = nodes[row].parent() else { return dy };
         let (Some(stack), Some(g)) = (self.stacks.get_mut(&nodes[c].id), self.grows.get(&nodes[row].id)) else { return dy };
         stack.slides.follow(id, nodes[row].id, g, dy)
     }

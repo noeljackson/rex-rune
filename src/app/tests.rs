@@ -2,64 +2,195 @@
 //! socket that does not exist).
 #[path = "about_tests.rs"]
 mod about_tests;
+#[path = "activity_chip_capture_tests.rs"]
+mod activity_chip_capture_tests;
+#[path = "activity_chip_tests.rs"]
+mod activity_chip_tests;
+#[path = "activity_list_tests.rs"]
+mod activity_list_tests;
+#[path = "alternate_scroll_tests.rs"]
+mod alternate_scroll_tests;
 #[path = "bindings_integration_tests.rs"]
 mod bindings_integration_tests;
+#[path = "close_if_program_tests.rs"]
+mod close_if_program_tests;
 #[path = "command_tests.rs"]
 mod command_tests;
-#[path = "compatibility_contract_tests.rs"]
-mod compatibility_contract_tests;
 #[path = "compatibility_tests.rs"]
 mod compatibility_tests;
+#[path = "copy_mode_tests.rs"]
+mod copy_mode_tests;
+#[path = "cursor_blink_tests.rs"]
+mod cursor_blink_tests;
+#[path = "directory_tests.rs"]
+mod directory_tests;
+#[path = "hot_path_bench_tests.rs"]
+mod hot_path_bench_tests;
+#[path = "ports_tests.rs"]
+mod ports_tests;
+#[path = "program_resume_tests.rs"]
+mod program_resume_tests;
+// These fixtures exercise Unix process identity and the POSIX download store.
+#[cfg(unix)]
+#[path = "downloads_tests.rs"]
+mod downloads_tests;
 #[path = "find_tests.rs"]
 mod find_tests;
 #[path = "floating_tests.rs"]
 mod floating_tests;
+#[path = "focus_history_tests.rs"]
+mod focus_history_tests;
+#[path = "font_settings_tests.rs"]
+mod font_settings_tests;
+#[path = "font_weight_tests.rs"]
+mod font_weight_tests;
+#[path = "header_fading_tests.rs"]
+mod header_fading_tests;
+#[path = "home_tests.rs"]
+mod home_tests;
+#[path = "host_filter_tests.rs"]
+mod host_filter_tests;
+#[path = "ime_tests.rs"]
+mod ime_tests;
+#[path = "independent_tab_tests.rs"]
+mod independent_tab_tests;
+#[path = "key_mode_tests.rs"]
+mod key_mode_tests;
+#[path = "launch_tests.rs"]
+mod launch_tests;
 #[path = "menu_tests.rs"]
 mod menu_tests;
+#[path = "mock_rex_tests.rs"]
+mod mock_rex_tests;
 #[path = "navigation_tests.rs"]
 mod navigation_tests;
+#[path = "nerd_symbols_tests.rs"]
+mod nerd_symbols_tests;
+#[path = "notification_tests.rs"]
+mod notification_tests;
+#[path = "notify_coord_tests.rs"]
+mod notify_coord_tests;
+#[path = "opacity_tests.rs"]
+mod opacity_tests;
+#[path = "pane_ergonomics_tests.rs"]
+mod pane_ergonomics_tests;
+#[path = "pane_focus_tests.rs"]
+mod pane_focus_tests;
+#[path = "pane_header_icon_tests.rs"]
+mod pane_header_icon_tests;
 #[path = "pane_header_tests.rs"]
 mod pane_header_tests;
 #[path = "pane_verb_tests.rs"]
 mod pane_verb_tests;
 #[path = "polish_tests.rs"]
 mod polish_tests;
+#[path = "program_icon_tests.rs"]
+mod program_icon_tests;
+#[path = "prompt_tests.rs"]
+mod prompt_tests;
+#[path = "recorder_tests.rs"]
+mod recorder_tests;
 #[path = "remote_session_tests.rs"]
 mod remote_session_tests;
 #[path = "remote_tests.rs"]
 mod remote_tests;
-#[path = "remote_workspace_tests.rs"]
-mod remote_workspace_tests;
+#[path = "remote_typing_tests.rs"]
+mod remote_typing_tests;
+#[path = "server_page_tests.rs"]
+mod server_page_tests;
+#[path = "session_close_tests.rs"]
+mod session_close_tests;
+#[path = "session_link_tests.rs"]
+mod session_link_tests;
+#[path = "session_word_tests.rs"]
+mod session_word_tests;
+#[path = "settings_nav_tests.rs"]
+mod settings_nav_tests;
 #[path = "settings_tests.rs"]
 mod settings_tests;
+#[path = "shared_hosts_tests.rs"]
+mod shared_hosts_tests;
+#[path = "shortcut_cache_tests.rs"]
+mod shortcut_cache_tests;
+#[path = "shortcuts_page_tests.rs"]
+mod shortcuts_page_tests;
 #[path = "sidebar_tests.rs"]
 mod sidebar_tests;
+#[path = "slots_tests.rs"]
+mod slots_tests;
+#[path = "sound_tests.rs"]
+mod sound_tests;
+#[path = "ssh_agent_tests.rs"]
+mod ssh_agent_tests;
+#[path = "tab_fill_tests.rs"]
+mod tab_fill_tests;
+#[path = "tab_icon_colour_tests.rs"]
+mod tab_icon_colour_tests;
+#[path = "tab_icon_tests.rs"]
+mod tab_icon_tests;
+#[path = "tab_number_tests.rs"]
+mod tab_number_tests;
 #[path = "tab_tests.rs"]
 mod tab_tests;
+#[path = "term_image_tests.rs"]
+mod term_image_tests;
+#[path = "terminal_settings_tests.rs"]
+mod terminal_settings_tests;
+#[path = "terminals_tests.rs"]
+mod terminals_tests;
+#[path = "title_row_tests.rs"]
+mod title_row_tests;
+#[path = "titles_tests.rs"]
+mod titles_tests;
+#[path = "toolbar_buttons_tests.rs"]
+mod toolbar_buttons_tests;
+#[path = "toolbar_reveal_tests.rs"]
+mod toolbar_reveal_tests;
+#[path = "updates_tests.rs"]
+mod updates_tests;
+#[path = "wheel_commit_tests.rs"]
+mod wheel_commit_tests;
+#[path = "window_controls_tests.rs"]
+mod window_controls_tests;
 #[path = "wiring_tests.rs"]
 mod wiring_tests;
+#[path = "working_word_tests.rs"]
+mod working_word_tests;
 #[path = "workspace_fixes_tests.rs"]
 mod workspace_fixes_tests;
+#[path = "workspaces_tests.rs"]
+mod workspaces_tests;
 use super::{
     panel::{Form, Intent, PanelKind, SessionAction},
     placeholder, view,
-    workspace::Workspace,
+    workspace::{StartupSession, Workspace},
 };
 use clap::Parser;
-use rex_linux::{
-    connection::{HostCommand, HostConnection, Options},
+use rex_rune::{
+    connection::{HostCommand, HostConnection, NewSession, Options},
     settings::{Host, Settings, TerminalThemeChoice},
     terminal_theme::ThemeDirs,
 };
 use rune::{AppSpec, Env, Key, KeyEvent, Mods, Runtime};
+
+#[path = "appearance_tests.rs"]
+mod appearance_tests;
+#[path = "drag_tests.rs"]
+mod drag_tests;
 
 fn workspace() -> Workspace {
     workspace_hosts(1)
 }
 
 fn workspace_hosts(count: usize) -> Workspace {
+    let mut ws = workspace_before_focus(count);
+    ws.window_focused = true;
+    ws
+}
+
+fn workspace_before_focus(count: usize) -> Workspace {
     let endpoint = "unix:///nonexistent/rex-test.sock";
-    let options = Options::parse_from(["rex-linux", "--endpoint", endpoint]);
+    let options = Options::parse_from(["rex-rune", "--endpoint", endpoint]);
     let settings = Settings {
         hosts: (0..count)
             .map(|i| Host {
@@ -70,33 +201,360 @@ fn workspace_hosts(count: usize) -> Workspace {
                     format!("unix:///nonexistent/rex-test-{i}.sock")
                 },
                 remote_control: false,
-                workspace_control: false,
+                prompts: true,
                 collapsed: false,
                 shell: None,
+                shared: None,
             })
             .collect(),
         ..Settings::default()
     };
     let handle = rune::App::new(AppSpec::new("Rex", (1024., 700.), placeholder, view)).handle();
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "rex-linux-test-{}-{}.json",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    Workspace::new(options, settings, path, handle, None)
+    // Each window gets a private folder of its own, removed when the window drops, so no two
+    // tests share a settings file and none is left behind when one unwinds.
+    let scratch = super::scratch::Folder::new("workspace");
+    let path = scratch.join("workspace.json");
+    let mut ws = Workspace::new(options, settings, path, handle, None);
+    ws.test_folder = Some(scratch);
+    ws
+}
+
+/// A second launch that takes over the first window's folder, for a test that keeps the new
+/// window: the folder lives as long as the window that owns it.
+fn relaunch_owning(ws: &mut Workspace) -> Workspace {
+    let mut again = relaunch(ws);
+    again.test_folder = ws.test_folder.take();
+    again
 }
 
 /// A second launch on the settings `ws` saved.
 fn relaunch(ws: &Workspace) -> Workspace {
     let options = Options::parse_from([
-        "rex-linux",
+        "rex-rune",
         "--endpoint",
         "unix:///nonexistent/rex-test.sock",
     ]);
     let settings = Settings::load(&ws.settings_path).unwrap();
     let handle = rune::App::new(AppSpec::new("Rex", (1024., 700.), placeholder, view)).handle();
-    Workspace::new(options, settings, ws.settings_path.clone(), handle, None)
+    let mut again = Workspace::new(options, settings, ws.settings_path.clone(), handle, None);
+    again.window_focused = true;
+    again
+}
+
+#[test]
+fn a_relaunched_window_borrows_the_first_windows_settings_folder() {
+    let ws = workspace();
+    ws.settings.save(&ws.settings_path).unwrap();
+    let folder = ws.settings_path.parent().unwrap().to_path_buf();
+    let again = relaunch(&ws);
+    assert!(
+        again.test_folder.is_none(),
+        "a relaunch owns no folder of its own"
+    );
+    drop(again);
+    assert!(
+        ws.settings_path.is_file(),
+        "the second window left the first one's file alone"
+    );
+    assert_eq!(relaunch(&ws).settings.window_size, ws.settings.window_size);
+    drop(ws);
+    assert!(
+        !folder.exists(),
+        "the window that made the folder removed it, and only then"
+    );
+}
+
+fn offline_launch(
+    args: &[&str],
+    settings: Settings,
+    path: std::path::PathBuf,
+    env_endpoint: Option<&str>,
+) -> (Workspace, Vec<StartupSession>) {
+    use super::workspace::{HostId, HostState};
+    let handle = rune::App::new(AppSpec::new("Rex", (1024., 700.), placeholder, view)).handle();
+    let mut startup = Vec::new();
+    let mut ws = Workspace::new_with_connector(
+        Options::try_from_arguments(args, false).unwrap(),
+        settings,
+        path,
+        handle,
+        None,
+        env_endpoint,
+        |ws, index, explicit| {
+            startup.push(ws.startup_session(index, explicit));
+            ws.hosts.push(HostState {
+                id: HostId(index as u64),
+                worker_selected: None,
+                connection: HostConnection {
+                    model: Default::default(),
+                    commands: flume::unbounded().0,
+                    wake: flume::unbounded().1,
+                    beat: Default::default(),
+                },
+                model: Default::default(),
+                prefetch: Default::default(),
+                keymap_notices: Default::default(),
+                session_close_checks: Default::default(),
+                url_opens: Default::default(),
+            });
+        },
+    );
+    ws.window_focused = true;
+    (ws, startup)
+}
+
+fn selecting(session: &str) -> StartupSession {
+    StartupSession {
+        preferred: Some(session.into()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn launch_after_removing_local_host_uses_the_saved_ssh_host_unless_overridden() {
+    let local = rex_rune::platform::local::default_socket_endpoint();
+    let remote = "ssh://user@example.invalid";
+    let mut settings = Settings::default();
+    settings.hosts[0].endpoint = local.clone();
+    settings.hosts.push(Host {
+        label: "Remote".into(),
+        endpoint: remote.into(),
+        shell: Some("fish".into()),
+        ..settings.hosts[0].clone()
+    });
+    settings.sessions.insert(remote.into(), "previous".into());
+    let scratch = super::scratch::Folder::new("launch-host");
+    let path = scratch.join("workspace.json");
+    let (mut first, _) = offline_launch(&["rex-rune"], settings, path.clone(), None);
+    assert_eq!(first.settings.hosts[first.active].endpoint, local);
+    first.remove_host(0, &mut rune::Tx::default());
+
+    let relaunch =
+        |args: &[&str]| offline_launch(args, Settings::load(&path).unwrap(), path.clone(), None);
+    for (args, expected) in [
+        (&["rex-rune"][..], selecting("previous")),
+        (&["rex-rune", "--session", "work"][..], selecting("work")),
+        (
+            &["rex-rune", "--new", "foo"][..],
+            StartupSession {
+                preferred: None,
+                create: Some(NewSession {
+                    label: Some("foo".into()),
+                    tab_label: Some(rex_rune::connection::DEFAULT_TAB_LABEL.into()),
+                    shell: Some("fish".into()),
+                    ..Default::default()
+                }),
+            },
+        ),
+    ] {
+        let (ws, startup) = relaunch(args);
+        assert_eq!(ws.settings.hosts.len(), 1);
+        assert_eq!(ws.settings.hosts[ws.active].endpoint, remote);
+        assert_eq!(startup, [expected]);
+    }
+
+    for (endpoint, label) in [
+        (local.as_str(), rex_rune::settings::local_host_label()),
+        ("ssh://other", "other".into()),
+    ] {
+        let (ws, startup) = relaunch(&["rex-rune", "--endpoint", endpoint]);
+        assert_eq!(ws.settings.hosts.len(), 2);
+        assert_eq!(ws.settings.hosts[ws.active].endpoint, endpoint);
+        assert_eq!(ws.settings.hosts[ws.active].label, label);
+        assert_eq!(startup, [selecting("previous"), StartupSession::default()]);
+    }
+
+    let (mut explicit, _) = relaunch(&["rex-rune", "--endpoint", "ssh://other"]);
+    explicit.save();
+    let (ws, startup) = relaunch(&["rex-rune", "--session", "work"]);
+    assert_eq!(ws.settings.hosts.len(), 2);
+    assert_eq!(ws.settings.hosts[ws.active].endpoint, "ssh://other");
+    assert_eq!(startup, [selecting("previous"), selecting("work")]);
+}
+
+#[test]
+fn rex_server_overrides_the_saved_host_and_endpoint_flag_overrides_rex_server() {
+    let mut settings = Settings::default();
+    let saved = "ssh://saved";
+    let env = "ssh://from-env";
+    let cli = "ssh://from-flag";
+    settings.hosts[0].endpoint = saved.into();
+    settings.last_host = Some(saved.into());
+    settings.sessions.insert(saved.into(), "previous".into());
+    let scratch = super::scratch::Folder::new("launch-env");
+    let launch = |args: &[&str]| {
+        offline_launch(
+            args,
+            settings.clone(),
+            scratch.join("workspace.json"),
+            Some(env),
+        )
+    };
+
+    let (ws, startup) = launch(&["rex-rune", "--new", "foo"]);
+    assert_eq!(ws.settings.hosts.len(), 2);
+    assert_eq!(ws.settings.hosts[ws.active].endpoint, env);
+    assert_eq!(
+        startup,
+        [
+            selecting("previous"),
+            StartupSession {
+                preferred: None,
+                create: Some(NewSession {
+                    label: Some("foo".into()),
+                    tab_label: Some(rex_rune::connection::DEFAULT_TAB_LABEL.into()),
+                    ..Default::default()
+                }),
+            },
+        ]
+    );
+
+    let (ws, startup) = launch(&["rex-rune", "--endpoint", cli, "--session", "work"]);
+    assert_eq!(ws.settings.hosts.len(), 2);
+    assert_eq!(ws.settings.hosts[ws.active].endpoint, cli);
+    assert_eq!(startup, [selecting("previous"), selecting("work")]);
+}
+
+#[test]
+fn launch_with_no_configured_hosts_seeds_the_local_host() {
+    let scratch = super::scratch::Folder::new("launch-empty");
+    let (ws, _) = offline_launch(
+        &["rex-rune"],
+        Settings {
+            hosts: Vec::new(),
+            ..Settings::default()
+        },
+        scratch.join("workspace.json"),
+        None,
+    );
+    assert_eq!(ws.settings.hosts.len(), 1);
+    assert_eq!(
+        ws.settings.hosts[ws.active].endpoint,
+        rex_rune::platform::local::default_socket_endpoint()
+    );
+    assert_eq!(
+        ws.settings.hosts[ws.active].label,
+        rex_rune::settings::local_host_label()
+    );
+}
+
+#[test]
+fn the_window_size_is_saved_once_a_resize_settles_but_not_when_maximized_or_full_screen() {
+    use std::time::{Duration, Instant};
+    let mut ws = workspace();
+    ws.window_resized([1920., 1080.], true, false);
+    assert_eq!(ws.save_window_size(), None);
+    assert_eq!(ws.settings.window_size, None);
+    ws.window_resized([1200.4, 799.6], false, false);
+    assert!(
+        ws.save_window_size().is_some(),
+        "waits for a drag to settle"
+    );
+    assert!(!ws.settings_path.exists());
+    ws.resized = Some(Instant::now() - Duration::from_secs(2));
+    // A new resize starts the settle delay again.
+    ws.window_resized([1100.4, 749.6], false, false);
+    assert!(ws.save_window_size().is_some());
+    assert_eq!(ws.settings.window_size, None);
+    ws.resized = Some(Instant::now() - Duration::from_secs(2));
+    assert_eq!(ws.save_window_size(), None);
+    assert_eq!(ws.settings.window_size, Some([1100., 750.]));
+    assert_eq!(relaunch(&ws).settings.window_size, Some([1100., 750.]));
+    ws.window_resized([1100., 750.], false, false);
+    assert_eq!(ws.resized, None, "the saved size needs no new save");
+    // Maximizing during the delay cancels the pending write.
+    ws.window_resized([1000., 700.], false, false);
+    ws.window_resized([1920., 1080.], true, false);
+    assert_eq!(ws.resized, None);
+    assert_eq!(ws.save_window_size(), None);
+    assert_eq!(relaunch(&ws).settings.window_size, Some([1100., 750.]));
+    // Full screen without traffic lights (Linux, Windows) is the screen's size, not one to keep.
+    ws.window_resized([1000., 700.], false, false);
+    ws.window_resized([1920., 1080.], false, true);
+    assert_eq!(ws.resized, None);
+    assert!(ws.in_full_screen());
+    ws.window_resized([1000., 700.], false, false);
+    assert!(!ws.in_full_screen() && ws.resized.is_some());
+    std::fs::remove_file(&ws.settings_path).unwrap();
+}
+
+#[test]
+fn a_failed_window_size_save_rebuilds_to_show_the_notice() {
+    let mut ws = workspace();
+    let parent = ws.settings_path.clone();
+    std::fs::write(&parent, "not a directory").unwrap();
+    ws.settings_path = parent.join("workspace.json");
+    let mut tx = rune::Tx::default();
+    super::poll(&mut ws, 0., &mut tx);
+    assert!(!super::poll(&mut ws, 0., &mut tx));
+    ws.window_resized([1100., 750.], false, false);
+    ws.resized = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+    assert!(super::poll(&mut ws, 0., &mut tx));
+    assert!(
+        ws.notices
+            .iter()
+            .any(|n| n.text.starts_with("Preferences not saved:"))
+    );
+    assert!(ws.resized.is_none(), "failed writes do not loop");
+    std::fs::remove_file(parent).unwrap();
+}
+
+#[test]
+fn window_layout_remembers_window_points_not_interface_zoom() {
+    let mut ws = workspace();
+    ws.settings.ui_scale = 1.5;
+    let mut rt = runtime_at(ws, (1200., 800.));
+    assert_eq!(rt.state.viewport, [1200., 800.]);
+    assert!(rt.state.resized.is_some());
+    rt.state.resized = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+    rt.state.save_window_size();
+    assert_eq!(rt.state.settings.window_size, Some([1200., 800.]));
+    rt.set_maximized(true);
+    rt.set_viewport((1600., 1000.), 1.);
+    for _ in 0..4 {
+        rt.frame(1. / 60.);
+    }
+    assert_eq!(rt.state.viewport, [1600., 1000.]);
+    assert_eq!(rt.state.resized, None);
+    assert_eq!(
+        relaunch(&rt.state).settings.window_size,
+        Some([1200., 800.])
+    );
+    std::fs::remove_file(&rt.state.settings_path).unwrap();
+}
+
+#[test]
+fn a_full_screen_window_keeps_no_size_and_has_no_resize_edges() {
+    let mut rt = runtime_at(workspace(), (1200., 800.));
+    let bands = |rt: &Runtime<Workspace>| {
+        rt.elements()
+            .iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("resize:")))
+            .count()
+    };
+    assert_eq!(bands(&rt), 7);
+    rt.pointer_down(2., 240.);
+    assert_eq!(rt.take_resize_action(), Some(rune::ResizeEdge::West));
+    rt.pointer_up(2., 240.);
+    rt.set_full_screen(true);
+    rt.set_viewport((1920., 1080.), 1.);
+    for t in 1..5 {
+        rt.frame(f64::from(t));
+    }
+    assert!(rt.state.window_full_screen);
+    assert_eq!(
+        rt.state.resized, None,
+        "the screen's size is not the window's"
+    );
+    assert_eq!(bands(&rt), 0);
+    rt.set_full_screen(false);
+    rt.set_viewport((1100., 700.), 1.);
+    for t in 5..9 {
+        rt.frame(f64::from(t));
+    }
+    assert!(!rt.state.window_full_screen);
+    assert!(rt.state.resized.is_some(), "a normal size is kept again");
+    assert_eq!(bands(&rt), 7);
 }
 
 #[test]
@@ -162,7 +620,7 @@ fn host_plus_creates_on_its_own_host_at_once_with_its_shell() {
     let mut rt = runtime(ws);
     assert!(has(&rt, "host-new-session:0") && has(&rt, "host-new-session:1"));
     assert!(!has(&rt, "host-new-session:2"), "offline hosts have no +");
-    assert!(has(&rt, "host-new-session-slot:2"), "but keep its slot");
+    assert!(has(&rt, "retry-host:2"), "Retry owns the offline slot");
 
     click(&mut rt, "host-new-session:1");
     assert_eq!(creates(&other), [(None, Some("zsh".to_owned()))]);
@@ -283,6 +741,10 @@ fn the_empty_host_row_collapses_with_its_host() {
     ws.hosts[1].model.connected = true;
     let mut rt = runtime(ws);
     assert!(has(&rt, "new-session-on:1"));
+    assert!(
+        !has(&rt, "host-new-session:1"),
+        "one create target while expanded"
+    );
     click(&mut rt, "host-disclosure:1");
     // Let the leaving row finish its exit.
     for _ in 0..90 {
@@ -290,7 +752,7 @@ fn the_empty_host_row_collapses_with_its_host() {
     }
     assert!(rt.state.settings.hosts[1].collapsed);
     assert!(!has(&rt, "new-session-on:1"), "collapsing hides the row");
-    assert!(has(&rt, "host-new-session:1"), "the header + stays");
+    assert!(has(&rt, "host-new-session:1"), "the header + takes over");
     click(&mut rt, "host-disclosure:1");
     assert!(has(&rt, "new-session-on:1"), "expanding brings it back");
     std::fs::remove_file(&rt.state.settings_path).ok();
@@ -451,7 +913,7 @@ fn tabs_and_splits_start_the_right_hosts_shell() {
         serde_json::from_value(serde_json::json!({
             "revision": 1, "session_id": "cur", "active_window_id": "w",
             "windows": [{"window_id": "w", "focused_block_id": "block:f",
-                "layers": [{"kind": "tiled", "bounds":[0,0,1,1], "layout":{"block_id":"block:f"}, "blocks": [{"block_id": "block:f"}]}]}]
+                "layers": [{"kind": "tiled", "blocks": [{"block_id": "block:f"}]}]}]
         }))
         .unwrap(),
     );
@@ -471,7 +933,7 @@ fn tabs_and_splits_start_the_right_hosts_shell() {
         serde_json::json!({"shell":"zsh"}),
         "Follow server gives new blocks no theme"
     );
-    ws.term_theme = Some(rex_linux::terminal_theme::TerminalTheme::midnight());
+    ws.term_theme = Some(rex_rune::terminal_theme::TerminalTheme::midnight());
     let target = super::panel::PaneTarget {
         host: 1,
         session: "b".into(),
@@ -513,7 +975,10 @@ fn tabs_and_splits_start_the_right_hosts_shell() {
 
 /// Host 0 connected on session "s" with a one-pane tab "single" and a split tab "split".
 fn tabbed_workspace(active: &str) -> (Workspace, flume::Receiver<HostCommand>) {
-    let mut ws = workspace();
+    with_tabs(workspace(), active)
+}
+
+fn with_tabs(mut ws: Workspace, active: &str) -> (Workspace, flume::Receiver<HostCommand>) {
     let rx = capture_host(&mut ws, 0);
     let model = &mut ws.hosts[0].model;
     model.connected = true;
@@ -540,26 +1005,6 @@ fn tabbed_workspace(active: &str) -> (Workspace, flume::Receiver<HostCommand>) {
     (ws, rx)
 }
 
-#[test]
-fn tab_indicators_and_activity_follow_the_desktop_pin() {
-    let (mut ws, _) = tabbed_workspace("single");
-    ws.hosts[0].model.pinned_tabs = Some(std::collections::HashMap::from([(
-        "s".into(),
-        "split".into(),
-    )]));
-    assert!(ws.tab_seen(0, "s", "split"));
-    assert!(!ws.tab_seen(0, "s", "single"));
-    assert_eq!(ws.active_tab_place(), Some(("split".into(), 1)));
-    ws.picker(false);
-    ws.panel.as_mut().unwrap().inputs[0] = rune::TextEdit::new("dev");
-    ws.query_changed();
-    assert!(
-        ws.entries().iter().any(
-            |entry| matches!(&entry.action, Intent::Tab(id) if id == "split") && entry.current
-        )
-    );
-}
-
 fn ctrl_shift(rt: &mut Runtime<Workspace>, c: char) {
     rt.key(KeyEvent {
         key: Key::Text(c.to_ascii_uppercase().to_string()),
@@ -582,7 +1027,10 @@ fn a_single_pane_is_full_bleed_and_a_split_keeps_its_cards() {
         rt.frame(1. / 60.);
     }
     assert!(has(&rt, "pane:block:a"));
-    assert!(!has(&rt, "pane-header:block:a"), "no header on a lone pane");
+    assert!(
+        has(&rt, "pane-header:block:a"),
+        "a lone pane has its header, for Split right and Split down"
+    );
     let r = rt
         .elements()
         .into_iter()
@@ -622,21 +1070,43 @@ fn compact_separators_are_straight_full_length_lines_in_both_directions() {
                 .into_iter()
                 .find(|e| e.key.as_deref() == Some("divider-line"))
                 .unwrap();
+            let (offset, thickness) = if dragging { (4., 2.) } else { (5., 1.) };
             assert_eq!(
                 line.rect,
                 if vertical {
-                    [5., 0., 1., 100.]
+                    [offset, 0., thickness, 100.]
                 } else {
-                    [0., 5., 100., 1.]
+                    [0., offset, 100., thickness]
                 }
             );
+            assert!(
+                rt.presented_pose("divider-line")
+                    .unwrap()
+                    .shadows()
+                    .is_empty()
+            );
+            if !dragging {
+                let hover = |rt: &Runtime<(bool, bool)>| {
+                    rt.elements()
+                        .into_iter()
+                        .find(|e| e.key.as_deref() == Some("divider-hover"))
+                        .unwrap()
+                };
+                assert_eq!(hover(&rt).opacity, 0.);
+                rt.pointer_move(5., 5.);
+                for _ in 0..30 {
+                    rt.frame(1. / 60.);
+                }
+                assert_eq!(hover(&rt).opacity, 1.);
+                assert_eq!(hover(&rt).rect[if vertical { 2 } else { 3 }], 2.);
+            }
         }
     }
 }
 
 #[test]
 fn pane_density_switch_saves_and_keeps_split_geometry_and_reconnect_controls() {
-    use rex_linux::settings::PaneDensity;
+    use rex_rune::settings::PaneDensity;
     let (mut ws, _rx) = tabbed_workspace("split");
     let (sender, _terminal_rx) = flume::unbounded();
     live_terminal(&mut ws, "block:b", &sender);
@@ -650,6 +1120,10 @@ fn pane_density_switch_saves_and_keeps_split_geometry_and_reconnect_controls() {
     ws.perform(Intent::Settings, &mut rune::Tx::default());
     let mut rt = runtime(ws);
     assert!(has(&rt, "pane-density"));
+    rt.update(|_, tx| tx.scroll_center("pane-density"));
+    for _ in 0..30 {
+        rt.frame(1. / 60.);
+    }
     for (label, density) in [
         ("Compact", PaneDensity::Compact),
         ("Comfortable", PaneDensity::Comfortable),
@@ -727,7 +1201,7 @@ fn pane_density_switch_saves_and_keeps_split_geometry_and_reconnect_controls() {
 
 #[test]
 fn split_pane_headers_show_their_own_status_word() {
-    use rex_linux::connection::activity::{BlockedKind, ProgramState::*};
+    use rex_rune::connection::activity::{BlockedKind, ProgramState::*};
     let (mut ws, _rx) = tabbed_workspace("split");
     let mut blocked = record(Blocked, true);
     blocked.kind = Some(BlockedKind::Question);
@@ -817,6 +1291,126 @@ fn ctrl_shift_w_closes_a_lone_panes_tab_or_a_splits_focused_pane() {
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
+#[test]
+fn never_skips_only_captured_keyboard_closes() {
+    use rex_rune::settings::interface::CloseConfirm;
+    use serde_json::json;
+
+    for (tab, method, payload) in [
+        (
+            "single",
+            "session.close_window",
+            json!({"session_id":"s","window_id":"single"}),
+        ),
+        (
+            "split",
+            "block.close",
+            json!({"session_id":"s","block_id":"block:b"}),
+        ),
+    ] {
+        let (mut ws, rx) = tabbed_workspace(tab);
+        ws.settings.interface.close_confirm = CloseConfirm::Never;
+        let mut rt = runtime(ws);
+        ctrl_shift(&mut rt, 'w');
+        assert!(rt.state.panel.is_none());
+        assert_eq!(requests(&rx), [(method.into(), "s".into(), payload)]);
+    }
+
+    // Focus can be missing or incorrectly point to the pane in the other tab.
+    for focused in [None, Some("block:a")] {
+        let (mut ws, rx) = tabbed_workspace("split");
+        ws.settings.interface.close_confirm = CloseConfirm::Never;
+        ws.hosts[0].model.views.get_mut("s").unwrap().windows[1].focused_block_id =
+            focused.map(str::to_owned);
+        let mut rt = runtime(ws);
+        ctrl_shift(&mut rt, 'w');
+        assert!(
+            matches!(
+                &rt.state.panel.as_ref().unwrap().kind,
+                PanelKind::Confirm { method, payload, .. }
+                    if method == "session.close_window" && payload["window_id"] == "split"
+            ),
+            "{focused:?}"
+        );
+        assert!(rx.is_empty(), "{focused:?}");
+    }
+}
+
+fn queue_close_action(ws: &mut Workspace, action: &str) {
+    let mut next = ws.model().clone();
+    next.client_actions
+        .push(rex_rune::connection::actions::Queued {
+            session: next.selected.clone(),
+            block: next.focused().map(str::to_owned),
+            generation: ws.keymap_generation,
+            action: rexrs::api::client::ClientAction {
+                action: action.into(),
+                args: None,
+            },
+        });
+    let index = ws.active;
+    *ws.hosts[index].connection.model.lock().unwrap() = next;
+    ws.sync(index, &mut rune::Tx::default());
+}
+
+#[test]
+fn returned_closes_still_ask_under_never() {
+    use rex_rune::settings::interface::CloseConfirm;
+    use serde_json::json;
+
+    for (action, method, field, value) in [
+        ("client.close", "block.close", "block_id", json!("block:b")),
+        ("pane.close", "block.close", "block_id", json!("block:b")),
+        (
+            "pane.close_others",
+            "block.close",
+            "block_ids",
+            json!(["block:c"]),
+        ),
+        (
+            "client.tab.close",
+            "session.close_window",
+            "window_id",
+            json!("split"),
+        ),
+        (
+            "client.tab.close_others",
+            "session.close_window",
+            "window_ids",
+            json!(["single"]),
+        ),
+    ] {
+        let (mut ws, rx) = tabbed_workspace("split");
+        ws.settings.interface.close_confirm = CloseConfirm::Never;
+        queue_close_action(&mut ws, action);
+        assert!(
+            matches!(
+                &ws.panel.as_ref().unwrap().kind,
+                PanelKind::Confirm { method: actual, payload, .. }
+                    if actual == method && payload[field] == value
+            ),
+            "{action}"
+        );
+        assert!(requests(&rx).is_empty(), "{action}");
+
+        let mut tx = rune::Tx::default();
+        ws.cancel_panel(&mut tx);
+        ws.perform(
+            Intent::ClientAction("client.close", serde_json::Value::Null),
+            &mut tx,
+        );
+        assert!(ws.panel.is_none());
+        assert_eq!(
+            requests(&rx),
+            [(
+                "block.close".into(),
+                "s".into(),
+                json!({"session_id":"s","block_id":"block:b"})
+            )]
+        );
+    }
+}
+
 fn session(id: &str) -> rexrs::api::session::Session {
     rexrs::api::session::Session {
         session_id: id.into(),
@@ -856,7 +1450,7 @@ fn split_uses_the_focused_pane_as_its_directory_source() {
 fn new_tabs_without_a_source_use_defaults_and_without_a_session_do_nothing() {
     let mut ws = workspace();
     let rx = capture_host(&mut ws, 0);
-    ws.term_theme = Some(rex_linux::terminal_theme::TerminalTheme::midnight());
+    ws.term_theme = Some(rex_rune::terminal_theme::TerminalTheme::midnight());
     ws.perform(Intent::NewWindow, &mut rune::Tx::default());
     assert!(rx.is_empty(), "no selected session, no creation");
     assert!(
@@ -882,6 +1476,11 @@ fn requests(rx: &flume::Receiver<HostCommand>) -> Vec<(String, String, serde_jso
             HostCommand::Request { method, payload } => {
                 Some((method, payload["session_id"].as_str()?.to_owned(), payload))
             }
+            HostCommand::Close { kind, payload, .. } => Some((
+                kind.method().into(),
+                payload["session_id"].as_str()?.to_owned(),
+                payload,
+            )),
             HostCommand::NewTerminal {
                 method,
                 mut payload,
@@ -1043,6 +1642,7 @@ fn session_menu_acts_on_its_row_not_the_current_session() {
             ("Rename session…".to_owned(), true),
             ("Move up".to_owned(), true),
             ("Move down".to_owned(), true),
+            ("Copy session link".to_owned(), true),
             ("Close session…".to_owned(), true),
         ]
     );
@@ -1138,6 +1738,7 @@ fn session_menu_on_an_edge_row_and_an_offline_host() {
             ("Rename session…".to_owned(), false),
             ("Move up".to_owned(), false),
             ("Move down".to_owned(), false),
+            ("Copy session link".to_owned(), true),
             ("Retry connection".to_owned(), true),
             ("Edit host…".to_owned(), true),
             ("Close session…".to_owned(), false),
@@ -1285,13 +1886,60 @@ fn zoom_in_a_query_keeps_text_and_small_windows_keep_their_layout_floor() {
     std::fs::remove_file(&rt.state.settings_path).unwrap();
 }
 
-pub(super) fn runtime_at(ws: Workspace, size: (f32, f32)) -> Runtime<Workspace> {
-    let mut rt = Runtime::new(ws, view, size, Env::new(true, 1.));
-    rt.on_key = Some(super::input::on_key);
+fn runtime_at(ws: Workspace, size: (f32, f32)) -> Runtime<Workspace> {
+    headless(ws, size, None)
+}
+
+fn assert_popup_shadow(rt: &Runtime<Workspace>, frame: &str, content: &str) {
+    let elements = rt.elements();
+    let get = |key| {
+        elements
+            .iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap()
+    };
+    assert!(!get(frame).clips && get(content).clips);
+    assert!(!rt.presented_pose(frame).unwrap().shadows().is_empty());
+}
+
+/// [`runtime`] with the app's poll hook, which a headless runtime otherwise lacks: every frame
+/// runs `app::poll` as the app's loop does, so a list scrolls its selection into view, the
+/// active tab is revealed and notices and timers expire without a test calling it by hand.
+fn polled_runtime(ws: Workspace) -> Runtime<Workspace> {
+    polled_runtime_at(ws, (1024., 700.))
+}
+
+/// [`runtime_at`] with the app's poll hook (see [`polled_runtime`]).
+fn polled_runtime_at(ws: Workspace, size: (f32, f32)) -> Runtime<Workspace> {
+    headless(ws, size, Some(super::poll))
+}
+
+fn headless(
+    ws: Workspace,
+    size: (f32, f32),
+    poll: Option<fn(&mut Workspace, f64, &mut rune::Tx) -> bool>,
+) -> Runtime<Workspace> {
+    let mut rt = super::fonts::test_runtime(ws, view, size, Env::new(true, 1.));
+    rt.on_key = Some(super::input::on_window_key);
+    rt.poll = poll;
     for _ in 0..4 {
         rt.frame(1. / 60.);
     }
     rt
+}
+
+fn assert_settings_under(rt: &Runtime<Workspace>) {
+    let elements = rt.elements();
+    let frame = elements
+        .iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("settings-frame"))
+        .expect("Settings remains mounted underneath");
+    assert!(frame.inert && frame.visible[3] > 0.);
+    assert!(
+        !elements
+            .iter()
+            .any(|e| e.focused && e.path.starts_with(&frame.path))
+    );
 }
 
 fn focused(rt: &Runtime<Workspace>) -> Option<String> {
@@ -1309,6 +1957,43 @@ fn press(rt: &mut Runtime<Workspace>, key: Key) {
     for _ in 0..3 {
         rt.frame(1. / 60.);
     }
+}
+
+#[test]
+fn keyboard_close_keeps_the_safe_answer_and_never_types_into_the_terminal() {
+    let (mut ws, host) = tabbed_workspace("split");
+    let (sender, pty) = flume::unbounded();
+    live_terminal(&mut ws, "block:b", &sender);
+    let mut rt = runtime_at(ws, (640., 480.));
+    for answer in [Key::Escape, Key::Enter, Key::Tab] {
+        rt.key(KeyEvent {
+            key: Key::Text("W".into()),
+            mods: Mods {
+                ctrl: true,
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1. / 60.);
+        assert!(
+            focused(&rt).is_some_and(|p| p.ends_with("cancel-close")),
+            "first frame"
+        );
+        press(&mut rt, answer.clone());
+        if answer == Key::Tab {
+            assert!(focused(&rt).is_some_and(|p| p.ends_with("confirm-close")));
+            press(&mut rt, Key::Escape);
+        }
+        assert!(rt.state.panel.is_none());
+        assert!(requests(&host).is_empty());
+        assert!(sent_keys(&pty).is_empty());
+    }
+    press(&mut rt, Key::Enter);
+    assert_eq!(
+        sent_keys(&pty).len(),
+        1,
+        "the terminal receives Enter after dismissal"
+    );
 }
 
 #[test]
@@ -1334,13 +2019,215 @@ fn close_confirmation_opens_on_keep_running_and_return_keeps_it_running() {
     assert!(rt.state.notices.is_empty(), "no request failed");
 }
 
+/// A pane and a tab named after a long task make a title wider than the dialog. It takes a
+/// second line inside the dialog rather than running past the right edge on one.
+/// Run individually with REX_TEST_SNAP_DIR to also draw the long title at 640×480.
+#[test]
+fn a_long_dialog_title_wraps_inside_the_dialog() {
+    use pane_verb_tests::{Camera, studio};
+
+    let mut camera = Camera::new();
+    let _families = camera
+        .as_ref()
+        .map(|_| rune::text::with_families("Inter", "IBM Plex Mono"));
+    let mut title_height = |title: &str, capture: bool| {
+        let mut ws = workspace();
+        ws.viewport = [640., 480.];
+        ws.panel = Some(super::panel::Panel::new(
+            PanelKind::Confirm {
+                method: "block.close".into(),
+                payload: serde_json::json!({}),
+                description: "Ends the program in this pane.".into(),
+            },
+            title,
+            &[],
+        ));
+        let mut rt = studio(ws, (640., 480.), Env::new(true, 1.), camera.is_some());
+        for _ in 0..60 {
+            rt.frame(1. / 60.);
+        }
+        if capture && let Some(camera) = &mut camera {
+            camera.snap(&mut rt, "long-close-dialog-title");
+        }
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.text.as_deref() == Some(title))
+            .expect("the title")
+            .rect[3]
+    };
+
+    let one_line = title_height("Close Terminal in dev?", false);
+    let long = title_height(
+        "Close T3 pair Tailscale port 443 conflict in T3 pair Tailscale port 443 conflict?",
+        true,
+    );
+    assert!(
+        long > one_line * 1.5,
+        "a title wider than the dialog takes a second line: {long} against one line's {one_line}"
+    );
+}
+
+/// The steps of #106: Tab from Keep running to Close, then Return.
+#[test]
+fn tab_to_close_and_return_ends_the_programs_where_the_platform_presses_the_focused_button() {
+    let mut ws = workspace();
+    ws.panel = Some(super::panel::Panel::new(
+        PanelKind::Confirm {
+            method: "session.close_window".into(),
+            payload: serde_json::json!({"session_id": "s", "window_id": "a"}),
+            description: "Ends programs.".into(),
+        },
+        "Close this tab?",
+        &[],
+    ));
+    let rx = capture_host(&mut ws, 0);
+    ws.hosts[0].model.selected = Some("s".into());
+    let mut rt = runtime(ws);
+    assert!(focused(&rt).is_some_and(|p| p.ends_with("cancel-close")));
+    press(&mut rt, Key::Tab);
+    let path = focused(&rt).expect("Close has focus after Tab");
+    assert!(path.ends_with("confirm-close"), "Tab reached {path}");
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.panel.is_none(), "Return answered the dialog");
+    let sent = requests(&rx);
+    if super::platform::keys::RETURN_PRESSES_FOCUSED {
+        // Linux and Windows: Return presses the focused Close button, as their dialogs do.
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].0, "session.close_window");
+        assert_eq!(sent[0].2["window_id"], "a");
+    } else {
+        // macOS: Return is the default button's, so Keep running answered and nothing closed.
+        assert!(sent.is_empty(), "Return kept the programs: {sent:?}");
+    }
+}
+
+/// A dialog always keeps something focused (Rune brings focus back into an open modal), so
+/// the default button's Return is what presses a form with its field focused and no button.
+#[test]
+fn return_with_no_button_focused_still_presses_the_default_save() {
+    let mut ws = workspace();
+    ws.panel = Some(super::panel::Panel::new(
+        PanelKind::Form(Form::ClientLabel),
+        "Client name",
+        &[("Name", "This computer's name", "Headless")],
+    ));
+    let mut rt = runtime(ws);
+    let path = focused(&rt).expect("the field has the keyboard");
+    assert!(
+        path.contains("field:0"),
+        "focus starts in the field: {path}"
+    );
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.panel.is_none(), "Return pressed the default Save");
+    assert_eq!(
+        rt.state.settings.client_label.as_deref(),
+        Some("Headless"),
+        "Save took the field's text"
+    );
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn space_presses_the_focused_close_button_on_every_platform() {
+    let mut ws = workspace();
+    ws.panel = Some(super::panel::Panel::new(
+        PanelKind::Confirm {
+            method: "session.close_window".into(),
+            payload: serde_json::json!({"session_id": "s", "window_id": "a"}),
+            description: "Ends programs.".into(),
+        },
+        "Close this tab?",
+        &[],
+    ));
+    let rx = capture_host(&mut ws, 0);
+    ws.hosts[0].model.selected = Some("s".into());
+    let mut rt = runtime(ws);
+    press(&mut rt, Key::Tab);
+    assert!(focused(&rt).is_some_and(|p| p.ends_with("confirm-close")));
+    press(&mut rt, Key::Text(" ".into()));
+    assert!(rt.state.panel.is_none());
+    let sent = requests(&rx);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, "session.close_window");
+}
+
+/// The form side of #106: Tab from the field to Cancel, then Return.
+#[test]
+fn tab_to_cancel_and_return_saves_nothing_where_the_platform_presses_the_focused_button() {
+    let mut ws = workspace();
+    ws.panel = Some(super::panel::Panel::new(
+        PanelKind::Form(Form::ClientLabel),
+        "Client name",
+        &[("Name", "This computer's name", "Headless")],
+    ));
+    let mut rt = runtime(ws);
+    press(&mut rt, Key::Tab);
+    let path = focused(&rt).expect("Cancel has focus after Tab");
+    assert!(path.ends_with("cancel-form"), "Tab reached {path}");
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.panel.is_none(), "Return answered the form");
+    if super::platform::keys::RETURN_PRESSES_FOCUSED {
+        assert_eq!(rt.state.settings.client_label, None, "Cancel saved nothing");
+    } else {
+        assert_eq!(rt.state.settings.client_label.as_deref(), Some("Headless"));
+    }
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+/// A held Return on a focused button that keeps focus presses it once.
+#[test]
+fn a_held_return_presses_a_focused_button_once() {
+    fn one_button(_: &Workspace, _: &mut rune::Cx<Workspace>) -> rune::El {
+        super::widgets::pill(
+            "probe",
+            "Probe",
+            super::widgets::Pill::Neutral,
+            32.,
+            |s, _| {
+                s.settings.font_size += 1.;
+            },
+        )
+    }
+    if !super::platform::keys::RETURN_PRESSES_FOCUSED {
+        return;
+    }
+    let mut ws = workspace();
+    ws.settings.font_size = 0.;
+    let mut rt = Runtime::new(ws, one_button, (400., 200.), Env::new(true, 1.));
+    for _ in 0..4 {
+        rt.frame(1. / 60.);
+    }
+    press(&mut rt, Key::Tab);
+    assert!(
+        focused(&rt).is_some_and(|p| p.ends_with("probe")),
+        "{:?}",
+        focused(&rt)
+    );
+    let enter = KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    };
+    rt.key(enter.clone());
+    for _ in 0..3 {
+        rt.repeat_key(enter.clone());
+        rt.frame(1. / 60.);
+    }
+    assert!(
+        focused(&rt).is_some_and(|p| p.ends_with("probe")),
+        "focus stayed"
+    );
+    assert_eq!(rt.state.settings.font_size, 1., "pressed once");
+}
+
 #[test]
 fn about_is_keyboard_reachable_and_opens_links_and_copies_details() {
     let mut ws = workspace();
     ws.perform(Intent::Settings, &mut rune::Tx::default());
     let mut rt = runtime(ws);
-    // Settings opens on search; its result exposes About without another shortcut.
-    press(&mut rt, Key::Text("About".into()));
+    // The existing Settings section list exposes About without another shortcut.
+    for _ in 0..7 {
+        press(&mut rt, Key::Down);
+    }
     press(&mut rt, Key::Enter);
     assert_eq!(
         rt.state.settings_section,
@@ -1350,7 +2237,7 @@ fn about_is_keyboard_reachable_and_opens_links_and_copies_details() {
     assert!(
         rt.elements()
             .iter()
-            .any(|e| e.text.as_deref() == Some("Rex Linux"))
+            .any(|e| e.text.as_deref() == Some("Rex Rune"))
     );
     assert!(
         rt.elements()
@@ -1361,12 +2248,9 @@ fn about_is_keyboard_reachable_and_opens_links_and_copies_details() {
     // The header's two copies come first, then the project links.
     let clipboard = rune::clipboard::memory();
     rt.use_clipboard(&clipboard);
-    for _ in 0..24 {
-        if focused(&rt).is_some_and(|p| p.ends_with("about-copy")) {
-            break;
-        }
-        press(&mut rt, Key::Tab);
-    }
+    press(&mut rt, Key::Tab); // Back (the section visit created history)
+    press(&mut rt, Key::Tab); // Close
+    press(&mut rt, Key::Tab);
     assert!(focused(&rt).unwrap().ends_with("about-copy"));
     press(&mut rt, Key::Enter);
     assert_eq!(
@@ -1409,9 +2293,9 @@ fn about_is_keyboard_reachable_and_opens_links_and_copies_details() {
 fn about_only_reports_the_connected_active_hosts_api() {
     let mut ws = workspace_hosts(2);
     ws.hosts[0].model.connected = true;
-    ws.hosts[0].model.protocol.api_revision = 12;
+    ws.hosts[0].model.protocol.api_revision = Some(12);
     ws.hosts[1].model.connected = true;
-    ws.hosts[1].model.protocol.api_revision = 11;
+    ws.hosts[1].model.protocol.api_revision = Some(11);
     assert!(super::about::version_info(&ws).contains("Server API revision: 12"));
     ws.active = 1;
     assert!(super::about::version_info(&ws).contains("Server API revision: 11"));
@@ -1439,7 +2323,7 @@ fn the_toolbar_settings_button_opens_settings() {
 }
 
 #[test]
-fn forms_focus_their_first_field_and_settings_start_on_search() {
+fn forms_focus_their_first_field_and_settings_start_on_its_section_list() {
     let mut ws = workspace();
     ws.open_panel(
         PanelKind::Form(Form::RenameSession(None)),
@@ -1469,16 +2353,21 @@ fn forms_focus_their_first_field_and_settings_start_on_search() {
         Some(PanelKind::Settings)
     ));
     let path = focused(&rt).expect("a focused control");
-    assert!(path.contains("settings-search"), "settings focus {path}");
+    assert!(
+        path.ends_with("settings-section:interface"),
+        "settings focus {path}"
+    );
     // The keyboard path scripts/x11-smoke.py takes to the font stepper.
-    press(&mut rt, Key::Text("typography".into()));
+    press(&mut rt, Key::Down);
     press(&mut rt, Key::Enter);
     assert_eq!(
         rt.state.settings_section,
         super::panel::SettingsSection::Terminal
     );
     let font = rt.state.settings.font_size;
-    for _ in 0..7 {
+    // Back joins the tab order once the section visit has created history; Font weight
+    // is the additional stop between the family picker and size controls.
+    for _ in 0..6 {
         press(&mut rt, Key::Tab);
     }
     let path = focused(&rt).expect("a focused control");
@@ -1495,9 +2384,9 @@ fn invalid_shortcuts_start_with_one_notice_and_a_persistent_settings_problem() {
     std::fs::create_dir_all(&directory).unwrap();
     ws.settings_path = directory.join("workspace.json");
     ws.settings.save(&ws.settings_path).unwrap();
-    let shortcuts = rex_linux::settings::shortcuts::Shortcuts::path(&ws.settings_path);
+    let shortcuts = rex_rune::settings::shortcuts::Shortcuts::path(&ws.settings_path);
     std::fs::write(&shortcuts, "[broken").unwrap();
-    let mut ws = relaunch(&ws);
+    let mut ws = relaunch_owning(&mut ws);
     assert_eq!(
         ws.notices
             .iter()
@@ -1642,6 +2531,11 @@ fn settings_sections_and_their_forms_return_to_settings() {
     let mut rt = runtime(ws);
     click(&mut rt, "settings-section:hosts");
     assert!(has(&rt, "host-row:0") && has(&rt, "host-row:1"));
+    // Remote Hosts now includes Shared host list and SSH cards; bring the second host into view.
+    rt.update(|_, tx| tx.scroll_center("host-edit:1"));
+    for _ in 0..30 {
+        rt.frame(1. / 60.);
+    }
     click(&mut rt, "host-edit:1");
     let panel = rt.state.panel.as_ref().expect("the edit form");
     assert!(matches!(panel.kind, PanelKind::Form(Form::EditHost(1))));
@@ -1673,8 +2567,7 @@ fn settings_sections_and_their_forms_return_to_settings() {
 
 #[test]
 fn the_theme_picker_filters_declares_to_every_host_and_returns_to_settings() {
-    let root = std::env::temp_dir().join(format!("rex-linux-picker-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = super::scratch::Folder::new("picker");
     std::fs::write(
         root.join("Rex Test Mocha"),
         "background = #1e1e2e\nforeground = #cdd6f4\npalette = 1=#f38ba8\n",
@@ -1683,18 +2576,24 @@ fn the_theme_picker_filters_declares_to_every_host_and_returns_to_settings() {
     std::fs::write(root.join("Paper"), "background = #f2eede\n").unwrap();
     let mut ws = workspace_hosts(2);
     ws.theme_dirs = ThemeDirs {
-        user: Some(root.clone()),
+        user: Some(root.to_path_buf()),
         system: vec![],
     };
     let hosts = [capture_host(&mut ws, 0), capture_host(&mut ws, 1)];
     ws.perform(Intent::Settings, &mut rune::Tx::default());
     let mut rt = runtime(ws);
     click(&mut rt, "settings-section:terminal");
+    rt.update(|_, tx| tx.scroll_into_view("terminal-theme"));
+    for _ in 0..90 {
+        rt.frame(1. / 60.);
+    }
     click(&mut rt, "terminal-theme");
     assert!(matches!(
         rt.state.panel.as_ref().map(|p| &p.kind),
         Some(PanelKind::Themes)
     ));
+    assert_eq!(rt.state.theme_swatches["Rex Test Mocha"][0], 0x1e1e2e);
+    assert_eq!(rt.state.theme_swatches["Paper"][0], 0xf2eede);
     let rows = |ws: &Workspace| {
         ws.entries()
             .into_iter()
@@ -1702,18 +2601,22 @@ fn the_theme_picker_filters_declares_to_every_host_and_returns_to_settings() {
             .collect::<Vec<_>>()
     };
     let row = |label: &str, group: &str, current| (label.to_owned(), group.to_owned(), current);
+    let all = rows(&rt.state);
+    assert_eq!(all.len(), 55);
     assert_eq!(
-        rows(&rt.state),
+        all[..4],
         [
             row("Follow server", "Server", true),
             row("Rex default colours", "Server", false),
             row("Follow chrome", "Built in", false),
-            row("Midnight", "Built in", false),
-            row("Rosé Pine", "Built in", false),
-            row("Rosé Pine Moon", "Built in", false),
-            row("Gruvbox Dark", "Built in", false),
+            row("S2Code Dark", "Built in", false)
+        ]
+    );
+    assert_eq!(
+        all[53..],
+        [
             row("Rex Test Mocha", "Dark", false),
-            row("Paper", "Light", false),
+            row("Paper", "Light", false)
         ]
     );
     press(&mut rt, Key::Escape);
@@ -1728,7 +2631,7 @@ fn the_theme_picker_filters_declares_to_every_host_and_returns_to_settings() {
 
     click(&mut rt, "terminal-theme");
     rt.update(|s, _| {
-        s.panel.as_mut().unwrap().inputs[0] = rune::TextEdit::new("mocha");
+        s.panel.as_mut().unwrap().inputs[0] = rune::TextEdit::new("rex test mocha");
         s.query_changed();
     });
     assert_eq!(rows(&rt.state), [row("Rex Test Mocha", "Dark", false)]);
@@ -1774,7 +2677,6 @@ fn the_theme_picker_filters_declares_to_every_host_and_returns_to_settings() {
     }
     assert_eq!(rt.state.term_theme, None);
     std::fs::remove_file(&rt.state.settings_path).ok();
-    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -1828,7 +2730,7 @@ fn follow_server_resets_only_after_a_theme_was_ever_declared() {
     let mut ws = workspace();
     let host = capture_host(&mut ws, 0);
     ws.hosts[0].model.selected = Some("cur".into());
-    ws.term_theme = Some(rex_linux::terminal_theme::TerminalTheme::midnight());
+    ws.term_theme = Some(rex_rune::terminal_theme::TerminalTheme::midnight());
     ws.perform(Intent::NewWindow, &mut tx);
     assert_eq!(requests(&host)[0].0, "session.new_window");
     assert!(
@@ -1934,10 +2836,10 @@ fn escape_walks_back_from_the_host_step_to_the_switcher() {
 }
 
 fn record(
-    state: rex_linux::connection::activity::ProgramState,
+    state: rex_rune::connection::activity::ProgramState,
     live: bool,
-) -> rex_linux::connection::activity::StatusRecord {
-    rex_linux::connection::activity::StatusRecord {
+) -> rex_rune::connection::activity::StatusRecord {
+    rex_rune::connection::activity::StatusRecord {
         state,
         app: Some("claude".into()),
         live,
@@ -1948,7 +2850,7 @@ fn record(
 fn set_activity(
     ws: &mut Workspace,
     block: &str,
-    records: &[(&str, rex_linux::connection::activity::StatusRecord)],
+    records: &[(&str, rex_rune::connection::activity::StatusRecord)],
 ) {
     let model = &mut ws.hosts[0].model;
     model.activity.remove(block);
@@ -1964,8 +2866,8 @@ fn set_activity(
 
 #[test]
 fn a_tab_folds_its_records_by_priority_and_shows_its_program() {
-    use super::activity::{program_icon, tab_activity, tab_word};
-    use rex_linux::connection::activity::{BlockedKind, ProgramState::*};
+    use super::activity::{tab_activity, tab_word};
+    use rex_rune::connection::activity::{BlockedKind, ProgramState::*};
     let (mut ws, _rx) = tabbed_workspace("single");
     let model = &mut ws.hosts[0].model;
     model.programs.insert("block:a".into(), "nvim".into());
@@ -1984,7 +2886,7 @@ fn a_tab_folds_its_records_by_priority_and_shows_its_program() {
     let single = tab_activity(model, &view.windows[0]);
     assert_eq!(single.state, Idle);
     assert_eq!(single.program.as_deref(), Some("nvim"));
-    assert!(std::ptr::eq(program_icon(Some("nvim")), &super::theme::VIM));
+    assert_eq!(single.icon().slug, "neovim");
     assert_eq!(tab_word(&single, false, false), None);
     assert_eq!(
         tab_word(&single, false, true).map(|word| word.0),
@@ -2000,10 +2902,7 @@ fn a_tab_folds_its_records_by_priority_and_shows_its_program() {
         tab_word(&split, false, false).map(|w| w.0).as_deref(),
         Some("Needs approval")
     );
-    assert!(std::ptr::eq(
-        program_icon(Some("bash")),
-        &super::theme::TERMINAL
-    ));
+    assert_eq!(split.icon().slug, "claude-code");
     std::fs::remove_file(&ws.settings_path).ok();
 }
 
@@ -2030,14 +2929,14 @@ fn background_bells_latch_until_their_tab_is_seen() {
 #[test]
 fn a_tabs_progress_report_is_a_bar_while_working_and_a_word_when_paused_or_failed() {
     use super::activity::{tab_activity, tab_progress, tab_word};
-    use rex_linux::connection::activity::{ProgramState::Blocked, TerminalProgress::*};
+    use rex_rune::connection::activity::{ProgramState::Blocked, TerminalProgress::*};
     let (mut ws, _rx) = tabbed_workspace("single");
     let model = &mut ws.hosts[0].model;
     let view = model.view().unwrap().clone();
-    let word = |model: &rex_linux::connection::HostModel, tab: usize, done: bool| {
+    let word = |model: &rex_rune::connection::HostModel, tab: usize, done: bool| {
         tab_word(&tab_activity(model, &view.windows[tab]), done, false).map(|(w, _)| w.into_owned())
     };
-    let bar = |model: &rex_linux::connection::HostModel, tab: usize| {
+    let bar = |model: &rex_rune::connection::HostModel, tab: usize| {
         tab_progress(&tab_activity(model, &view.windows[tab])).map(|(n, _)| n)
     };
     // A working program's report is a bar and no word; Done still shows while it works.
@@ -2080,7 +2979,7 @@ fn a_tabs_progress_report_is_a_bar_while_working_and_a_word_when_paused_or_faile
 
 #[test]
 fn a_working_progress_report_draws_a_bar_on_its_tab_and_pane() {
-    use rex_linux::connection::activity::TerminalProgress::Set;
+    use rex_rune::connection::activity::TerminalProgress::Set;
     let (mut ws, _rx) = tabbed_workspace("split");
     ws.hosts[0]
         .model
@@ -2125,8 +3024,8 @@ fn a_titled_pane_shows_its_title_but_renames_from_its_label() {
 
 #[test]
 fn each_pane_reports_its_own_activity_and_osc_7501_progress() {
-    use super::activity::{pane_activity, program_icon, tab_activity, tab_progress, tab_word};
-    use rex_linux::connection::activity::{BlockedKind, ProgramState::*, TerminalProgress::Set};
+    use super::activity::{pane_activity, tab_activity, tab_progress, tab_word};
+    use rex_rune::connection::activity::{BlockedKind, ProgramState::*, TerminalProgress::Set};
     let (mut ws, _rx) = tabbed_workspace("split");
     let model = &mut ws.hosts[0].model;
     let mut blocked = record(Blocked, true);
@@ -2184,17 +3083,12 @@ fn each_pane_reports_its_own_activity_and_osc_7501_progress() {
     let view = model.view().unwrap().clone();
     assert_eq!(bar(tab_activity(model, &view.windows[1])), Some(Some(25)));
     assert_eq!(word(tab_activity(model, &view.windows[1])), None);
-    assert!(std::ptr::eq(
-        program_icon(Some("claude-code")),
-        &super::theme::CLAUDE
-    ));
-    assert!(std::ptr::eq(program_icon(Some("omp")), &super::theme::PI));
     std::fs::remove_file(&ws.settings_path).ok();
 }
 
 #[test]
 fn background_tabs_latch_done_and_notify_only_about_live_changes() {
-    use rex_linux::connection::activity::ProgramState::*;
+    use rex_rune::connection::activity::ProgramState::*;
     let (mut ws, _rx) = tabbed_workspace("single");
     ws.track_activity(0);
     // A query restoring a blocked state isn't news.
@@ -2208,7 +3102,10 @@ fn background_tabs_latch_done_and_notify_only_about_live_changes() {
     assert!(ws.unseen("split"));
     assert_eq!(ws.outbox.len(), 1);
     assert_eq!(ws.outbox[0].summary, "dev · Done");
-    assert_eq!(ws.outbox[0].target.window.as_deref(), Some("split"));
+    assert_eq!(
+        ws.outbox[0].target.as_ref().unwrap().window.as_deref(),
+        Some("split")
+    );
     // A live error is news too.
     set_activity(&mut ws, "block:c", &[("", record(Error, true))]);
     assert_eq!(ws.outbox.len(), 2);
@@ -2239,7 +3136,7 @@ fn background_tabs_latch_done_and_notify_only_about_live_changes() {
 
 #[test]
 fn notification_settings_gate_what_is_sent() {
-    use rex_linux::connection::activity::{DesktopNotice, ProgramState::*};
+    use rex_rune::connection::activity::{DesktopNotice, ProgramState::*};
     let (mut ws, _rx) = tabbed_workspace("single");
     ws.track_activity(0);
     ws.settings.notifications.done = false;
@@ -2266,7 +3163,7 @@ fn notification_settings_gate_what_is_sent() {
 
 #[test]
 fn tab_pills_carry_the_activity_word_and_hide_it_when_turned_off() {
-    use rex_linux::connection::activity::{BlockedKind, ProgramState::*};
+    use rex_rune::connection::activity::{BlockedKind, ProgramState::*};
     let pill = |show: bool| {
         let (mut ws, _rx) = tabbed_workspace("single");
         ws.settings.notifications.show_in_tabs = show;
@@ -2301,7 +3198,7 @@ fn a_default_tab_takes_its_programs_title_and_a_named_one_keeps_its_name() {
     let (mut ws, _rx) = tabbed_workspace("single");
     let model = &mut ws.hosts[0].model;
     let view = model.views.get_mut("s").unwrap();
-    view.windows[1].label = Some(rex_linux::connection::DEFAULT_TAB_LABEL.into());
+    view.windows[1].label = Some(rex_rune::connection::DEFAULT_TAB_LABEL.into());
     for (block, title) in [
         ("block:a", "vim notes"),
         ("block:b", "OC | USB device exploration"),
@@ -2412,9 +3309,9 @@ fn agent_commands_never_autostart_and_always_name_the_naming_choice() {
     );
 }
 
-/// A home directory with OMP's agent directory in it.
-fn omp_home(name: &str) -> std::path::PathBuf {
-    let home = std::env::temp_dir().join(format!("rex-linux-omp-{}-{name}", std::process::id()));
+/// A home directory with OMP's agent directory in it, removed when the test ends.
+fn omp_home(name: &str) -> super::scratch::Folder {
+    let home = super::scratch::Folder::new(&format!("omp-{name}"));
     std::fs::create_dir_all(home.join(".omp/agent")).unwrap();
     home
 }
@@ -2462,7 +3359,6 @@ fn omp_is_detected_from_its_agent_directory_or_path() {
         }
         .detected()
     );
-    std::fs::remove_dir_all(&home).ok();
 }
 
 fn integrations_open(
@@ -2544,9 +3440,11 @@ fn integrations_list_agents_and_preview_changes_before_making_them() {
         .filter_map(|e| e.text)
         .collect::<Vec<_>>()
         .join("\n");
+    assert_settings_under(&rt);
     // The shared skill names every agent it affects, not only the one asked for.
     assert!(
-        lines.contains("Create skill /home/user/.agents/skills/rex · Codex, OpenCode, Pi, OMP"),
+        element_text(&rt, "agent-step:0").join(" ")
+            == "Create skill /home/user/.agents/skills/rex · Codex, OpenCode, Pi, OMP",
         "{lines}"
     );
     assert!(
@@ -2562,7 +3460,51 @@ fn integrations_list_agents_and_preview_changes_before_making_them() {
         Some(PanelKind::Settings)
     ));
     std::fs::remove_file(&rt.state.settings_path).ok();
-    std::fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn cancelling_an_agent_preview_returns_to_the_button_after_the_dry_run() {
+    use super::integrations::AgentChange;
+    let home = omp_home("preview-return");
+    let mut rt = integrations_open(Ok(SKILL_STATUS.into()), omp_at(&home));
+    let trigger = "agent-setup:codex";
+    rt.update(|_, tx| tx.focus(trigger, true));
+    click(&mut rt, trigger);
+    let scroll = rt.state.settings_nav.offset().get();
+    rt.update(|s, _| {
+        s.show_agent_preview(
+            AgentChange::Setup {
+                agents: vec!["codex".into()],
+                force: false,
+            },
+            Ok(SKILL_SETUP_CODEX.into()),
+        )
+    });
+    for _ in 0..30 {
+        rt.frame(1. / 60.);
+    }
+    assert_settings_under(&rt);
+    press(&mut rt, Key::Escape);
+    for _ in 0..30 {
+        rt.frame(1. / 60.);
+    }
+    assert_eq!(rt.state.settings_nav.offset().get(), scroll);
+    assert!(
+        focused(&rt).is_some_and(|p| p.ends_with(trigger)),
+        "{:?}",
+        focused(&rt)
+    );
+    assert_eq!(
+        rt.state
+            .integrations
+            .ran
+            .iter()
+            .filter(|args| args.iter().any(|arg| arg == "--dry-run"))
+            .count(),
+        1
+    );
+    std::fs::remove_dir_all(home).ok();
+    std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
 #[test]
@@ -2605,7 +3547,6 @@ fn omp_mirrors_pis_skill_and_is_only_offered_when_found() {
         );
         std::fs::remove_file(&rt.state.settings_path).ok();
     }
-    std::fs::remove_dir_all(&home).ok();
 
     let rt = integrations_open(Ok(SKILL_STATUS.into()), Default::default());
     let row = element_text(&rt, "agent:omp").join(" | ");
@@ -2649,7 +3590,8 @@ fn removing_omp_previews_that_pi_loses_the_skill_too() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        lines.contains("Remove skill /home/user/.agents/skills/rex · Codex, OpenCode, Pi, OMP"),
+        element_text(&rt, "agent-step:0").join(" ")
+            == "Remove skill /home/user/.agents/skills/rex · Codex, OpenCode, Pi, OMP",
         "{lines}"
     );
     assert!(
@@ -2662,7 +3604,6 @@ fn removing_omp_previews_that_pi_loses_the_skill_too() {
         &change.args(false, false)
     );
     std::fs::remove_file(&rt.state.settings_path).ok();
-    std::fs::remove_dir_all(&home).ok();
 }
 
 /// `SKILL_STATUS` with each listed agent's detection and Rex files set; unlisted agents are
@@ -2767,7 +3708,6 @@ fn set_up_all_names_agents_only_while_omp_is_pending() {
         assert_eq!(applied, previewed, "{case}");
         std::fs::remove_file(&rt.state.settings_path).ok();
     }
-    std::fs::remove_dir_all(&home).ok();
 }
 
 #[test]
@@ -2802,7 +3742,7 @@ fn a_missing_rex_explains_itself_and_naming_reapplies_to_installed_agents() {
 
 #[test]
 fn terminal_copies_reach_the_clipboard_once_and_only_in_the_foreground() {
-    use rex_linux::connection::clipboard::ClipboardCopy;
+    use rex_rune::connection::clipboard::ClipboardCopy;
     for (block, session, focused, modal, expected) in [
         ("block:a", "s", true, false, "terminal copy 世界"),
         ("block:b", "s", true, false, "sentinel"),
@@ -2861,8 +3801,66 @@ fn terminal_copies_reach_the_clipboard_once_and_only_in_the_foreground() {
 }
 
 #[test]
+fn a_window_already_focused_at_creation_hears_the_gain_before_its_first_frame() {
+    let mut rt = super::fonts::test_runtime(
+        workspace_before_focus(1),
+        view,
+        (1024., 700.),
+        Env::new(true, 1.),
+    );
+    rt.window_focus(true);
+    rt.frame(1. / 60.);
+    assert!(rt.state.window_focused);
+}
+
+#[test]
+fn a_background_launch_waits_for_focus_to_claim_copy_and_outline() {
+    use rex_rune::connection::clipboard::ClipboardCopy;
+    let (mut ws, rx) = with_tabs(workspace_before_focus(1), "split");
+    ws.settings.pane_density = rex_rune::settings::PaneDensity::Compact;
+    ws.settings.interface.highlight_active_pane = Some(true);
+    ws.hosts[0].model.visible = true;
+    *ws.hosts[0].connection.model.lock().unwrap() = ws.hosts[0].model.clone();
+    let mut rt = runtime(ws);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    for event in [None, Some(true), Some(false)] {
+        if let Some(focused) = event {
+            rt.window_focus(focused);
+            rt.frame(1. / 60.);
+        }
+        clipboard.set_text("other app");
+        rt.update(|s, tx| {
+            // After blur, even a newly visible pane would be eligible for a claim.
+            if event == Some(false) {
+                s.claimed.clear();
+            }
+            s.hosts[0].connection.model.lock().unwrap().clipboard = Some(ClipboardCopy {
+                session: "s".into(),
+                block: "block:b".into(),
+                text: "terminal".into(),
+            });
+            s.sync(0, tx);
+        });
+        rt.frame(1. / 60.);
+        let focused = event == Some(true);
+        assert_eq!(has(&rt, "pane-outline:block:b"), focused, "{event:?}");
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some(if focused { "terminal" } else { "other app" }),
+            "{event:?}"
+        );
+        let claims = rx
+            .try_iter()
+            .filter(|c| matches!(c, HostCommand::Claim { .. }))
+            .count();
+        assert_eq!(claims, usize::from(focused), "{event:?}");
+    }
+}
+
+#[test]
 fn native_window_focus_gates_terminal_copies_and_the_cursor() {
-    use rex_linux::connection::{Connection, TerminalSender, clipboard::ClipboardCopy};
+    use rex_rune::connection::{Connection, TerminalSender, clipboard::ClipboardCopy};
     let (mut ws, rx) = tabbed_workspace("single");
     let (sender, _sent) = flume::unbounded();
     let connection = Connection {
@@ -2882,7 +3880,7 @@ fn native_window_focus_gates_terminal_copies_and_the_cursor() {
         m.connected = true;
         m.control_connected = true;
         m.frame = Some(std::sync::Arc::new(
-            rex_linux::terminal::Renderer::new()
+            rex_rune::terminal::Renderer::new()
                 .unwrap()
                 .frame(&terminal)
                 .unwrap(),
@@ -3028,7 +4026,7 @@ fn alt_arrows_belong_to_terminal_programs_and_ctrl_alt_arrows_move_pane_focus() 
 
 /// Make `block` a connected terminal whose input lands on `sender`.
 fn live_terminal(ws: &mut Workspace, block: &str, sender: &flume::Sender<HostCommand>) {
-    use rex_linux::connection::{Connection, TerminalSender};
+    use rex_rune::connection::{Connection, TerminalSender};
     let connection = Connection {
         model: Default::default(),
         commands: TerminalSender::new(sender.clone(), "s".into(), block.into()),
@@ -3048,7 +4046,7 @@ fn sent_keys(rx: &flume::Receiver<HostCommand>) -> Vec<serde_json::Value> {
     rx.try_iter()
         .filter_map(|c| match c {
             HostCommand::Terminal {
-                command: rex_linux::connection::Command::Key(key),
+                command: rex_rune::connection::Command::Key(key),
                 ..
             } => Some(key),
             _ => None,
@@ -3146,7 +4144,7 @@ fn modified_terminal_keys_reach_the_pty_and_reserved_combinations_stay_local() {
 
 #[test]
 fn a_clipboard_paste_reaches_only_the_pane_that_asked_while_it_stays_focused() {
-    use rex_linux::connection::Command;
+    use rex_rune::connection::Command;
     for (move_focus, expected) in [(false, Some("pasted")), (true, None)] {
         let (mut ws, _rx) = tabbed_workspace("split");
         let (sender, sent) = flume::unbounded();
@@ -3196,6 +4194,7 @@ fn a_clipboard_paste_reaches_only_the_pane_that_asked_while_it_stays_focused() {
                 .collect::<Vec<_>>(),
             "focus moved: {move_focus}"
         );
+        assert_eq!(rt.state.last_terminal_input.is_some(), expected.is_some());
         std::fs::remove_file(&rt.state.settings_path).ok();
     }
 }
@@ -3205,7 +4204,7 @@ fn pane_padding_controls_reach_zero_and_save() {
     let mut ws = workspace();
     ws.perform(Intent::Settings, &mut rune::Tx::default());
     let mut rt = runtime(ws);
-    click(&mut rt, "customize-panes");
+    click(&mut rt, "settings-section:terminal");
     for _ in 0..9 {
         click(&mut rt, "pane-padding-smaller");
     }
@@ -3228,137 +4227,8 @@ fn pane_padding_controls_reach_zero_and_save() {
 }
 
 #[test]
-fn sidebar_session_groups_keep_labels_and_only_tabs_have_icons_and_close() {
-    for top in [false, true] {
-        let (mut ws, _rx) = sidebar_tabs_workspace();
-        ws.settings.vertical_tabs = !top;
-        let mut rt = runtime(ws);
-        for _ in 0..90 {
-            rt.frame(1. / 60.);
-        }
-        let groups = |rt: &Runtime<Workspace>| {
-            rt.elements()
-                .into_iter()
-                .filter(|e| !e.exiting && e.key.as_deref() == Some("session-label"))
-                .map(|e| (e.path, e.rect, e.opacity))
-                .collect::<Vec<_>>()
-        };
-        let before = groups(&rt);
-        assert_eq!(before.len(), 2);
-        assert!(!rt.elements().iter().any(|e| {
-            e.key
-                .as_deref()
-                .is_some_and(|k| k.starts_with("session-close:"))
-                || e.text.as_deref() == Some("Sessions")
-        }));
-        for session in ["other", "s", "other", "other", "s"] {
-            rt.update(|s, _| s.hosts[0].model.selected = Some(session.into()));
-            for _ in 0..18 {
-                rt.frame(1. / 60.);
-                assert_eq!(groups(&rt), before);
-            }
-        }
-        assert!(has(&rt, "sidebar-tab:0:s:single") && has(&rt, "sidebar-tab:0:other:other-second"));
-        std::fs::remove_file(&rt.state.settings_path).ok();
-    }
-}
-
-#[test]
-fn sidebar_program_icons_stay_present_and_stationary_through_tab_selection() {
-    for sidebar in [true, false] {
-        let (mut ws, _rx) = tabbed_workspace("single");
-        ws.sidebar.set_open(true);
-        ws.settings.vertical_tabs = sidebar;
-        ws.hosts[0]
-            .model
-            .programs
-            .insert("block:a".into(), "codex".into());
-        ws.hosts[0]
-            .model
-            .programs
-            .insert("block:b".into(), "claude".into());
-        let mut rt = runtime(ws);
-        for _ in 0..90 {
-            rt.frame(1. / 60.);
-        }
-        let icons = |rt: &Runtime<Workspace>| {
-            rt.elements()
-                .into_iter()
-                .filter(|e| {
-                    !e.exiting
-                        && e.role == "icon"
-                        && if sidebar {
-                            e.path.contains("sidebar-tab:0:s:")
-                                && !e.path.contains("/sidebar-tab-close:")
-                        } else {
-                            e.path.contains("/tab-icon:")
-                        }
-                })
-                .collect::<Vec<_>>()
-        };
-        let before = icons(&rt);
-        assert_eq!(before.len(), 2);
-        for tab in ["split", "single", "split", "split", "single"] {
-            rt.update(|s, _| {
-                s.hosts[0]
-                    .model
-                    .views
-                    .get_mut("s")
-                    .unwrap()
-                    .active_window_id = Some(tab.into())
-            });
-            for frame in 0..18 {
-                rt.frame(1. / 60.);
-                let after = icons(&rt);
-                assert_eq!(after.len(), before.len());
-                for (a, b) in after.iter().zip(&before) {
-                    assert_eq!(a.path, b.path, "tab {tab}, frame {frame}");
-                    assert!(
-                        (a.opacity - 1.).abs() < 0.001,
-                        "tab {tab}, frame {frame}: opacity {}",
-                        a.opacity
-                    );
-                    assert!(
-                        (a.scale - b.scale).abs() < 0.001,
-                        "tab {tab}, frame {frame}: scale {}",
-                        a.scale
-                    );
-                    assert!(
-                        a.rect
-                            .iter()
-                            .zip(b.rect)
-                            .all(|(a, b)| (a - b).abs() < 0.001),
-                        "tab {tab}, frame {frame}: rect {:?} -> {:?}",
-                        b.rect,
-                        a.rect
-                    );
-                    let active = if sidebar {
-                        a.path.contains(&format!("sidebar-tab:0:s:{tab}/"))
-                    } else {
-                        a.path.contains(&format!("/tab-icon:{tab}/"))
-                    };
-                    let expected = crate::app::theme::rgb(if active {
-                        crate::app::theme::ink()
-                    } else {
-                        crate::app::theme::muted()
-                    });
-                    let actual = a.text_color.expect("icon tint");
-                    assert!(
-                        (actual.r - expected.r).abs() < 0.001
-                            && (actual.g - expected.g).abs() < 0.001
-                            && (actual.b - expected.b).abs() < 0.001,
-                        "tab {tab}, frame {frame}: icon tint should update without replaying a fade: {actual:?} vs {expected:?}"
-                    );
-                }
-            }
-        }
-        std::fs::remove_file(&rt.state.settings_path).ok();
-    }
-}
-
-#[test]
 fn pane_padding_changes_every_grid_without_changing_pane_placements() {
-    use rex_linux::settings::PaneDensity;
+    use rex_rune::settings::PaneDensity;
     for tab in ["single", "split"] {
         for density in [PaneDensity::Compact, PaneDensity::Comfortable] {
             let (mut ws, _rx) = tabbed_workspace(tab);
@@ -3411,101 +4281,14 @@ fn pane_padding_changes_every_grid_without_changing_pane_placements() {
     }
 }
 
-#[test]
-fn font_preferences_save_from_settings_without_server_requests() {
-    let mut ws = workspace();
-    let requests = capture_host(&mut ws, 0);
-    ws.perform(Intent::Settings, &mut rune::Tx::default());
-    let mut rt = runtime(ws);
-    click(&mut rt, "settings-section:terminal");
-    click(&mut rt, "font-change");
-    rt.state.panel.as_mut().unwrap().inputs[0].text = "TX02 Nerd Font Mono".into();
-    rt.state.panel.as_mut().unwrap().inputs[1].text = "Noto Sans CJK JP, Noto Color Emoji".into();
-    click(&mut rt, "save-form");
-    assert!(matches!(
-        rt.state.panel.as_ref().unwrap().kind,
-        PanelKind::Settings
-    ));
-    let saved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&rt.state.settings_path).unwrap()).unwrap();
-    assert_eq!(saved["font_family"], "TX02 Nerd Font Mono");
-    assert_eq!(
-        saved["font_fallbacks"],
-        serde_json::json!(["Noto Sans CJK JP", "Noto Color Emoji"])
-    );
-    assert!(
-        requests.try_iter().next().is_none(),
-        "font preferences are entirely local"
-    );
-    std::fs::remove_file(&rt.state.settings_path).unwrap();
-}
+// Font picker, saved preferences, cancellation and fallback ordering are tested in
+// font_settings_tests, replacing the former free-text font form tests.
 
 /// Rendered text containing `needle`.
 fn shown(rt: &Runtime<Workspace>, needle: &str) -> bool {
     rt.elements()
         .iter()
         .any(|e| e.text.as_deref().is_some_and(|t| t.contains(needle)))
-}
-
-#[test]
-fn font_family_row_says_a_saved_font_waits_for_the_next_launch() {
-    let mut ws = workspace();
-    ws.perform(Intent::Settings, &mut rune::Tx::default());
-    let mut rt = runtime(ws);
-    click(&mut rt, "settings-section:terminal");
-    assert!(shown(
-        &rt,
-        "JetBrainsMono Nerd Font isn't installed, so terminals use IBM Plex Mono (bundled)."
-    ));
-    // The row's helper is one short sentence; what is drawn now is the footnote's.
-    let helper = rt
-        .elements()
-        .into_iter()
-        .filter_map(|e| e.text)
-        .find(|t| t.contains("reopen the client"))
-        .expect("the row's helper");
-    assert_eq!(helper, "Applies when you reopen the client.");
-    assert!(has(&rt, "font-drawn"));
-
-    click(&mut rt, "font-change");
-    rt.state.panel.as_mut().unwrap().inputs[0].text = "MonoLisaCode Variable".into();
-    click(&mut rt, "save-form");
-    assert!(shown(
-        &rt,
-        "MonoLisaCode Variable is saved and applies when you reopen the client."
-    ));
-    let notices: Vec<_> = rt.state.notices.iter().map(|n| n.text.as_str()).collect();
-    assert_eq!(notices, ["Fonts saved. Reopen the client to use them."]);
-
-    // Saving without a change doesn't repeat the notice.
-    click(&mut rt, "font-change");
-    click(&mut rt, "save-form");
-    assert_eq!(rt.state.notices.len(), 1);
-    std::fs::remove_file(&rt.state.settings_path).unwrap();
-}
-
-#[test]
-fn font_preferences_validate_cancel_and_clear_optional_fallbacks() {
-    let mut ws = workspace();
-    ws.settings.font_fallbacks = vec!["Inter".into()];
-    ws.perform(Intent::Settings, &mut rune::Tx::default());
-    let mut rt = runtime(ws);
-    click(&mut rt, "settings-section:terminal");
-    click(&mut rt, "font-change");
-    rt.state.panel.as_mut().unwrap().inputs[0].text.clear();
-    click(&mut rt, "save-form");
-    assert!(rt.state.panel.as_ref().unwrap().error.is_some());
-    assert!(!rt.state.settings_path.exists());
-    press(&mut rt, Key::Escape);
-    assert_eq!(rt.state.settings.font_fallbacks, ["Inter"]);
-    click(&mut rt, "font-change");
-    rt.state.panel.as_mut().unwrap().inputs[1].text.clear();
-    click(&mut rt, "save-form");
-    assert!(rt.state.settings.font_fallbacks.is_empty());
-    let restored = Settings::load(&rt.state.settings_path).unwrap();
-    assert!(restored.font_fallbacks.is_empty());
-    assert_eq!(restored.font_family, "JetBrainsMono Nerd Font");
-    std::fs::remove_file(&rt.state.settings_path).unwrap();
 }
 
 /// A workspace with sessions "s" (selected) and "other", each with two tabs, listing tabs in
@@ -3567,10 +4350,7 @@ fn sidebar_tabs_replace_the_tab_strip_only_while_the_sidebar_is_open() {
         rt.frame(1. / 60.);
     }
     assert!(has(&rt, "tab-track"));
-    assert!(
-        has(&rt, "sidebar-tab:0:s:single"),
-        "navigation tree keeps tabs even with a top strip"
-    );
+    assert!(!has(&rt, "sidebar-tab:0:s:single"));
     assert!(
         !Settings::load(&rt.state.settings_path)
             .unwrap()
@@ -3628,17 +4408,9 @@ fn views_are_prefetched_only_for_tabs_the_sidebar_lists() {
     ws.hosts[0].model.sessions.push(session("other"));
     ws.toggle_sidebar();
     let mut rt = runtime(ws);
-    assert_eq!(
-        latest(&rx),
-        all,
-        "open navigation tree loads its terminal tabs in either tab position"
-    );
+    assert_eq!(latest(&rx), None, "Top tab position loads nothing");
     rt.update(|s, _| s.set_vertical_tabs(true));
-    assert_eq!(
-        latest(&rx),
-        None,
-        "tab strip placement does not change sidebar prefetch"
-    );
+    assert_eq!(latest(&rx), all);
     for _ in 0..60 {
         rt.frame(1. / 60.);
     }
@@ -3662,7 +4434,7 @@ fn views_are_prefetched_only_for_tabs_the_sidebar_lists() {
         "a new session is listed, so it is loaded too"
     );
     rt.update(|s, _| s.set_vertical_tabs(false));
-    assert_eq!(latest(&rx), None);
+    assert_eq!(latest(&rx), Some(vec![]));
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
@@ -3678,8 +4450,10 @@ fn declared(host: &flume::Receiver<HostCommand>) -> Vec<Option<rexrs::api::termi
 
 #[test]
 fn a_chrome_palette_applies_at_once_and_brings_its_terminal_theme_until_one_is_chosen() {
-    use rex_linux::{settings::ChromeTheme, terminal_theme::TerminalTheme};
+    use rex_rune::{settings::ChromeTheme, terminal_theme::TerminalTheme};
     let mut ws = workspace_hosts(2);
+    ws.theme_dirs.user = None;
+    ws.theme_dirs.system.clear();
     let hosts = [capture_host(&mut ws, 0), capture_host(&mut ws, 1)];
     ws.perform(Intent::Settings, &mut rune::Tx::default());
     let mut rt = runtime(ws);
@@ -3689,7 +4463,7 @@ fn a_chrome_palette_applies_at_once_and_brings_its_terminal_theme_until_one_is_c
     click(&mut rt, "chrome-theme");
     assert!(matches!(
         rt.state.panel.as_ref().map(|p| &p.kind),
-        Some(PanelKind::Chromes)
+        Some(PanelKind::Chromes(super::appearance::ChromeSlot::Manual))
     ));
     let rows: Vec<_> = rt
         .state
@@ -3697,15 +4471,26 @@ fn a_chrome_palette_applies_at_once_and_brings_its_terminal_theme_until_one_is_c
         .into_iter()
         .map(|e| (e.label, e.current))
         .collect();
-    assert_eq!(
-        rows,
-        [
-            ("Midnight".to_owned(), true),
-            ("Rosé Pine".to_owned(), false),
-            ("Rosé Pine Moon".to_owned(), false),
-            ("Gruvbox Dark".to_owned(), false),
-        ]
-    );
+    assert_eq!(rows.len(), 50);
+    assert_eq!(rows[0], ("S2Code Dark".to_string(), false));
+    assert_eq!(rows[1], ("Midnight".to_string(), true));
+    assert_eq!(rows[35].0, "Catppuccin Latte");
+    for (query, count) in [
+        ("light", 15),
+        ("rose_pine", 2),
+        ("Rosé Pine", 2),
+        ("no matching theme", 0),
+        ("", 50),
+    ] {
+        rt.update(|s, _| {
+            s.panel.as_mut().unwrap().inputs[0] = rune::TextEdit::new(query);
+            s.query_changed();
+        });
+        assert_eq!(rt.state.entries().len(), count, "{query}");
+    }
+    for _ in 0..40 {
+        rt.frame(1. / 60.);
+    }
     let rose = rt
         .elements()
         .into_iter()
@@ -3735,7 +4520,10 @@ fn a_chrome_palette_applies_at_once_and_brings_its_terminal_theme_until_one_is_c
         super::theme::rgb(0x191724),
         "the ground changes in one frame, without a spring"
     );
-    assert_eq!(super::theme::kit().c.page, super::theme::rgb(0x191724));
+    assert_eq!(
+        super::theme::palette().kit().c.page,
+        super::theme::rgb(0x191724)
+    );
     let s = &rt.state.settings;
     assert_eq!(s.chrome_theme, ChromeTheme::RosePine);
     assert_eq!(
@@ -3784,7 +4572,10 @@ fn a_chrome_palette_applies_at_once_and_brings_its_terminal_theme_until_one_is_c
 
 #[test]
 fn a_palette_round_trip_leaves_terminal_output_and_its_selection_alone() {
-    use rex_linux::{
+    // Compare geometry with this runtime's fonts, not a parallel test's TextSystem.
+    // Runtime construction updates the scoped fonts as well as its own renderer.
+    let _families = rune::text::with_families("Inter", "Inter");
+    use rex_rune::{
         connection::{Connection, TerminalSender},
         settings::ChromeTheme,
     };
@@ -3803,7 +4594,7 @@ fn a_palette_round_trip_leaves_terminal_output_and_its_selection_alone() {
     .unwrap();
     terminal.vt_write(b"plain \x1b[31mred\x1b[0m");
     let frame = std::sync::Arc::new(
-        rex_linux::terminal::Renderer::new()
+        rex_rune::terminal::Renderer::new()
             .unwrap()
             .frame(&terminal)
             .unwrap(),
@@ -3822,11 +4613,7 @@ fn a_palette_round_trip_leaves_terminal_output_and_its_selection_alone() {
     let output = |rt: &Runtime<Workspace>| {
         rt.elements()
             .into_iter()
-            .filter(|e| {
-                e.text
-                    .as_deref()
-                    .is_some_and(|t| t.contains("plain") || t.contains("red"))
-            })
+            .filter(|e| e.path.contains("gblock:a") && e.text.is_some())
             .map(|e| (e.text, format!("{:?}", e.text_color), e.rect))
             .collect::<Vec<_>>()
     };
@@ -3851,7 +4638,7 @@ fn a_palette_round_trip_leaves_terminal_output_and_its_selection_alone() {
 
 #[test]
 fn files_dropped_on_a_pane_upload_there_and_focus_it() {
-    use rex_linux::connection::{Connection, TerminalSender};
+    use rex_rune::connection::{Connection, TerminalSender};
     let (mut ws, rx) = tabbed_workspace("split");
     let (sender, sent) = flume::unbounded();
     for block in ["block:b", "block:c"] {
@@ -3882,7 +4669,7 @@ fn files_dropped_on_a_pane_upload_there_and_focus_it() {
     let path = std::path::PathBuf::from("/tmp/a b.png");
     rt.drag_files(vec![path.clone()], Some(at));
     rt.frame(1. / 60.);
-    assert_eq!(rt.state.drop_hover.as_deref(), Some("block:c"));
+    assert_eq!(rt.state.drop_hover, Some(rt.state.term_key("block:c")));
     rt.drop_files(vec![path], Some(at));
     rt.frame(1. / 60.);
     assert_eq!(rt.state.drop_hover, None);
@@ -3907,14 +4694,18 @@ fn files_dropped_on_a_pane_upload_there_and_focus_it() {
             if method == "session.focus_block" && payload["block_id"] == "block:c")),
         "the pane a file is dropped on takes focus"
     );
+    assert!(
+        rt.state.last_terminal_input.is_none(),
+        "Rex types the paths, not this window"
+    );
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
 /// A tailnet of four machines: a Rex server with built-in Tailscale, a Linux box with
 /// Tailscale SSH, an Android phone, and one that is offline, plus an iPhone that is never
 /// listed.
-fn tailnet() -> Vec<rex_linux::tailnet::Machine> {
-    let machine = |name: &str, os: &str, online: bool, ssh: bool| rex_linux::tailnet::Machine {
+fn tailnet() -> Vec<rex_rune::tailnet::Machine> {
+    let machine = |name: &str, os: &str, online: bool, ssh: bool| rex_rune::tailnet::Machine {
         name: name.into(),
         address: format!("{name}.tail1234.ts.net"),
         host_name: None,
@@ -3924,7 +4715,7 @@ fn tailnet() -> Vec<rex_linux::tailnet::Machine> {
         this_machine: false,
     };
     vec![
-        rex_linux::tailnet::Machine {
+        rex_rune::tailnet::Machine {
             this_machine: true,
             ..machine("here", "linux", true, false)
         },
@@ -3936,8 +4727,8 @@ fn tailnet() -> Vec<rex_linux::tailnet::Machine> {
     ]
 }
 
-fn rex_at(address: &str) -> rex_linux::tailnet::Probe {
-    rex_linux::tailnet::Probe::Rex {
+fn rex_at(address: &str) -> rex_rune::tailnet::Probe {
+    rex_rune::tailnet::Probe::Rex {
         endpoint: format!("https://{address}"),
         listeners: vec![],
         reason: None,
@@ -3968,12 +4759,12 @@ fn open_add_host(rt: &mut Runtime<Workspace>) {
         s.apply_probe(
             generation,
             "box.tail1234.ts.net",
-            rex_linux::tailnet::Probe::Nothing,
+            rex_rune::tailnet::Probe::Nothing,
         );
         s.apply_probe(
             generation,
             "pixel.tail1234.ts.net",
-            rex_linux::tailnet::Probe::Nothing,
+            rex_rune::tailnet::Probe::Nothing,
         );
     });
     for _ in 0..4 {
@@ -3982,67 +4773,327 @@ fn open_add_host(rt: &mut Runtime<Workspace>) {
 }
 
 #[test]
-fn missing_local_server_starts_only_from_the_link_and_reconnects() {
+fn ssh_key_dialog_defaults_to_not_now_and_only_reconnects_after_self_check() {
+    use rex_rune::ssh::Problem;
+    if rex_rune::platform::local::require_ssh().is_err() {
+        return;
+    }
     let mut ws = workspace();
-    ws.settings.hosts[0].endpoint = rex_linux::transport::default_local_endpoint();
-    ws.hosts[0].model.local_server_missing = true;
-    let id = ws.hosts[0].id;
+    let endpoint = "ssh://work-alias";
+    ws.settings.hosts[0].endpoint = endpoint.into();
+    ws.hosts[0].model.ssh_problem = Some(Problem::UnknownKey);
     let commands = capture_host(&mut ws, 0);
     let mut rt = runtime(ws);
-
-    assert!(has(&rt, "offer-local-start"));
-    click(&mut rt, "empty-action");
-    assert!(!rt.state.starting_local_server);
-    assert!(matches!(commands.try_recv(), Ok(HostCommand::Reconnect)));
-    click(&mut rt, "offer-local-start");
-    assert!(rt.state.starting_local_server);
-    assert!(!has(&rt, "offer-local-start"));
-    assert!(commands.is_empty());
-
-    rt.update(|s, _| s.local_server_finished(id, Err("Install the Rex CLI.".into())));
-    assert!(!rt.state.starting_local_server);
+    click(&mut rt, "offer-ssh-key");
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.panel.is_none());
+    assert!(commands.try_recv().is_err());
+    click(&mut rt, "offer-ssh-key");
+    rt.update(|s, _| {
+        s.finish_key_check_for_test(
+            endpoint,
+            Err(anyhow::anyhow!(
+                "Appended to known_hosts, but OpenSSH still does not trust this host."
+            )),
+        )
+    });
+    for _ in 0..4 {
+        rt.frame(1. / 60.);
+    }
     assert!(
-        rt.state
-            .notices
-            .last()
-            .unwrap()
-            .text
-            .contains("Install the Rex CLI.")
+        element_text(&rt, "dialog")
+            .join(" ")
+            .contains("still does not trust")
     );
-    assert!(commands.is_empty());
-    rt.update(|s, tx| s.perform(Intent::StartLocal(0), tx));
-    assert!(rt.state.starting_local_server);
-    rt.update(|s, _| s.local_server_finished(id, Ok(())));
-    assert!(!rt.state.starting_local_server);
+    assert!(commands.try_recv().is_err());
+    press(&mut rt, Key::Escape);
+    click(&mut rt, "offer-ssh-key");
+    rt.state.finish_key_check_for_test(endpoint, Ok(()));
     assert!(matches!(commands.try_recv(), Ok(HostCommand::Reconnect)));
-    assert!(commands.is_empty());
+    assert!(commands.try_recv().is_err());
+    press(&mut rt, Key::Escape);
+    rt.update(|s, _| s.hosts[0].model.ssh_problem = Some(Problem::ChangedKey));
+    click(&mut rt, "offer-ssh-key");
+    assert!(!has(&rt, "trust-host-key"));
+    assert!(
+        element_text(&rt, "dialog")
+            .join(" ")
+            .contains("Rex Rune will not connect")
+    );
+    assert!(commands.try_recv().is_err());
+}
+
+pub(super) fn ssh_facts(os: &str, uid: u32, rex: bool) -> rex_rune::ssh::Problem {
+    rex_rune::ssh::Problem::NoServer(rex_rune::ssh::Facts {
+        user: "tester".into(),
+        os: os.into(),
+        uid: Some(uid),
+        rex,
+    })
 }
 
 #[test]
-fn local_start_requires_a_missing_default_socket() {
-    let mut ws = workspace();
-    ws.hosts[0].model.local_server_missing = true;
-    assert!(!ws.can_start_local_server(0), "custom socket");
-    ws.settings.hosts[0].endpoint = rex_linux::transport::default_local_endpoint();
-    ws.hosts[0].model.connected = true;
+fn ssh_install_offer_table_and_local_only_command_ids() {
+    use rex_rune::ssh::Problem;
+    let allowed_here = rex_rune::platform::local::require_ssh().is_ok();
+    for (problem, endpoint, key) in [
+        (
+            Some(ssh_facts("Linux", 1000, false)),
+            "ssh://box",
+            "install",
+        ),
+        (Some(ssh_facts("Linux", 0, false)), "ssh://box", ""),
+        (Some(ssh_facts("Darwin", 1000, false)), "ssh://box", ""),
+        (Some(ssh_facts("FreeBSD", 1000, false)), "ssh://box", ""),
+        (Some(ssh_facts("Linux", 1000, true)), "ssh://box", "start"),
+        (
+            Some(ssh_facts("Linux", 1000, false)),
+            "ssh://box/manual.sock",
+            "",
+        ),
+        (Some(Problem::UnknownKey), "ssh://box", "key"),
+        (Some(Problem::ChangedKey), "ssh://box", "key"),
+        (None, "ssh://box", ""),
+    ] {
+        for (offer, label, id) in [
+            ("install", "Install Rex on this host…", "host.install_rex"),
+            ("start", "Start personal server…", "host.start_server"),
+            ("key", "Check host key…", "host.check_key"),
+        ] {
+            let expected = key == offer && allowed_here;
+            let mut rt = runtime(ws_for_ssh_offer(endpoint, problem.clone()));
+            assert_eq!(has(&rt, &format!("offer-ssh-{offer}")), expected);
+            rt.update(|s, _| s.open_panel(PanelKind::Host(0), "Host menu", &[]));
+            assert_eq!(
+                rt.state.entries().iter().any(|e| e.label == label),
+                expected
+            );
+            rt.update(|s, _| s.picker(false));
+            assert_eq!(
+                rt.state
+                    .entries()
+                    .iter()
+                    .any(|e| e.id.as_deref() == Some(id)),
+                expected
+            );
+        }
+    }
     assert!(
-        !ws.can_start_local_server(0),
-        "connected without any sessions"
+        !super::actions::declarations()
+            .iter()
+            .any(|a| matches!(a.name.as_str(), "host.install_rex" | "host.check_key"))
     );
-    ws.hosts[0].model.connected = false;
-    ws.hosts[0].model.local_server_missing = false;
-    assert!(!ws.can_start_local_server(0), "another connection error");
-    ws.perform(Intent::StartLocal(0), &mut rune::Tx::default());
-    assert!(!ws.starting_local_server);
+}
+
+fn ws_for_ssh_offer(endpoint: &str, problem: Option<rex_rune::ssh::Problem>) -> Workspace {
+    let mut ws = workspace();
+    ws.settings.hosts[0].endpoint = endpoint.into();
+    ws.hosts[0].model.ssh_problem = problem;
+    ws
+}
+
+#[test]
+fn ssh_install_dialog_histories_gate_answers_and_reconnect() {
+    use super::ssh_install::Phase;
+    use rex_rune::ssh::{
+        Problem,
+        install::{Answer, Event},
+    };
+    if rex_rune::platform::local::require_ssh().is_err() {
+        return;
+    }
+    for approve in [false, true] {
+        let mut ws = workspace();
+        ws.settings.hosts[0].endpoint = "ssh://box".into();
+        let Problem::NoServer(facts) = ssh_facts("Linux", 1000, false) else {
+            unreachable!()
+        };
+        ws.hosts[0].model.ssh_problem = Some(Problem::NoServer(facts.clone()));
+        let commands = capture_host(&mut ws, 0);
+        let mut rt = runtime(ws);
+        for dismiss in [Key::Enter, Key::Escape] {
+            click(&mut rt, "offer-ssh-install");
+            assert_eq!(rt.state.ssh_install.as_ref().unwrap().phase, Phase::Review);
+            press(&mut rt, dismiss);
+            assert!(rt.state.panel.is_none());
+        }
+        click(&mut rt, "offer-ssh-install");
+        let old = rt.state.ssh_install.as_ref().unwrap().run;
+        click(&mut rt, "begin-install");
+        assert_eq!(
+            rt.state.ssh_install.as_ref().unwrap().phase,
+            Phase::Checking
+        );
+        rt.update(|s, _| s.install_checked(old, Err(anyhow::anyhow!("already installed"))));
+        assert!(matches!(
+            rt.state.ssh_install.as_ref().unwrap().phase,
+            Phase::Refused(_)
+        ));
+        press(&mut rt, Key::Escape);
+        click(&mut rt, "offer-ssh-install");
+        click(&mut rt, "begin-install");
+        let serial = rt.state.ssh_install.as_ref().unwrap().run;
+        rt.update(|s, _| s.install_checked(serial, Ok(facts)));
+        rt.update(|s, _| s.install_event(old, Event::Exited { code: Some(0) }));
+        rt.update(|s, _| s.install_event(serial, Event::Asking { serial: 1 }));
+        for _ in 0..60 {
+            rt.frame(1. / 60.);
+        }
+        assert_eq!(
+            rt.state.ssh_install.as_ref().unwrap().phase,
+            Phase::Asking {
+                serial: 1,
+                ready: false
+            }
+        );
+        rt.update(|s, _| s.answer_install(serial, 1, Answer::Yes));
+        press(&mut rt, Key::Enter);
+        assert!(rt.state.ssh_install.as_ref().unwrap().answers.is_empty());
+        assert!(
+            rt.state.panel.is_some(),
+            "Enter while buttons are inert does not dismiss the dialog"
+        );
+        rt.update(|s, _| s.install_event(serial, Event::Ready { serial: 1 }));
+        for _ in 0..60 {
+            rt.frame(1. / 60.);
+        }
+        assert_eq!(
+            rt.state.ssh_install.as_ref().unwrap().phase,
+            Phase::Asking {
+                serial: 1,
+                ready: true
+            }
+        );
+        if approve {
+            click(&mut rt, "yes-install-step");
+        } else {
+            press(&mut rt, Key::Enter);
+        }
+        let answer = if approve { Answer::Yes } else { Answer::No };
+        rt.update(|s, _| s.answer_install(serial, 1, Answer::Yes));
+        assert_eq!(
+            rt.state.ssh_install.as_ref().unwrap().answers,
+            [(1, answer)]
+        );
+        for _ in 0..2 {
+            rt.update(|s, _| s.install_event(serial, Event::Exited { code: Some(0) }));
+        }
+        assert!(matches!(
+            rt.state.ssh_install.as_ref().unwrap().phase,
+            Phase::Finished { .. }
+        ));
+        assert!(rt.state.panel.is_some());
+        let sent: Vec<_> = commands.try_iter().collect();
+        if approve {
+            assert!(matches!(sent.as_slice(), [HostCommand::Reconnect]));
+        } else {
+            assert!(sent.is_empty());
+        }
+    }
+}
+
+#[test]
+fn ssh_install_closing_editing_or_removing_host_stops_the_run() {
+    use super::ssh_install::Phase;
+    use rex_rune::ssh::{
+        Problem,
+        install::{Answer, Event},
+    };
+    if rex_rune::platform::local::require_ssh().is_err() {
+        return;
+    }
+    for action in ["close", "remove", "edit", "settings", "updates"] {
+        let mut ws = workspace_hosts(if action == "remove" { 2 } else { 1 });
+        ws.settings.hosts[0].endpoint = "ssh://box".into();
+        let Problem::NoServer(facts) = ssh_facts("Linux", 1000, false) else {
+            unreachable!()
+        };
+        ws.hosts[0].model.ssh_problem = Some(Problem::NoServer(facts.clone()));
+        let _commands = capture_host(&mut ws, 0);
+        ws.preview_ssh_install(0);
+        let serial = ws.ssh_install.as_ref().unwrap().run;
+        ws.begin_install(serial);
+        ws.install_checked(serial, Ok(facts));
+        ws.install_event(serial, Event::Asking { serial: 1 });
+        ws.install_event(serial, Event::Ready { serial: 1 });
+        match action {
+            "remove" => ws.remove_host(0, &mut rune::Tx::default()),
+            "edit" => ws.edit_host(
+                0,
+                "new name".into(),
+                "unix:///nonexistent/rex-test-edit.sock".into(),
+                None,
+            ),
+            "settings" => ws.perform(Intent::Settings, &mut rune::Tx::default()),
+            "updates" => ws.open_updates_settings(),
+            _ => ws.close_panel(&mut rune::Tx::default()),
+        }
+        ws.answer_install(serial, 1, Answer::Yes);
+        assert_eq!(ws.ssh_install.as_ref().unwrap().phase, Phase::Stopping);
+        assert!(ws.ssh_install.as_ref().unwrap().answers.is_empty());
+        if matches!(action, "close" | "remove") {
+            assert!(ws.panel.is_none(), "{action}");
+        }
+    }
+}
+
+#[test]
+fn ssh_install_unrecognized_prompt_has_only_stop_and_copy() {
+    use rex_rune::ssh::{Problem, install::Event};
+    if rex_rune::platform::local::require_ssh().is_err() {
+        return;
+    }
+    let problem = ssh_facts("Linux", 1000, false);
+    let Problem::NoServer(facts) = problem.clone() else {
+        unreachable!()
+    };
+    let mut ws = ws_for_ssh_offer("ssh://box", Some(problem));
+    ws.preview_ssh_install(0);
+    let serial = ws.ssh_install.as_ref().unwrap().run;
+    ws.begin_install(serial);
+    ws.install_checked(serial, Ok(facts));
+    ws.install_event(serial, Event::Unrecognized);
+    let mut rt = runtime(ws);
+    assert!(has(&rt, "stop-install"));
+    assert!(has(&rt, "copy-install-command"));
+    assert!(!has(&rt, "yes-install-step") && !has(&rt, "no-install-step"));
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.ssh_install.as_ref().unwrap().answers.is_empty());
+}
+
+#[test]
+fn disconnected_host_recovery_names_the_host_and_opens_the_existing_controls() {
+    for (key, edit) in [("empty-edit-host", true), ("empty-switch-host", false)] {
+        let mut ws = workspace_hosts(2);
+        ws.settings.hosts[0].label = "Build host".into();
+        let rx = capture_host(&mut ws, 0);
+        let mut rt = runtime_at(ws, (640., 480.));
+        assert_eq!(element_text(&rt, "empty-title"), ["Build host unavailable"]);
+        click(&mut rt, key);
+        let panel = &rt.state.panel.as_ref().expect("recovery surface").kind;
+        if edit {
+            assert!(matches!(
+                panel,
+                PanelKind::Form(super::panel::Form::EditHost(0))
+            ));
+        } else {
+            assert!(matches!(panel, PanelKind::SwitchHost));
+        }
+        press(&mut rt, Key::Escape);
+        assert!(rx.try_iter().next().is_none());
+    }
 }
 
 #[test]
 fn ssh_start_is_explicit_one_shot_and_defaults_to_not_now() {
+    if rex_rune::platform::local::require_ssh().is_err() {
+        return;
+    }
     let mut ws = workspace();
     ws.settings.hosts[0].endpoint = "ssh://work-alias".into();
-    ws.hosts[0].model.ssh_server_missing = true;
+    ws.hosts[0].model.ssh_problem = Some(ssh_facts("Linux", 1000, true));
     let commands = capture_host(&mut ws, 0);
-    let mut rt = runtime(ws);
+    let mut rt = runtime_at(ws, (640., 480.));
     assert!(has(&rt, "offer-ssh-start"));
     assert!(rt.state.ssh_setup.ran.is_empty());
     click(&mut rt, "offer-ssh-start");
@@ -4050,6 +5101,27 @@ fn ssh_start_is_explicit_one_shot_and_defaults_to_not_now() {
         rt.state.panel.as_ref().unwrap().kind,
         PanelKind::StartSsh { .. }
     ));
+    for _ in 0..40 {
+        rt.frame(1. / 60.);
+    }
+    let details = pane_verb_tests::rect(&rt, "ssh-start-details");
+    assert!(pane_verb_tests::rect(&rt, "ssh-start-thumb")[3] > 0.);
+    for key in ["copy-ssh-start", "copy-ssh-version", "copy-ssh-server"] {
+        let button = pane_verb_tests::rect(&rt, key);
+        assert!(
+            button[1] >= details[1] && button[1] + button[3] <= details[1] + details[3],
+            "{key}: {button:?} in {details:?}"
+        );
+    }
+    let copy = element_text(&rt, "dialog").join("\n");
+    assert!(
+        copy.contains("loginctl enable-linger")
+            && copy.contains("rex server install ssh://work-alias")
+            && copy.contains("logging out of work-alias")
+            && !copy.contains("10 seconds")
+            && !copy.contains("temporary"),
+        "the SSH setup preview explains lingering without claiming an idle stop"
+    );
     assert!(
         rt.state.ssh_setup.ran.is_empty(),
         "opening a preview cannot execute"
@@ -4089,7 +5161,7 @@ fn ssh_start_is_explicit_one_shot_and_defaults_to_not_now() {
     rt.update(|s, tx| {
         s.ssh_start_finished(
             "ssh://work-alias",
-            Ok(rex_linux::ssh::setup::Attachment::Automatic),
+            Ok(rex_rune::ssh::setup::Attachment::Automatic),
             tx,
         )
     });
@@ -4103,17 +5175,122 @@ fn ssh_start_is_explicit_one_shot_and_defaults_to_not_now() {
     );
 }
 
+/// Run alone with REX_TEST_SNAP_DIR to also draw all four states with the bundled fonts.
+#[test]
+fn ssh_start_states_fit_at_minimum_size() {
+    use rex_rune::ssh::setup::Attachment;
+    if rex_rune::platform::local::require_ssh().is_err() {
+        return;
+    }
+
+    let mut camera = pane_verb_tests::Camera::new();
+    let _families = camera
+        .as_ref()
+        .map(|_| rune::text::with_families("Inter", "IBM Plex Mono"));
+    let mut ws = workspace();
+    let endpoint = "ssh://work-alias";
+    ws.settings.hosts[0].endpoint = endpoint.into();
+    ws.hosts[0].model.ssh_problem = Some(ssh_facts("Linux", 1000, true));
+    ws.preview_ssh_start(0);
+    let size = (640., 480.);
+    let mut rt = if camera.is_some() {
+        let fonts = super::fonts::load("IBM Plex Mono", &[]);
+        Runtime::with_text(
+            ws,
+            view,
+            size,
+            Env::new(true, 1.),
+            rune::text::TextSystem::new(fonts.files, fonts.families),
+        )
+    } else {
+        runtime_at(ws, size)
+    };
+    let mut check = |rt: &mut Runtime<Workspace>, state: &str, extra: &[&str]| {
+        for _ in 0..90 {
+            rt.frame(1. / 60.);
+        }
+        let elements = rt.elements();
+        let find = |name: &str| {
+            elements
+                .iter()
+                .find(|e| {
+                    !e.exiting
+                        && (e.key.as_deref() == Some(name)
+                            || e.text.as_ref().is_some_and(|t| t.starts_with(name)))
+                })
+                .unwrap_or_else(|| panic!("{state}: missing {name}"))
+        };
+        let [dx, dy, dw, dh] = find("dialog").visible;
+        for name in ["cancel-ssh-start", "confirm-ssh-start"]
+            .into_iter()
+            .chain(extra.iter().copied())
+        {
+            let e = find(name);
+            let [x, y, w, h] = e.rect;
+            assert_eq!(e.rect, e.visible, "{state}: {name} is clipped");
+            assert!(
+                w > 0. && h > 0. && x >= dx && y >= dy && x + w <= dx + dw && y + h <= dy + dh,
+                "{state}: {name} {:?} is outside the visible dialog",
+                e.rect
+            );
+        }
+        if let Some(camera) = &mut camera {
+            camera.snap(rt, &format!("ssh-start-{state}-small"));
+        }
+    };
+
+    check(&mut rt, "preview", &[]);
+    rt.update(|s, tx| s.submit(tx));
+    check(&mut rt, "busy", &["Starting ssh://work-alias…"]);
+    rt.update(|s, tx| {
+        s.ssh_start_finished(
+            endpoint,
+            Err(anyhow::anyhow!("remote Rex is too old").into()),
+            tx,
+        );
+    });
+    check(&mut rt, "error", &["remote Rex is too old"]);
+    rt.update(|s, tx| {
+        s.submit(tx);
+        s.ssh_start_finished(
+            endpoint,
+            Ok(Attachment::Review {
+                reason: "Automatic SSH socket lookup cannot find this listener. Save its reported Unix socket endpoint to connect without starting it again.".into(),
+                endpoint: Some("ssh://work-alias/custom/rex.sock".into()),
+            }),
+            tx,
+        );
+    });
+    let review = [
+        "Automatic SSH socket lookup cannot find this listener.",
+        "ssh://work-alias/custom/rex.sock",
+        "save-ssh-socket",
+    ];
+    check(&mut rt, "review", &review);
+    rt.wheel(320., 150., -480.);
+    check(&mut rt, "review-scrolled", &review);
+    assert!(rt.elements().iter().any(|e| {
+        e.text
+            .as_ref()
+            .is_some_and(|t| t.starts_with("Uses your SSH configuration"))
+            && e.scrolled[1] > 0.
+    }));
+}
+
 #[test]
 fn ssh_setup_offers_explicit_socket_without_reconnecting_or_starting_again() {
+    if rex_rune::platform::local::require_ssh().is_err() {
+        return;
+    }
     let mut ws = workspace();
     ws.settings.hosts[0].endpoint = "ssh://box".into();
-    ws.hosts[0].model.ssh_server_missing = true;
+    ws.hosts[0].model.ssh_problem = Some(ssh_facts("Linux", 1000, true));
     ws.preview_ssh_start(0);
     ws.ssh_setup.running = Some("ssh://box".into());
     let commands = capture_host(&mut ws, 0);
     ws.ssh_start_finished(
         "ssh://box",
-        Ok(rex_linux::ssh::setup::Attachment::Review {
+        Ok(rex_rune::ssh::setup::Attachment::Review {
             reason: "Automatic lookup cannot find this socket".into(),
             endpoint: Some("ssh://box/custom/socket".into()),
         }),
@@ -4141,7 +5318,7 @@ fn uncertain_ssh_setup_reconnects_once_without_retrying_setup() {
     for _ in 0..2 {
         ws.ssh_start_finished(
             "ssh://box",
-            Err(rex_linux::ssh::setup::Failure {
+            Err(rex_rune::ssh::setup::Failure {
                 message: "Server may have started: timeout".into(),
                 may_have_started: true,
             }),
@@ -4172,7 +5349,7 @@ fn ssh_setup_completion_does_not_reconnect_removed_or_connected_hosts() {
         }
         ws.ssh_start_finished(
             "ssh://box",
-            Ok(rex_linux::ssh::setup::Attachment::Automatic),
+            Ok(rex_rune::ssh::setup::Attachment::Automatic),
             &mut rune::Tx::default(),
         );
         assert!(
@@ -4185,13 +5362,16 @@ fn ssh_setup_completion_does_not_reconnect_removed_or_connected_hosts() {
 
 #[test]
 fn ssh_setup_does_not_offer_for_auth_errors_custom_sockets_or_stale_hosts() {
+    if rex_rune::platform::local::require_ssh().is_err() {
+        return;
+    }
     let mut ws = workspace();
     ws.settings.hosts[0].endpoint = "ssh://box".into();
     assert!(
         !ws.can_start_ssh(0),
         "a generic disconnected host is not a missing server"
     );
-    ws.hosts[0].model.ssh_server_missing = true;
+    ws.hosts[0].model.ssh_problem = Some(ssh_facts("Linux", 1000, true));
     assert!(ws.can_start_ssh(0));
     ws.preview_ssh_start(0);
     ws.settings.hosts[0].endpoint = "ssh://different".into();
@@ -4208,14 +5388,20 @@ fn ssh_setup_does_not_offer_for_auth_errors_custom_sockets_or_stale_hosts() {
 #[test]
 fn discovered_listeners_are_reviewed_before_connecting() {
     let mut ws = workspace();
+    ws.open_panel(PanelKind::Discover, "Add host", &[("Search", "", "")]);
+    ws.apply_scan(0, Ok(vec![]));
+    assert_eq!(
+        ws.discovery_empty_message(),
+        "No other machines found on your tailnet."
+    );
     ws.apply_scan(0, Ok(tailnet()));
     ws.apply_probe(
         0,
         "box.tail1234.ts.net",
-        rex_linux::tailnet::Probe::Rex {
+        rex_rune::tailnet::Probe::Rex {
             endpoint: "https://box.tail1234.ts.net".into(),
             reason: None,
-            listeners: vec![rex_linux::tailnet::Listener {
+            listeners: vec![rex_rune::tailnet::Listener {
                 endpoint: "0.0.0.0:7297".into(),
                 addresses: vec!["[::]:7297".into()],
                 transport: "tcp".into(),
@@ -4229,6 +5415,12 @@ fn discovered_listeners_are_reviewed_before_connecting() {
             .contains("not reachability or permission checks")
     );
     let before = ws.settings.hosts.len();
+    let mut rt = runtime_at(ws, (640., 480.));
+    for _ in 0..30 {
+        rt.frame(1. / 60.);
+    }
+    assert_eq!(pane_verb_tests::rect(&rt, "machine-listeners:2")[3], 18.);
+    let mut ws = rt.state;
     ws.add_machine(2, &mut rune::Tx::default());
     assert_eq!(ws.settings.hosts.len(), before);
     let panel = ws.panel.as_ref().unwrap();
@@ -4243,6 +5435,60 @@ fn discovered_listeners_are_reviewed_before_connecting() {
     assert_eq!(
         ws.settings.hosts.last().unwrap().endpoint,
         "https://box.tail1234.ts.net"
+    );
+}
+
+#[test]
+fn add_host_keeps_the_keyboard_on_its_machine_through_checks_and_rescans() {
+    let mut ws = workspace();
+    ws.sidebar.toggle();
+    let mut rt = runtime_at(ws, (1024., 900.));
+    click(&mut rt, "add-host");
+    let generation = rt.state.discovery.generation;
+    let ws = &mut rt.state;
+    ws.apply_scan(generation, Ok(tailnet()));
+    let at = |ws: &Workspace, name: &str| ws.entries().iter().position(|e| e.label == name);
+    let selected = |ws: &Workspace| {
+        let panel = ws.panel.as_ref().unwrap();
+        (
+            ws.entries()[panel.selected].label.clone(),
+            panel.row.clone(),
+        )
+    };
+    let box_row = at(ws, "box").expect("box");
+    ws.select_row(box_row);
+    // A check finds Rex on pixel: it moves up into Rex servers, ahead of box.
+    ws.apply_probe(
+        generation,
+        "pixel.tail1234.ts.net",
+        rex_at("pixel.tail1234.ts.net"),
+    );
+    assert_eq!(ws.entries()[0].label, "pixel");
+    let (label, row) = selected(ws);
+    assert_eq!(label, "box", "the highlight moved with its row");
+    assert_eq!(
+        row,
+        Some((
+            at(ws, "box").unwrap(),
+            "machine:box.tail1234.ts.net".to_owned()
+        ))
+    );
+    // A rescan keeps it too.
+    ws.apply_scan(generation, Ok(tailnet()));
+    assert_eq!(selected(ws).0, "box");
+    // One without box leaves the highlight where it was, and Enter runs nothing.
+    let without: Vec<_> = tailnet().into_iter().filter(|m| m.name != "box").collect();
+    ws.apply_scan(generation, Ok(without));
+    assert!(at(ws, "box").is_none());
+    ws.submit(&mut rune::Tx::default());
+    assert!(matches!(
+        ws.panel.as_ref().unwrap().kind,
+        PanelKind::Discover
+    ));
+    assert!(
+        ws.notices
+            .iter()
+            .any(|n| n.text == "That row is no longer in the list. Nothing was changed.")
     );
 }
 
@@ -4280,12 +5526,12 @@ fn add_host_lists_the_tailnet_by_kind_and_hides_iphones_and_this_machine() {
     rt.state.apply_probe(
         generation,
         "box.tail1234.ts.net",
-        rex_linux::tailnet::Probe::Nothing,
+        rex_rune::tailnet::Probe::Nothing,
     );
     rt.state.apply_probe(
         generation,
         "pixel.tail1234.ts.net",
-        rex_linux::tailnet::Probe::Unknown("https 443: timed out".into()),
+        rex_rune::tailnet::Probe::Unknown("https 443: timed out".into()),
     );
     rt.state.apply_probe(
         generation - 1,
@@ -4344,7 +5590,7 @@ fn add_host_lists_the_tailnet_by_kind_and_hides_iphones_and_this_machine() {
     rt.state.apply_probe(
         generation,
         "box.tail1234.ts.net",
-        rex_linux::tailnet::Probe::Rex {
+        rex_rune::tailnet::Probe::Rex {
             endpoint: "https://box.tail1234.ts.net:7297".into(),
             listeners: vec![],
             reason: None,
@@ -4551,6 +5797,7 @@ fn escape_walks_back_from_a_machine_form_to_the_list_and_settings() {
     );
     ws.perform(Intent::MachineForm(3), &mut tx);
     let mut rt = runtime(ws);
+    assert_settings_under(&rt);
     assert!(matches!(
         rt.state.panel.as_ref().unwrap().kind,
         PanelKind::Form(Form::AddSsh(3))
@@ -4560,6 +5807,7 @@ fn escape_walks_back_from_a_machine_form_to_the_list_and_settings() {
         matches!(rt.state.panel.as_ref().unwrap().kind, PanelKind::Discover),
         "Escape on the form returns to the list"
     );
+    assert_settings_under(&rt);
     press(&mut rt, Key::Escape);
     assert!(
         matches!(rt.state.panel.as_ref().unwrap().kind, PanelKind::Settings),
@@ -4646,7 +5894,7 @@ fn an_endpoint_by_hand_takes_ssh_and_rejects_duplicates() {
 
 #[test]
 fn the_search_field_keeps_clicks_from_a_program_that_tracks_the_mouse() {
-    use rex_linux::connection::{Command, Connection, TerminalSender};
+    use rex_rune::connection::{Command, Connection, TerminalSender};
     let (mut ws, _rx) = tabbed_workspace("single");
     let (sender, sent) = flume::unbounded();
     let connection = Connection {
@@ -4666,7 +5914,7 @@ fn the_search_field_keeps_clicks_from_a_program_that_tracks_the_mouse() {
         m.connected = true;
         m.control_connected = true;
         m.frame = Some(std::sync::Arc::new(
-            rex_linux::terminal::Renderer::new()
+            rex_rune::terminal::Renderer::new()
                 .unwrap()
                 .frame(&terminal)
                 .unwrap(),
@@ -4715,7 +5963,7 @@ fn the_search_field_keeps_clicks_from_a_program_that_tracks_the_mouse() {
 
 #[test]
 fn ctrl_shift_f_searches_the_focused_terminal_without_typing_into_it() {
-    use rex_linux::connection::{Command, Connection, TerminalSender};
+    use rex_rune::connection::{Command, Connection, TerminalSender};
     let (mut ws, _rx) = tabbed_workspace("single");
     let (sender, sent) = flume::unbounded();
     let connection = Connection {
@@ -4812,7 +6060,7 @@ fn ctrl_shift_f_searches_the_focused_terminal_without_typing_into_it() {
 
 #[test]
 fn update_notice_toast_opens_whats_new_dismisses_for_version_and_resurfaces_on_newer() {
-    use rex_linux::update::{CheckOutcome, InstallChannel, UpdateState};
+    use rex_rune::update::{CheckOutcome, InstallChannel, UpdateState};
     let mut ws = workspace();
     let state_path = ws.settings_path.with_extension("update.json");
     ws.updates.config.state_path = state_path.clone();
@@ -4832,6 +6080,7 @@ fn update_notice_toast_opens_whats_new_dismisses_for_version_and_resurfaces_on_n
         dismissed_version: None,
         announced_version: None,
     };
+    state.save(&state_path).unwrap(); // The worker saves before delivering its result.
     ws.finish_update_check(
         false,
         Ok((
@@ -4856,10 +6105,12 @@ fn update_notice_toast_opens_whats_new_dismisses_for_version_and_resurfaces_on_n
     assert!(
         toast_texts
             .iter()
-            .any(|t| t.contains("sudo pacman -Syu rex-linux-bin")),
+            .any(|t| t.contains("sudo pacman -Syu rex-rune-bin")),
         "toast carries pacman channel command: {toast_texts:?}"
     );
 
+    assert_eq!(&pane_verb_tests::rect(&rt, "rex-update")[2..], &[14., 14.]);
+    assert_eq!(pane_verb_tests::rect(&rt, "toast-update")[2], 340.);
     click(&mut rt, "toast-update-whats-new");
     assert_eq!(
         std::mem::take(&mut rt.state.opened_links),
@@ -4905,6 +6156,7 @@ fn update_notice_toast_opens_whats_new_dismisses_for_version_and_resurfaces_on_n
         newer.highest_verified = Some("0.6.1".into());
         newer.latest_version = Some("0.6.1".into());
         newer.notes_url = Some("https://github.com/shuv1337/rex-rune/releases/tag/v0.6.1".into());
+        newer.save(&state_path).unwrap();
         s.finish_update_check(
             false,
             Ok((
@@ -4929,7 +6181,7 @@ fn update_notice_toast_opens_whats_new_dismisses_for_version_and_resurfaces_on_n
 
 #[test]
 fn settings_updates_shows_channel_guidance_opt_out_and_silent_background_failures() {
-    use rex_linux::update::{CHECK_INTERVAL_SECS, InstallChannel, UpdateState};
+    use rex_rune::update::{CHECK_INTERVAL_SECS, InstallChannel, UpdateState};
     use std::time::{Duration, Instant};
     let mut ws = workspace();
     let state_path = ws.settings_path.with_extension("update-settings.json");
@@ -5032,7 +6284,7 @@ fn settings_updates_shows_channel_guidance_opt_out_and_silent_background_failure
         ),
         (
             InstallChannel::Deb { custom_hint: None },
-            "sudo apt install ./rex-linux_0.6.0_",
+            "sudo apt install ./rex-rune_0.6.0_",
         ),
         (InstallChannel::Nix, "nix flake update rex-rune"),
     ] {
@@ -5128,242 +6380,79 @@ fn the_switcher_names_its_highlighted_row_to_assistive_technology() {
     );
 }
 
+/// Identical real-font views for comparing sidebar, terminal and tab surfaces.
 #[test]
-fn debug_info_names_each_pane_with_its_worker_counts() {
-    // A freeze below the window layer: the window drew every frame it had, and one pane's
-    // worker stopped making new ones. The report says so per pane, by a short block id only.
-    let mut ws = workspace();
-    let (sender, _commands) = flume::unbounded();
-    live_terminal(
-        &mut ws,
-        "block:01a261bb-6e0c-7075-8835-fb6a36a81ab1",
-        &sender,
-    );
-    {
-        let term = ws.terminals.values().next().unwrap();
-        let mut m = term.connection.model.lock().unwrap();
-        m.status = "Live · snapshot restored".into();
-        m.notes.messages = 7;
-        m.notes.bytes = 900;
-        m.notes.frames = 3;
-        m.notes.reconnects = 1;
-    }
-    let report = super::about::debug_info(&ws);
-    let section = report
-        .split("Panes:")
-        .nth(1)
-        .unwrap_or_else(|| panic!("no pane section in:\n{report}"));
-    let line = section
-        .lines()
-        .find(|l| l.contains("pane 01a261bb:"))
-        .unwrap_or_else(|| panic!("no line for the pane in:\n{section}"));
-    for fact in [
-        "none yet",
-        "worker says live (Live · snapshot restored)",
-        "7 messages",
-        "900 bytes",
-        "3 frames built",
-        "1 reconnects",
-        "0 resumed for a missing echo",
-        "0 resumed after silence",
-    ] {
-        assert!(line.contains(fact), "{line:?} lacks {fact:?}");
-    }
-    assert!(
-        !report.contains("6e0c-7075"),
-        "only the block id's first eight digits are reported"
-    );
-    std::fs::remove_file(&ws.settings_path).ok();
-}
-
-#[test]
-fn debug_info_carries_the_window_frame_counts() {
-    // The report a freeze leaves its reason in. Headless, no frame ever draws, so every count
-    // is zero; what is pinned is that each one is named and present to be filled in.
-    let ws = workspace();
-    let report = super::about::debug_info(&ws);
-    let section = report
-        .split("Window frames:")
-        .nth(1)
-        .unwrap_or_else(|| panic!("no frame counts in:\n{report}"));
-    for label in [
-        "frames drawn",
-        "frames skipped (covered)",
-        "frames with no drawable",
-        "stale suspensions cleared by a paint",
-        "frame callbacks reset",
-        "surfaces replaced after no drawable",
-        "of those, on the same device",
-        "last drawn at",
-        "drawn frames by cause",
-        "stalls noticed while on screen",
-    ] {
-        assert!(
-            section.contains(label),
-            "the report lacks {label:?}:\n{section}"
-        );
-    }
-    // The report is about the window, so it comes after the hosts it lists.
-    let hosts = report.find("Saved hosts:").expect("the hosts line");
-    let frames = report.find("Window frames:").expect("the frames line");
-    assert!(hosts < frames, "the frame counts follow the hosts");
-    std::fs::remove_file(&ws.settings_path).ok();
-}
-
-/// Every field of every instance, as bits: what `Presented::same` compares byte for byte.
-/// `Instance` is `#[repr(C)]` plain data, so the fields are the buffer.
-fn instance_bits(rt: &Runtime<Workspace>) -> Vec<u64> {
-    fn quad(a: &[f32; 4]) -> [u64; 4] {
-        a.map(|v| v.to_bits() as u64)
-    }
-    rt.instances
-        .iter()
-        .flat_map(|i| {
-            quad(&i.rect)
-                .into_iter()
-                .chain(quad(&i.radii))
-                .chain(quad(&i.fill))
-                .chain(quad(&i.border))
-                .chain(quad(&i.params))
-                .chain(quad(&i.uv))
-                .chain(quad(&i.clip))
-                .chain(i.fade.iter().map(|v| *v as u64))
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
-/// The freeze: output arrives, the terminal copies it, and the window keeps showing the old
-/// screen. What the wake thread does for a new frame is `handle.update(refresh_terminal)`,
-/// which copies the frame into the terminal and must leave the view owing a commit. This
-/// drives exactly that sequence headlessly and checks the screen follows the frame.
-#[test]
-fn a_new_terminal_frame_reaches_the_screen_through_the_wake_threads_update() {
-    fn terminal(
-        text: &[u8],
-    ) -> (
-        ghostty_vt::Terminal,
-        std::sync::Arc<rex_linux::terminal::Frame>,
-    ) {
-        let mut t = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
-            cols: 40,
-            rows: 4,
-            ..Default::default()
-        })
-        .unwrap();
-        t.vt_write(text);
-        let frame = std::sync::Arc::new(
-            rex_linux::terminal::Renderer::new()
-                .unwrap()
-                .frame(&t)
-                .unwrap(),
-        );
-        (t, frame)
-    }
-    let (mut ws, _rx) = tabbed_workspace("single");
-    let key = ws.term_key("block:a");
-    let (_t1, frame1) = terminal(b"first line");
-    use rex_linux::connection::{Connection, TerminalSender};
-    let (sender, _sent) = flume::unbounded();
-    let connection = Connection {
-        model: Default::default(),
-        commands: TerminalSender::new(sender, "s".into(), "block:a".into()),
-        wake: flume::unbounded().1,
-    };
-    {
-        let mut m = connection.model.lock().unwrap();
-        m.connected = true;
-        m.control_connected = true;
-        m.frame = Some(frame1.clone());
-    }
-    ws.terminals
-        .insert(key.clone(), super::term::Term::new(connection.clone()));
-    let shown = |rt: &Runtime<Workspace>| -> Vec<String> {
-        rt.elements()
+#[ignore = "run individually with REX_TEST_SNAP_DIR"]
+fn chrome_palette_gallery_draw() {
+    use pane_verb_tests::{Camera, framed_terminal};
+    use rex_rune::settings::{ChromeTheme, interface::TabIconColor};
+    let _families = rune::text::with_families("Inter", "IBM Plex Mono");
+    let mut camera = Camera::new().unwrap();
+    for id in ["midnight", "catppuccin_latte", "merino-light", "s2-dark"] {
+        let chrome = ChromeTheme::from_id(id);
+        let (sample, _host) = tabbed_workspace("single");
+        let mut ws = workspace_hosts(5);
+        ws.hosts[0].model = sample.hosts[0].model.clone();
+        for (i, name) in ["Studio", "Build host", "MacBook", "Relay", "Workshop"]
             .into_iter()
-            .filter_map(|e| e.text)
-            .filter(|t| t.contains("line"))
-            .collect()
-    };
-    let mut rt = runtime(ws);
-    rt.frame(1. / 60.);
-    assert_eq!(
-        shown(&rt),
-        vec!["first line".to_owned()],
-        "the first frame is on screen"
-    );
-
-    // Output arrives: the host worker stores a new frame, and the wake thread copies it.
-    let (_t2, frame2) = terminal(b"second line");
-    {
-        let mut m = connection.model.lock().unwrap();
-        m.frame = Some(frame2.clone());
-    }
-    let before_bytes = instance_bits(&rt);
-    assert!(
-        !before_bytes.is_empty(),
-        "the view drew instances for the first frame"
-    );
-    let k = key.clone();
-    // As the wake thread does it: a pane on screen says its frame changed the view.
-    rt.update_if(move |s, _| s.refresh_terminal(&k));
-    rt.frame(1. / 60.);
-    assert_ne!(
-        instance_bits(&rt),
-        before_bytes,
-        "the rebuild produced a different frame"
-    );
-    assert!(
-        std::sync::Arc::ptr_eq(rt.state.terminals[&key].frame.as_ref().unwrap(), &frame2),
-        "the terminal holds the new frame"
-    );
-    assert_eq!(
-        shown(&rt),
-        vec!["second line".to_owned()],
-        "and the screen shows it: a copied frame that never reaches the screen is the freeze"
-    );
-    std::fs::remove_file(&rt.state.settings_path).ok();
-}
-
-#[test]
-fn a_pane_off_screen_copies_its_frame_without_redrawing_the_window() {
-    // Twenty tabs printing, one on screen: the nineteen others must not rebuild the window on
-    // every frame they store. Their frame is copied (switching to the tab shows it at once),
-    // and refresh_terminal says the view didn't change.
-    let mut ws = workspace();
-    let (sender, _commands) = flume::unbounded();
-    live_terminal(&mut ws, "block:off-screen", &sender);
-    let key = ws.term_key("block:off-screen");
-    assert!(
-        !ws.visible_terminal_keys().contains(&key),
-        "the fixture pane is not on screen"
-    );
-    let frame = {
-        let term = &ws.terminals[&key];
-        let mut m = term.connection.model.lock().unwrap();
-        let mut t = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
-            cols: 20,
-            rows: 2,
-            ..Default::default()
-        })
-        .unwrap();
-        t.vt_write(b"hidden output");
-        let f = std::sync::Arc::new(
-            rex_linux::terminal::Renderer::new()
-                .unwrap()
-                .frame(&t)
-                .unwrap(),
+            .enumerate()
+        {
+            ws.settings.hosts[i].label = name.into();
+            ws.settings.hosts[i].collapsed = i != 0;
+            ws.hosts[i].model.connected = true;
+        }
+        let m = &mut ws.hosts[0].model;
+        let view = m.views.get_mut("s").unwrap();
+        view.label = Some("wandering-creek".into());
+        view.windows.truncate(1);
+        view.windows[0].label = Some("studio: ~/src".into());
+        m.sessions[0].label = "wandering-creek".into();
+        for name in ["release-notes", "dotfiles"] {
+            let mut item = session(name);
+            item.label = name.into();
+            m.sessions.push(item);
+        }
+        m.programs.insert("block:a".into(), "zsh".into());
+        ws.settings.chrome_theme = chrome.clone();
+        ws.sync_chrome(&mut rune::Tx::default());
+        ws.term_theme = Some(chrome.preset().theme());
+        ws.settings.interface.tab_icon_color = TabIconColor::Always;
+        ws.sidebar.toggle();
+        let theme = ws.term_theme.as_ref().unwrap();
+        let mut output = format!("\x1b]11;#{:06x}\x07", theme.background.unwrap());
+        if let Some(fg) = theme.foreground {
+            output.push_str(&format!("\x1b]10;#{fg:06x}\x07"));
+        }
+        output.push_str("studio:~/src $ git branch --show-current\r\nmaster\r\nstudio:~/src $ ");
+        let (sender, _sent) = flume::unbounded();
+        framed_terminal(&mut ws, "block:a", &sender, output.as_bytes());
+        let fonts = super::fonts::load("IBM Plex Mono", &[]);
+        let mut rt = Runtime::with_text(
+            ws,
+            super::view,
+            (1280., 800.),
+            Env::new(chrome.preset().palette.dark, 1.),
+            rune::text::TextSystem::new(fonts.files, fonts.families),
         );
-        m.frame = Some(f.clone());
-        f
-    };
-    assert!(
-        !ws.refresh_terminal(&key),
-        "an off-screen pane changes nothing the window draws"
-    );
-    assert!(
-        std::sync::Arc::ptr_eq(ws.terminals[&key].frame.as_ref().unwrap(), &frame),
-        "but it holds the new frame, ready for when its tab is shown"
-    );
-    std::fs::remove_file(&ws.settings_path).ok();
+        rt.set_srgb_blend(true);
+        let settle = |rt: &mut Runtime<Workspace>| {
+            for _ in 0..75 {
+                rt.frame(1. / 60.);
+            }
+        };
+        settle(&mut rt);
+        camera.snap(&mut rt, &format!("{}-main", id.replace('_', "-")));
+        if id == "s2-dark" {
+            rt.update(|s, tx| s.perform(Intent::Settings, tx));
+            settle(&mut rt);
+            click(&mut rt, "chrome-theme");
+            // A cross-polarity family makes both group headings visible in one capture.
+            rt.update(|s, _| {
+                s.panel.as_mut().unwrap().inputs[0] = rune::TextEdit::new("Catppuccin");
+                s.query_changed();
+            });
+            settle(&mut rt);
+            camera.snap(&mut rt, "theme-picker");
+        }
+    }
 }

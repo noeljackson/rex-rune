@@ -2,6 +2,7 @@
 """Record client.keymap via rex-probe against an isolated rev-11 server.
 
 Usage: python3 scripts/keymap-fixture.py [path/to/rex-probe]
+Without a path (or REX_PROBE), the probe is built from this checkout first (scripts/rex_probe.py).
 The reply is intentionally raw, including the temporary config path and instance ID.
 No default socket, saved sessions, or tailnet listener is used.
 """
@@ -12,9 +13,15 @@ import sys
 import tempfile
 import time
 
+# The shared helper beside this script, also under `python3 -P` or runpy.
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+import rex_probe
+
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/fixtures/keymap"
-PROBE = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "target/debug/rex-probe"
+PROBE = rex_probe.resolve(sys.argv[1] if len(sys.argv) > 1 else None)
 
 with tempfile.TemporaryDirectory(prefix="rex-keymap-") as directory:
     work = Path(directory)

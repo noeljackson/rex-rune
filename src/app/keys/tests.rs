@@ -91,21 +91,7 @@ fn shift_enter_keeps_shift_for_the_encoder() {
 }
 
 #[test]
-fn dead_key_waits_for_the_composed_text() {
-    let dead = KeyEvent {
-        key: Key::Dead(Some('~')),
-        mods: Mods::default(),
-    };
-    let first = payload(&dead, Some(C::Backquote), None, Action::Press).unwrap();
-    assert_eq!(
-        (
-            first["key"].as_str(),
-            first["text"].as_str(),
-            first["composing"].as_bool()
-        ),
-        (Some("backquote"), Some(""), Some(true))
-    );
-
+fn composed_space_keeps_the_accent_and_physical_position() {
     let completed = KeyEvent {
         key: Key::Text("~".into()),
         mods: Mods::default(),
@@ -170,6 +156,78 @@ fn text(t: &str) -> Key {
 }
 
 #[test]
+fn caps_remapped_to_escape_sends_escape_on_every_edge() {
+    for (mods, name) in [(NONE, ""), (CTRL, "ctrl"), (ALT, "alt"), (SHIFT, "shift")] {
+        for (action, edge) in [
+            (Action::Press, "press"),
+            (Action::Repeat, "repeat"),
+            (Action::Release, "release"),
+        ] {
+            let p = payload(&ev(Key::Escape, mods), Some(C::CapsLock), None, action).unwrap();
+            assert_eq!(fields(&p), ("escape", name, "", "", 0));
+            assert_eq!(p["action"], edge);
+        }
+    }
+}
+
+#[test]
+fn lock_keys_are_named_after_what_they_do_on_every_edge() {
+    // `caps:swapescape` puts Caps Lock on the Escape key: it must reach a kitty keyboard
+    // program as Caps Lock, never as Escape. A base character is never its codepoint.
+    for (key, physical, name) in [
+        (Key::CapsLock, Some(C::CapsLock), "caps_lock"),
+        (Key::CapsLock, Some(C::Escape), "caps_lock"),
+        (Key::CapsLock, None, "caps_lock"),
+        (Key::NumLock, Some(C::NumLock), "num_lock"),
+        (Key::NumLock, None, "num_lock"),
+    ] {
+        for base in [None, Some('a')] {
+            for (mods, held) in [(NONE, ""), (SHIFT, "shift"), (CTRL, "ctrl")] {
+                for (action, edge) in [
+                    (Action::Press, "press"),
+                    (Action::Repeat, "repeat"),
+                    (Action::Release, "release"),
+                ] {
+                    let p = payload(&ev(key.clone(), mods), physical, base, action).unwrap();
+                    assert_eq!(
+                        fields(&p),
+                        (name, held, "", "", 0),
+                        "{key:?} on {physical:?}"
+                    );
+                    assert_eq!(p["action"], edge);
+                    assert_eq!(p["composing"], false);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn named_keys_follow_the_layout_except_for_distinct_keypad_functions() {
+    for (key, physical, name, typed) in [
+        (Key::Backspace, C::CapsLock, "backspace", ""),
+        (Key::Tab, C::CapsLock, "tab", "\t"),
+        (Key::Enter, C::CapsLock, "enter", "\n"),
+        (Key::Delete, C::CapsLock, "delete", ""),
+        (Key::Left, C::Numpad4, "arrow_left", ""),
+        (Key::Up, C::CapsLock, "arrow_up", ""),
+        (Key::Down, C::CapsLock, "arrow_down", ""),
+        (Key::Right, C::CapsLock, "arrow_right", ""),
+        (Key::Home, C::CapsLock, "home", ""),
+        (Key::End, C::CapsLock, "end", ""),
+        (Key::PageUp, C::CapsLock, "page_up", ""),
+        (Key::PageDown, C::CapsLock, "page_down", ""),
+        (Key::Function(1), C::CapsLock, "f1", ""),
+        (Key::Enter, C::NumpadEnter, "numpad_enter", "\n"),
+        (Key::Backspace, C::NumpadBackspace, "numpad_backspace", ""),
+        (Key::Escape, C::NumpadEnter, "escape", ""),
+    ] {
+        let p = payload(&ev(key, NONE), Some(physical), None, Action::Press).unwrap();
+        assert_eq!(fields(&p), (name, "", "", typed, 0));
+    }
+}
+
+#[test]
 fn modified_keys_keep_their_modifiers_in_the_payload() {
     type Row<'a> = (
         &'a str,
@@ -179,6 +237,20 @@ fn modified_keys_keep_their_modifiers_in_the_payload() {
         (&'a str, &'a str, &'a str, &'a str, u64),
     );
     let rows: Vec<Row> = vec![
+        (
+            "layout A on physical Q",
+            ev(text("a"), NONE),
+            Some(C::KeyQ),
+            Some('a'),
+            ("key_q", "", "", "a", 97),
+        ),
+        (
+            "layout Ctrl+C on physical I",
+            ev(Key::Command('c'), CTRL),
+            Some(C::KeyI),
+            Some('c'),
+            ("key_i", "ctrl", "", "c", 99),
+        ),
         (
             "Tab",
             ev(Key::Tab, NONE),
@@ -394,21 +466,6 @@ fn modified_keys_keep_their_modifiers_in_the_payload() {
 
 #[test]
 fn shifted_dead_key_composition_consumes_shift_for_the_composed_text() {
-    let dead = payload(
-        &ev(Key::Dead(Some('¨')), NONE),
-        Some(C::BracketRight),
-        None,
-        Action::Press,
-    )
-    .unwrap();
-    assert_eq!(
-        (
-            fields(&dead).2,
-            fields(&dead).3,
-            dead["composing"].as_bool()
-        ),
-        ("", "", Some(true))
-    );
     let composed = payload(
         &ev(text("Ä"), SHIFT),
         Some(C::KeyA),
@@ -453,7 +510,19 @@ fn press_repeat_and_release_carry_the_same_identity() {
 /// The bytes Ghostty's encoder (the library the Rex server encodes `client.key` with) writes
 /// for a payload, in legacy mode or with Kitty flags `CSI > 3 u`.
 fn encode(p: &Value, kitty: bool) -> Vec<u8> {
-    use ghostty_vt::key::{self as g, Encoder, Event, KittyKeyFlags};
+    use ghostty_vt::key::KittyKeyFlags;
+    encode_with_flags(
+        p,
+        if kitty {
+            KittyKeyFlags::DISAMBIGUATE | KittyKeyFlags::REPORT_EVENTS
+        } else {
+            KittyKeyFlags::empty()
+        },
+    )
+}
+
+fn encode_with_flags(p: &Value, kitty_flags: ghostty_vt::key::KittyKeyFlags) -> Vec<u8> {
+    use ghostty_vt::key::{self as g, Encoder, Event};
     let key = match p["key"].as_str().unwrap() {
         "tab" => g::Key::Tab,
         "enter" => g::Key::Enter,
@@ -468,7 +537,24 @@ fn encode(p: &Value, kitty: bool) -> Vec<u8> {
         "backspace" => g::Key::Backspace,
         "delete" => g::Key::Delete,
         "key_a" => g::Key::A,
+        "digit_0" => g::Key::Digit0,
         "digit_1" => g::Key::Digit1,
+        "digit_2" => g::Key::Digit2,
+        "digit_3" => g::Key::Digit3,
+        "digit_6" => g::Key::Digit6,
+        "digit_8" => g::Key::Digit8,
+        "key_c" => g::Key::C,
+        "key_u" => g::Key::U,
+        "key_x" => g::Key::X,
+        "minus" => g::Key::Minus,
+        "period" => g::Key::Period,
+        "quote" => g::Key::Quote,
+        "backquote" => g::Key::Backquote,
+        "semicolon" => g::Key::Semicolon,
+        "bracket_left" => g::Key::BracketLeft,
+        "bracket_right" => g::Key::BracketRight,
+        "backslash" => g::Key::Backslash,
+        "slash" => g::Key::Slash,
         other => panic!("no Ghostty key for {other}"),
     };
     let mods = |field: &str| {
@@ -506,8 +592,8 @@ fn encode(p: &Value, kitty: bool) -> Vec<u8> {
         event.set_unshifted_codepoint(c);
     }
     let mut encoder = Encoder::new().unwrap();
-    if kitty {
-        encoder.set_kitty_flags(KittyKeyFlags::DISAMBIGUATE | KittyKeyFlags::REPORT_EVENTS);
+    if !kitty_flags.is_empty() {
+        encoder.set_kitty_flags(kitty_flags);
     }
     let mut out = Vec::new();
     encoder.encode_to_vec(&event, &mut out).unwrap();
@@ -818,4 +904,430 @@ fn a_composed_press_and_its_plain_release_may_differ_in_consumption_but_not_in_b
     consumed_release["consumed_mods"] = "shift".into();
     assert_eq!(encode(&release, true), b"\x1b[32;2:3u");
     assert_eq!(encode(&consumed_release, true), encode(&release, true));
+}
+
+/// (label, event, physical key, base, expected text, legacy bytes, Kitty bytes), each pressed.
+/// Colemak-DH (angle mod) puts C on QWERTY's X and L on QWERTY's U.
+type ControlRow<'a> = (
+    &'a str,
+    KeyEvent,
+    C,
+    Option<char>,
+    &'a str,
+    &'a [u8],
+    &'a [u8],
+);
+
+fn control_rows() -> Vec<ControlRow<'static>> {
+    let ctrl_shift = with(CTRL, SHIFT);
+    let ctrl_alt = with(CTRL, ALT);
+    vec![
+        (
+            "Colemak-DH Ctrl+C",
+            ev(Key::Command('c'), CTRL),
+            C::KeyX,
+            Some('c'),
+            "c",
+            b"\x03",
+            b"\x1b[99;5u",
+        ),
+        (
+            "Colemak-DH Ctrl+L",
+            ev(Key::Command('l'), CTRL),
+            C::KeyU,
+            Some('l'),
+            "l",
+            b"\x0c",
+            b"\x1b[108;5u",
+        ),
+        (
+            "Colemak-DH Ctrl+Alt+C",
+            ev(Key::Command('c'), ctrl_alt),
+            C::KeyX,
+            Some('c'),
+            "c",
+            b"\x1b\x03",
+            b"\x1b[99;7u",
+        ),
+        (
+            "Colemak-DH Ctrl+Shift+C",
+            ev(Key::Command('c'), ctrl_shift),
+            C::KeyX,
+            Some('c'),
+            "C",
+            b"\x1b[99;6u",
+            b"\x1b[99;6u",
+        ),
+        (
+            "Colemak-DH Ctrl+Shift+Alt+C",
+            ev(Key::Command('c'), with(ctrl_shift, ALT)),
+            C::KeyX,
+            Some('c'),
+            "C",
+            b"\x1b[99;8u",
+            b"\x1b[99;8u",
+        ),
+        (
+            "macOS-shaped Ctrl+Shift+C (Text, Shift's case)",
+            ev(
+                text("C"),
+                Mods {
+                    cmd: false,
+                    ..ctrl_shift
+                },
+            ),
+            C::KeyX,
+            Some('c'),
+            "C",
+            b"\x1b[99;6u",
+            b"\x1b[99;6u",
+        ),
+        (
+            "QWERTY Ctrl+C",
+            ev(Key::Command('c'), CTRL),
+            C::KeyC,
+            Some('c'),
+            "c",
+            b"\x03",
+            b"\x1b[99;5u",
+        ),
+        (
+            "Ctrl+Shift+- (Bash undo)",
+            ev(Key::Command('_'), ctrl_shift),
+            C::Minus,
+            Some('-'),
+            "_",
+            b"\x1f",
+            b"\x1b[45;6u",
+        ),
+        (
+            "Ctrl+Shift+1",
+            ev(Key::Command('!'), ctrl_shift),
+            C::Digit1,
+            Some('1'),
+            "!",
+            b"\x1b[33;5u",
+            b"\x1b[49;6u",
+        ),
+        (
+            "Ctrl+Shift+2",
+            ev(Key::Command('@'), ctrl_shift),
+            C::Digit2,
+            Some('2'),
+            "@",
+            b"\x1b[64;5u",
+            b"\x1b[50;6u",
+        ),
+        (
+            "Ctrl+2",
+            ev(Key::Command('2'), CTRL),
+            C::Digit2,
+            Some('2'),
+            "2",
+            b"\x00",
+            b"\x1b[50;5u",
+        ),
+        (
+            "Ctrl+]",
+            ev(Key::Command(']'), CTRL),
+            C::BracketRight,
+            Some(']'),
+            "]",
+            b"\x1d",
+            b"\x1b[93;5u",
+        ),
+        (
+            "Ctrl+\\",
+            ev(Key::Command('\\'), CTRL),
+            C::Backslash,
+            Some('\\'),
+            "\\",
+            b"\x1c",
+            b"\x1b[92;5u",
+        ),
+        (
+            "Ctrl+/",
+            ev(Key::Command('/'), CTRL),
+            C::Slash,
+            Some('/'),
+            "/",
+            b"\x1f",
+            b"\x1b[47;5u",
+        ),
+        // Space is not a graphic character: no text, as before.
+        (
+            "Ctrl+Space",
+            ev(text(" "), CTRL),
+            C::Space,
+            Some(' '),
+            "",
+            b"\x00",
+            b"\x1b[32;5u",
+        ),
+        // Rune names a non-ASCII chord after the US key in its place; that is not what the
+        // layout types, so the physical key decides, as before.
+        (
+            "Russian Ctrl+С",
+            ev(Key::Command('c'), CTRL),
+            C::KeyC,
+            Some('с'),
+            "",
+            b"\x03",
+            b"\x1b[1089;5u",
+        ),
+        (
+            "macOS-shaped Russian Ctrl+С",
+            ev(text("с"), Mods { cmd: false, ..CTRL }),
+            C::KeyC,
+            Some('с'),
+            "",
+            b"\x03",
+            b"\x1b[1089;5u",
+        ),
+        (
+            "German Ctrl+Ö",
+            ev(Key::Command(';'), CTRL),
+            C::Semicolon,
+            Some('ö'),
+            "",
+            b"",
+            b"\x1b[246;5u",
+        ),
+        // German Shift+3 types `§`, which Rune also replaces with the US `3`: `3` would
+        // encode Escape.
+        (
+            "German Ctrl+Shift+3",
+            ev(Key::Command('3'), ctrl_shift),
+            C::Digit3,
+            Some('3'),
+            "",
+            b"",
+            b"\x1b[51;6u",
+        ),
+        // European shifted non-ASCII punctuation whose base is ASCII punctuation different
+        // from the US key at `physical`: Rune's US stand-in (`\\`, `]`, `` ` ``) must be
+        // rejected so it never emits SIGQUIT (`0x1c`), Ctrl+] (`0x1d`), or a fake backtick.
+        (
+            "French AZERTY Ctrl+Shift+* (Backslash, Shift='µ' -> US '\\\\')",
+            ev(Key::Command('\\'), ctrl_shift),
+            C::Backslash,
+            Some('*'),
+            "",
+            b"",
+            b"\x1b[42;6u",
+        ),
+        (
+            "Swiss Ctrl+Shift+$ (Backslash, Shift='£' -> US '\\\\')",
+            ev(Key::Command('\\'), ctrl_shift),
+            C::Backslash,
+            Some('$'),
+            "",
+            b"",
+            b"\x1b[36;6u",
+        ),
+        (
+            "French AZERTY Ctrl+Shift+$ (BracketRight, Shift='£' -> US ']')",
+            ev(Key::Command(']'), ctrl_shift),
+            C::BracketRight,
+            Some('$'),
+            "",
+            b"",
+            b"\x1b[36;6u",
+        ),
+        (
+            "German nodeadkeys Ctrl+Shift+^ (Backquote, Shift='°' -> US '`')",
+            ev(Key::Command('`'), ctrl_shift),
+            C::Backquote,
+            Some('^'),
+            "",
+            b"",
+            b"\x1b[94;6u",
+        ),
+        // Turkish Caps Lock Ctrl+İ (Quote, base='i', Rune remaps 'İ' to '\'').
+        (
+            "Turkish Caps Lock Ctrl+İ",
+            ev(Key::Command('\''), CTRL),
+            C::Quote,
+            Some('i'),
+            "",
+            b"",
+            b"\x1b[105;5u",
+        ),
+        // French AZERTY Ctrl+0 (Digit0, base='à', Rune remaps 'à' to '0'): text stays empty
+        // and Ghostty's legacy encoder emits the digit from physical Digit0, as before.
+        (
+            "French AZERTY Ctrl+0",
+            ev(Key::Command('0'), CTRL),
+            C::Digit0,
+            Some('à'),
+            "",
+            b"0",
+            b"\x1b[224;5u",
+        ),
+        // QWERTY punctuation and digit Control chords matching Ghostty's legacy/fixterms table.
+        (
+            "Ctrl+[",
+            ev(Key::Command('['), CTRL),
+            C::BracketLeft,
+            Some('['),
+            "[",
+            b"\x1b[91;5u",
+            b"\x1b[91;5u",
+        ),
+        (
+            "Ctrl+.",
+            ev(Key::Command('.'), CTRL),
+            C::Period,
+            Some('.'),
+            ".",
+            b"\x1b[46;5u",
+            b"\x1b[46;5u",
+        ),
+        (
+            "Ctrl+6",
+            ev(Key::Command('6'), CTRL),
+            C::Digit6,
+            Some('6'),
+            "6",
+            b"\x1e",
+            b"\x1b[54;5u",
+        ),
+        (
+            "Ctrl+Shift+6",
+            ev(Key::Command('^'), ctrl_shift),
+            C::Digit6,
+            Some('6'),
+            "^",
+            b"\x1e",
+            b"\x1b[54;6u",
+        ),
+        (
+            "Ctrl+8",
+            ev(Key::Command('8'), CTRL),
+            C::Digit8,
+            Some('8'),
+            "8",
+            b"\x7f",
+            b"\x1b[56;5u",
+        ),
+        // macOS Text preserves the layout's actual case (e.g. Caps Lock + Shift typing 'c').
+        (
+            "macOS-shaped Caps+Shift Ctrl+c keeps Text case",
+            ev(
+                text("c"),
+                Mods {
+                    cmd: false,
+                    ..ctrl_shift
+                },
+            ),
+            C::KeyX,
+            Some('c'),
+            "c",
+            b"\x03",
+            b"\x1b[99;6u",
+        ),
+    ]
+}
+
+#[test]
+fn kitty_alternate_reporting_receives_shifted_control_layout_character() {
+    use ghostty_vt::key::KittyKeyFlags;
+    let flags = KittyKeyFlags::DISAMBIGUATE
+        | KittyKeyFlags::REPORT_EVENTS
+        | KittyKeyFlags::REPORT_ALTERNATES;
+    let ctrl_shift = with(CTRL, SHIFT);
+    let show = |b: &[u8]| String::from_utf8_lossy(b).escape_debug().to_string();
+    for (label, event, code, base, expected) in [
+        (
+            "Colemak-DH Ctrl+Shift+C",
+            ev(Key::Command('c'), ctrl_shift),
+            C::KeyX,
+            Some('c'),
+            &b"\x1b[99:67:120;6u"[..],
+        ),
+        (
+            "Ctrl+Shift+-",
+            ev(Key::Command('_'), ctrl_shift),
+            C::Minus,
+            Some('-'),
+            b"\x1b[45:95;6u",
+        ),
+        (
+            "Ctrl+Shift+1",
+            ev(Key::Command('!'), ctrl_shift),
+            C::Digit1,
+            Some('1'),
+            b"\x1b[49:33;6u",
+        ),
+    ] {
+        let press = payload(&event, Some(code), base, Action::Press).unwrap();
+        assert_eq!(
+            show(&encode_with_flags(&press, flags)),
+            show(expected),
+            "{label} (Kitty REPORT_ALTERNATES)"
+        );
+    }
+}
+
+#[test]
+fn windows_altgr_text_bypasses_control_text() {
+    // Windows delivers AltGr characters as Key::Text with ctrl+cmd+alt; text() keeps them.
+    let event = ev(text("@"), with(CTRL, ALT));
+    let press = payload(&event, Some(C::Digit2), Some('2'), Action::Press).unwrap();
+    assert_eq!(press["text"], "@");
+}
+
+#[test]
+fn control_chords_send_the_layout_character_and_keep_shift() {
+    use Action::{Press, Release, Repeat};
+    let show = |b: &[u8]| String::from_utf8_lossy(b).escape_debug().to_string();
+    for (label, event, code, base, typed, legacy, kitty) in control_rows() {
+        let [press, repeat, release] = [Press, Repeat, Release]
+            .map(|action| payload(&event, Some(code), base, action).unwrap());
+        assert_eq!(press["text"], typed, "{label}");
+        assert_eq!(repeat["text"], typed, "{label} repeat");
+        assert_eq!(release["text"], "", "{label} release types nothing");
+        for p in [&press, &repeat, &release] {
+            assert_eq!(
+                p["consumed_mods"], "",
+                "{label} keeps Shift for the encoder"
+            );
+            assert_eq!(p["key"], code_name(code), "{label} keeps its physical key");
+        }
+        assert_eq!(
+            show(&encode(&press, false)),
+            show(legacy),
+            "{label} (legacy)"
+        );
+        assert_eq!(show(&encode(&press, true)), show(kitty), "{label} (Kitty)");
+    }
+}
+
+#[test]
+fn only_physical_control_chords_get_layout_text() {
+    for (label, event, code, base) in [
+        (
+            "logical Ctrl+C",
+            ev(Key::Command('c'), CTRL),
+            None,
+            Some('c'),
+        ),
+        (
+            "Super+C",
+            ev(text("c"), Mods { logo: true, ..NONE }),
+            Some(C::KeyX),
+            Some('c'),
+        ),
+        (
+            "Ctrl+Super+C",
+            ev(Key::Command('c'), Mods { logo: true, ..CTRL }),
+            Some(C::KeyX),
+            Some('c'),
+        ),
+        ("no base", ev(Key::Command('c'), CTRL), Some(C::KeyX), None),
+        ("Ctrl+Enter", ev(Key::Enter, CTRL), Some(C::Enter), None),
+    ] {
+        let p = payload(&event, code, base, Action::Press).unwrap();
+        assert_eq!(p["text"], "", "{label}");
+    }
 }

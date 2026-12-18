@@ -7,9 +7,8 @@ use super::{
     widgets::{Pill, app_logo},
     workspace::Workspace,
 };
-use rex_linux::{connection::HostModel, format_version, settings::Host};
+use rex_rune::{connection::HostModel, format_version, settings::Host};
 use rune::{Align, El, col, row, text};
-use std::time::Instant;
 
 pub const REPOSITORY: &str = "https://github.com/shuv1337/rex-rune";
 /// Opens Settings → About.
@@ -39,12 +38,15 @@ struct Server<'a> {
 
 impl<'a> Server<'a> {
     fn of(host: &'a HostModel) -> Option<Self> {
-        (host.connected && host.protocol.api_revision != 0).then(|| Self {
-            version: host.server_info.rex_version(),
-            settled: host.server_info.build.settled(),
-            api: host.protocol.api_revision,
-            range: host.server_info.api_revisions,
-        })
+        host.connected
+            .then_some(host.protocol.api_revision)
+            .flatten()
+            .map(|api| Self {
+                version: host.server_info.rex_version(),
+                settled: host.server_info.build.settled(),
+                api,
+                range: host.server_info.api_revisions,
+            })
     }
 
     fn version(&self) -> &str {
@@ -71,7 +73,7 @@ fn format_info(
     server: Option<&Server>,
 ) -> String {
     let mut info = format!(
-        "Rex Linux {}\nCommit: {commit}\nBuild date: {date}\nBuild channel: {channel}\nOS: {os}\n",
+        "Rex Rune {}\nCommit: {commit}\nBuild date: {date}\nBuild channel: {channel}\nOS: {os}\n",
         format_version(version)
     );
     if let Some(server) = server {
@@ -90,7 +92,7 @@ pub fn version_info(s: &Workspace) -> String {
         VERSION,
         COMMIT,
         BUILD_DATE,
-        rex_linux::BUILD_CHANNEL,
+        rex_rune::BUILD_CHANNEL,
         &format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH),
         Server::of(s.model()).as_ref(),
     )
@@ -109,11 +111,16 @@ fn kind(endpoint: &str) -> &'static str {
 
 /// A host's connection state in a fixed word. Its status text is never copied: a failure
 /// there can quote the address it failed to reach.
-fn state(host: &HostModel) -> &'static str {
+pub(super) fn state(host: &HostModel) -> &'static str {
     if host.connected {
         "connected"
-    } else if host.ssh_server_missing {
-        "no server found over SSH"
+    } else if let Some(problem) = &host.ssh_problem {
+        match problem {
+            rex_rune::ssh::Problem::UnknownKey => "host key not trusted",
+            rex_rune::ssh::Problem::ChangedKey => "host key changed",
+            rex_rune::ssh::Problem::NoServer(_) => "no server found over SSH",
+            rex_rune::ssh::Problem::AuthFailed => "SSH authentication failed",
+        }
     } else if host.status.starts_with("Connecting") {
         "connecting"
     } else if host.status.starts_with("Reconnecting") {
@@ -200,23 +207,26 @@ pub fn debug_info(s: &Workspace) -> String {
     ));
     info.push_str(&format!(
         "Display server: {}\n",
-        display_server(
+        // A platform with one window system says so; Linux has two to tell apart.
+        super::platform::chrome::WINDOW_SYSTEM.unwrap_or_else(|| display_server(
             env("XDG_SESSION_TYPE").as_deref(),
             env("WAYLAND_DISPLAY").is_some(),
             env("DISPLAY").is_some(),
-        )
+        ))
     ));
     if let Some(desktop) = env("XDG_CURRENT_DESKTOP") {
         info.push_str(&format!("Desktop: {desktop}\n"));
     }
     info.push_str(&format!(
         "Interface: {}, {}% zoom\n",
-        s.settings.chrome_theme.name(),
+        s.chrome.active_theme(&s.settings).name,
         (s.settings.ui_scale * 100.).round()
     ));
-    let (family, fallbacks) = s.options.fonts(&s.settings);
+    // What terminals are asked to draw in now: a font chosen in Settings ends this
+    // launch's `--font`, and a change to the fallback list its `--font-fallback`.
+    let (family, fallbacks) = (&s.fonts.requested, s.fallbacks_in_use());
     info.push_str(&format!(
-        "Terminal font: {family} {} px, {}\n",
+        "Terminal font: {family} {} pt, {}\n",
         s.settings.font_size,
         match fallbacks.len() {
             0 => "no fallbacks".to_owned(),
@@ -233,54 +243,43 @@ pub fn debug_info(s: &Workspace) -> String {
             &host.model,
         ));
     }
-    // Why the window has or hasn't been drawing. A window whose screen stops changing while
-    // everything above reads healthy leaves the reason in these counts.
+    // Why the window has or hasn't been drawing, and what each pane's data worker has done. A
+    // window whose screen stops changing while everything above reads healthy leaves the
+    // reason in these counts.
     info.push('\n');
     info.push_str(&s.handle.frame_notes().report());
-    info.push_str(&format!("\n  stalls noticed while on screen: {}", s.stalls));
     info.push('\n');
     info.push_str(&panes_section(s));
     info
 }
 
-/// One line per pane this window holds: what its data worker has done, and how old the frame
-/// on screen is. The window counts above say whether a frame reached the screen; these say
-/// whether a frame was still being made. A pane's block id is cut to its first eight hex
-/// digits: enough to match it against a capture, and no more of it than that.
+/// One line per pane this window holds: what its data worker has done. The window counts
+/// above say whether a frame reached the screen; these say whether frames were still being
+/// made. Panes are numbered by host and then in an order of their own: no session or block id
+/// goes into a report.
 fn panes_section(s: &Workspace) -> String {
     let mut out = String::from("Panes:");
-    let now = Instant::now();
     let mut lines: Vec<(u64, String, String)> = Vec::new();
     for ((host, block), term) in &s.terminals {
-        let (status, connected, notes, revision) = {
+        // The status text can carry an error naming the endpoint, so it stays out.
+        let (connected, notes, revision) = {
             let model = term.connection.model.lock().expect("terminal model");
-            (
-                model.status.clone(),
-                model.connected,
-                model.notes,
-                model.revision,
-            )
+            (model.connected, model.notes, model.revision)
         };
-        let age = term
-            .frame_at
-            .map(|at| format!("{} ms ago", (now - at).as_millis()))
-            .unwrap_or_else(|| "none yet".into());
-        let short = block
-            .strip_prefix("block:")
-            .unwrap_or(block)
-            .get(..8)
-            .unwrap_or("");
+        let host_number = s
+            .hosts
+            .iter()
+            .position(|h| h.id == *host)
+            .map_or(0, |i| i as u64 + 1);
         lines.push((
-            host.0,
-            short.to_owned(),
+            host_number,
+            block.clone(),
             format!(
-                "{age}, worker says {connected} ({status}), {rev} changes, {messages} messages, {bytes} bytes, {frames} frames built, {held} held ticks, {reconnects} reconnects, {echo} resumed for a missing echo, {quiet} resumed after silence",
+                "worker says {connected}, {revision} changes, {messages} messages, {bytes} bytes, {frames} frames built, {reconnects} reconnects, {echo} resumed for a missing echo, {quiet} resumed after an unanswered ping",
                 connected = if connected { "live" } else { "not live" },
-                rev = revision,
                 messages = notes.messages,
                 bytes = notes.bytes,
                 frames = notes.frames,
-                held = notes.held_ticks,
                 reconnects = notes.reconnects,
                 echo = notes.echo_resyncs,
                 quiet = notes.quiet_resyncs,
@@ -288,8 +287,8 @@ fn panes_section(s: &Workspace) -> String {
         ));
     }
     lines.sort();
-    for (host, block, line) in lines {
-        out.push_str(&format!("\n  host id {host} pane {block}: {line}"));
+    for (n, (host, _, line)) in lines.into_iter().enumerate() {
+        out.push_str(&format!("\n  host {host} pane {}: {line}", n + 1));
     }
     if s.terminals.is_empty() {
         out.push_str("\n  (none)");
@@ -315,7 +314,7 @@ fn header(s: &Workspace) -> El {
     let line = |words: String| {
         text(words)
             .font(ui(12.))
-            .color(rgb(muted()))
+            .color(rgb(muted_on_card_inset()))
             .align(Align::Center)
             .selectable(true)
     };
@@ -346,14 +345,14 @@ fn header(s: &Workspace) -> El {
         .w_full()
         .items_center()
         .pt(4.)
-        .gap(12.)
+        .gap(10.)
         .child(app_logo(s, 64.).key("about-icon"))
         .child(
             col()
                 .items_center()
                 .gap(5.)
                 .child(
-                    text("Rex Linux")
+                    text("Rex Rune")
                         .role("heading")
                         .font(medium(15.))
                         .color(rgb(ink())),
@@ -380,7 +379,7 @@ fn header(s: &Workspace) -> El {
         .child(
             text("For bug reports. Neither copy has host names, addresses or credentials.")
                 .font(ui(11.5))
-                .color(rgb(muted()))
+                .color(rgb(muted_on_card_inset()))
                 .align(Align::Center)
                 .wrap(),
         )
@@ -422,6 +421,15 @@ pub fn section(s: &Workspace) -> El {
             .key("about-server"),
         );
     }
+    // Finish the metadata section before building Project rows so Settings search
+    // associates each row with the section it is actually drawn under.
+    build.push(settings_kit::fact_inline_keyed(
+        "Settings file",
+        s.settings_path.display().to_string(),
+        None,
+        "about-settings-path",
+    ));
+    let build = settings_kit::section("", [card(build)]);
     let links = [
         (
             "about-repository",
@@ -463,15 +471,16 @@ pub fn section(s: &Workspace) -> El {
     });
     page([
         header(s),
-        settings_kit::section("", [card(build)]),
+        build,
         settings_kit::section("Project", [card(links)]),
     ])
+    .gap(16.)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rex_linux::connection::server_info::{Answer, Build, ServerInfo};
+    use rex_rune::connection::server_info::{Answer, Build, ServerInfo};
 
     fn server<'a>(version: Option<&'a str>, range: Option<(u32, u32)>) -> Server<'a> {
         Server {
@@ -493,7 +502,7 @@ mod tests {
                 "linux (x86_64)",
                 Some(&server(Some("0.1.0-preview.15"), Some((10, 13))))
             ),
-            "Rex Linux 0.5.0\nCommit: abc1234\nBuild date: 2026-11-10 PST\nBuild channel: official\nOS: linux (x86_64)\nRex Server: 0.1.0-preview.15\nServer API revision: 12 (server supports 10–13)\n"
+            "Rex Rune 0.5.0\nCommit: abc1234\nBuild date: 2026-11-10 PST\nBuild channel: official\nOS: linux (x86_64)\nRex Server: 0.1.0-preview.15\nServer API revision: 12 (server supports 10–13)\n"
         );
     }
 
@@ -508,7 +517,7 @@ mod tests {
                 "linux",
                 Some(&server(None, None))
             ),
-            "Rex Linux 0.5.0\nCommit: a\nBuild date: b\nBuild channel: source\nOS: linux\nRex Server: Not reported\nServer API revision: 12\n"
+            "Rex Rune 0.5.0\nCommit: a\nBuild date: b\nBuild channel: source\nOS: linux\nRex Server: Not reported\nServer API revision: 12\n"
         );
     }
 
@@ -516,12 +525,12 @@ mod tests {
     fn source_archive_and_offline_report_are_honest() {
         assert_eq!(
             format_info("0.5.0", "unknown", "unknown", "source", "linux", None),
-            "Rex Linux 0.5.0\nCommit: unknown\nBuild date: unknown\nBuild channel: source\nOS: linux\n"
+            "Rex Rune 0.5.0\nCommit: unknown\nBuild date: unknown\nBuild channel: source\nOS: linux\n"
         );
         // Plain cargo builds default to source; release CI supplies its own marker.
         assert_eq!(
-            rex_linux::BUILD_CHANNEL,
-            option_env!("REX_LINUX_CHANNEL").unwrap_or("source")
+            rex_rune::BUILD_CHANNEL,
+            option_env!("REX_RUNE_CHANNEL").unwrap_or("source")
         );
         assert_eq!(
             release_url(),
@@ -534,7 +543,7 @@ mod tests {
         assert_eq!(format_version("0.6.0"), "0.6.0");
         assert_eq!(format_version("v0.6.0"), "0.6.0");
         assert_eq!(format_version(" V1.2.3-rc.1 "), "1.2.3-rc.1");
-        assert!(format_info("v0.6.0", "a", "b", "c", "d", None).starts_with("Rex Linux 0.6.0\n"));
+        assert!(format_info("v0.6.0", "a", "b", "c", "d", None).starts_with("Rex Rune 0.6.0\n"));
     }
 
     #[test]
@@ -543,9 +552,10 @@ mod tests {
             label: "buildbox".into(),
             endpoint: endpoint.into(),
             remote_control: false,
-            workspace_control: false,
+            prompts: true,
             collapsed: false,
             shell: None,
+            shared: None,
         };
         let mut host = HostModel {
             connected: true,
@@ -554,7 +564,7 @@ mod tests {
             connection_epoch: 1,
             ..HostModel::default()
         };
-        host.protocol.api_revision = 13;
+        host.protocol.api_revision = Some(13);
         host.server_info = ServerInfo {
             api_revisions: Some((10, 13)),
             build: Answer::Reported(Build {
@@ -598,7 +608,7 @@ mod tests {
             host.status = status.into();
             assert_eq!(state(&host), word);
         }
-        host.ssh_server_missing = true;
+        host.ssh_problem = Some(crate::app::tests::ssh_facts("Linux", 1000, true));
         assert_eq!(state(&host), "no server found over SSH");
         assert_eq!(kind("buildbox:7297"), "other endpoint");
         assert_eq!(kind("http://127.0.0.1:7297"), "HTTP");

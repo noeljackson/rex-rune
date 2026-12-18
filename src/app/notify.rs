@@ -1,18 +1,25 @@
-//! Desktop notifications through the freedesktop notification service, on a worker thread
-//! so D-Bus never blocks the UI. Clicking one raises the window (with the activation token
-//! the server sends just before the click, so Wayland lets it take focus) and shows its tab.
+//! Desktop notifications on a worker thread, so asking the desktop never blocks the UI.
+//! Each platform's service lives in `platform::notify`; the decisions about replacing,
+//! closing and clicking are the same everywhere. Clicking one raises the window (with the
+//! activation token some desktops send just before the click, so Wayland lets it take
+//! focus) and shows its tab.
+use super::platform::notify::Desktop;
 use super::workspace::{HostId, Workspace};
-use futures_util::StreamExt;
+use rex_rune::notify_coord::{Coordinator, Doorbell};
 use rune::AppHandle;
-use std::collections::{HashMap, VecDeque};
-use zbus::{Connection, Proxy, Variant};
+use std::collections::HashMap;
 
-const DEST: &str = "org.freedesktop.Notifications";
-const PATH: &str = "/org/freedesktop/Notifications";
-/// Clicks are remembered for this many recent notifications.
-const REMEMBERED: usize = 64;
+#[cfg(test)]
+#[path = "notify/tests.rs"]
+mod decision_tests;
+mod worker;
+use worker::Ledger;
+#[cfg(test)]
+pub use worker::Outbox;
+pub(crate) use worker::{Backend, Event, Session};
+pub use worker::{Command, Health, Service, TestResult};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NoteTarget {
     pub host: HostId,
     pub session: String,
@@ -21,19 +28,39 @@ pub struct NoteTarget {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Note {
-    /// Program messages name their pane, so minimizing it does not hide its notifications.
-    pub source_block: Option<String>,
+    /// Names the exact tab/block claim, independent of the desktop's reusable id.
+    pub note_gen: Option<u64>,
     pub summary: String,
     pub body: String,
-    pub target: NoteTarget,
+    pub target: Option<NoteTarget>,
+    pub kind: Kind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Activity(rex_rune::connection::activity::ProgramState),
+    Program,
+    Test,
+}
+
+impl Note {
+    fn test() -> Self {
+        Self {
+            note_gen: None,
+            summary: "Rex test notification".into(),
+            body: "Desktop notifications can reach this desktop.".into(),
+            target: None,
+            kind: Kind::Test,
+        }
+    }
 }
 
 pub struct Notifier {
-    notes: flume::Sender<Note>,
+    notes: flume::Sender<Command>,
 }
 
 impl Notifier {
-    pub fn spawn(handle: AppHandle<Workspace>) -> Self {
+    pub fn spawn(handle: AppHandle<Workspace>, coord: Coordinator) -> Self {
         let (notes, receiver) = flume::unbounded();
         let _ = std::thread::Builder::new()
             .name("rex-notifications".into())
@@ -44,75 +71,152 @@ impl Notifier {
                 else {
                     return;
                 };
-                if let Err(error) = runtime.block_on(run(receiver, handle)) {
-                    eprintln!("rex-linux: desktop notifications unavailable: {error}");
-                }
+                runtime.block_on(run(receiver, handle, coord));
             });
         Self { notes }
     }
 
-    pub fn send(&self, note: Note) {
-        let _ = self.notes.send(note);
+    pub fn send(&self, command: Command) -> bool {
+        self.notes.send(command).is_ok()
     }
 }
 
-async fn run(notes: flume::Receiver<Note>, handle: AppHandle<Workspace>) -> zbus::Result<()> {
-    let conn = Connection::session().await?;
-    let proxy = Proxy::new(&conn, DEST, PATH, DEST).await?;
-    // One stream keeps ActivationToken ahead of the ActionInvoked it belongs to.
-    let mut signals = proxy.receive_all_signals().await?;
-    let mut targets: HashMap<u32, NoteTarget> = HashMap::new();
-    let mut order: VecDeque<u32> = VecDeque::new();
-    let mut tokens: HashMap<u32, String> = HashMap::new();
+impl Workspace {
+    pub fn notification_command(&mut self, command: Command) {
+        #[cfg(test)]
+        {
+            if cfg!(test) {
+                self.notification_outbox.ledger.coord = self.notify_coord.clone();
+                self.notification_health = self.notification_outbox.execute(command);
+                return;
+            }
+        }
+        {
+            if matches!(command, Command::Test) {
+                self.notification_health.test = TestResult::Sending;
+            }
+            let handle = self.handle.clone();
+            if !self
+                .notifier
+                .get_or_insert_with(|| Notifier::spawn(handle, self.notify_coord.clone()))
+                .send(command)
+            {
+                self.notifier = None;
+                self.notification_health.service =
+                    Service::Unreachable("Notification worker stopped".into());
+                if self.notification_health.test == TestResult::Sending {
+                    self.notification_health.test =
+                        TestResult::Failed("Notification worker stopped".into());
+                }
+            }
+        }
+    }
+
+    /// The tab is on screen, or its notification was clicked. Asked once for the notes sent
+    /// since it was last seen, never on every update: a daemon that does not answer costs
+    /// one bounded attempt, and a close that failed is not tried again.
+    pub fn close_tab_notification(&mut self, target: NoteTarget) {
+        if self.notified_tabs.remove(&target) {
+            self.close_notifications(target);
+        }
+    }
+
+    /// Close what this client sent about `target`, whether or not it was a tab's.
+    pub fn close_notifications(&mut self, target: NoteTarget) {
+        self.notified_tabs.remove(&target);
+        // Merely viewing tabs must not start a desktop worker or ask the desktop anything.
+        if self.notifier.is_some() || cfg!(test) {
+            self.notification_command(Command::Seen(target));
+        }
+    }
+
+    /// The worker's news. A check or a note that finishes while a test is still on its way
+    /// leaves "Sending test…" showing.
+    pub(super) fn notification_health_posted(&mut self, health: Health, answers_test: bool) {
+        let sending = !answers_test && self.notification_health.test == TestResult::Sending;
+        self.notification_health = health;
+        if sending {
+            self.notification_health.test = TestResult::Sending;
+        }
+    }
+}
+
+/// The window and its notification worker are already gone after a failed re-exec.
+/// Post one critical notification before exiting (also for desktop launches), through the
+/// platform's service where it has one.
+pub fn notify_restart_failure(message: &str) -> anyhow::Result<()> {
+    super::platform::notify::restart_failure(message)
+}
+
+async fn wait_for_dismissal(bell: Option<&Doorbell>, retry: Option<tokio::time::Instant>) {
+    if let Some(deadline) = retry {
+        tokio::time::sleep_until(deadline).await;
+    } else if let Some(bell) = bell {
+        bell.recv().await;
+    } else {
+        // A long runtime path can exceed the Unix socket path limit.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
+/// The worker: run commands, and follow what the desktop does with the notes it was given.
+/// A lost service reports one health update and waits for a later command to reconnect.
+async fn run(notes: flume::Receiver<Command>, handle: AppHandle<Workspace>, coord: Coordinator) {
+    let mut desktop = Desktop::new();
+    let mut ledger = Ledger::new(coord);
+    let mut bell: Option<Doorbell> = None;
+    // Activation tokens for live notifications, where the desktop sends them.
+    let mut tokens = HashMap::new();
+    // Wake the UI only for news.
+    let mut shown = ledger.health.clone();
     loop {
+        let identity = desktop.identity();
+        let retry = ledger.retry_at;
+        let mut test = false;
         tokio::select! {
-            note = notes.recv_async() => {
-                let Ok(note) = note else { return Ok(()) };
-                let hints = HashMap::from([("desktop-entry", Variant::from("dev.shuv.rex-linux"))]);
-                let id: u32 = proxy
-                    .call(
-                        "Notify",
-                        &("Rex", 0u32, "dev.shuv.rex-linux", &note.summary, &note.body,
-                          vec!["default", "Show"], hints, -1i32),
-                    )
-                    .await?;
-                targets.insert(id, note.target);
-                order.push_back(id);
-                while order.len() > REMEMBERED {
-                    if let Some(old) = order.pop_front() {
-                        targets.remove(&old);
-                        tokens.remove(&old);
+            command = notes.recv_async() => {
+                let Ok(command) = command else { return };
+                // A test always answers: the UI is showing "Sending test…".
+                test = matches!(command, Command::Test);
+                if bell.is_none() && matches!(&command, Command::Send(n) if n.note_gen.is_some()) {
+                    bell = ledger.coord.listen();
+                }
+                ledger.execute(command, &mut desktop).await;
+            }
+            _ = wait_for_dismissal(bell.as_ref(), retry), if ledger.coordinated() => {
+                ledger.dismiss(&mut desktop, &[]).await;
+            }
+            event = desktop.event() => match event {
+                Event::ActivationToken(id, token) => {
+                    if ledger.target(id).is_some() {
+                        tokens.insert(id, token);
                     }
                 }
-            }
-            signal = signals.next() => {
-                let Some(signal) = signal else { return Ok(()) };
-                let header = signal.header();
-                match header.member().map(|m| m.as_str()) {
-                    Some("ActivationToken") => {
-                        if let Ok((id, token)) = signal.body().deserialize::<(u32, String)>()
-                            && targets.contains_key(&id)
-                        {
-                            tokens.insert(id, token);
-                        }
+                Event::Click(id) => {
+                    if let Some(target) = ledger.click(id) {
+                        let token = tokens.remove(&id);
+                        // Keep the id until Seen closes it (or the desktop reports a close).
+                        handle.update(move |s, tx| s.open_note(target, token, tx));
                     }
-                    Some("ActionInvoked") => {
-                        if let Ok((id, _action)) = signal.body().deserialize::<(u32, String)>()
-                            && let Some(target) = targets.remove(&id)
-                        {
-                            let token = tokens.remove(&id);
-                            handle.update(move |s, tx| s.open_note(target, token, tx));
-                        }
-                    }
-                    Some("NotificationClosed") => {
-                        if let Ok((id, _reason)) = signal.body().deserialize::<(u32, u32)>() {
-                            targets.remove(&id);
-                            tokens.remove(&id);
-                        }
-                    }
-                    _ => {}
+                }
+                Event::Closed(id) => {
+                    ledger.closed(id);
+                    tokens.remove(&id);
+                }
+                Event::Lost(reason) => {
+                    tokens.clear();
+                    ledger.health.service = Service::Unreachable(reason);
                 }
             }
+        }
+        if desktop.identity() != identity {
+            tokens.clear();
+        }
+        tokens.retain(|id, _| ledger.target(*id).is_some());
+        if ledger.health != shown || test {
+            shown = ledger.health.clone();
+            let health = shown.clone();
+            handle.update(move |s, _| s.notification_health_posted(health, test));
         }
     }
 }

@@ -6,9 +6,12 @@
 //! split keeps its size. Resize pane names one border of the focused pane and its next ratio
 //! for `session.resize_pane`, as a divider drag does. Which pane is beside which is read
 //! from the server's layout (`layout::neighbour`, `layout::resized`); nothing is placed here.
-use super::{panel::PaneTarget, workspace::Workspace};
-use rex_linux::{
-    connection::HostCommand,
+use super::{
+    panel::PaneTarget,
+    workspace::{Hold, Workspace},
+};
+use rex_rune::{
+    connection::{HumanClose, quiet_close::Closing},
     layout::{self, Side},
 };
 use serde_json::{Value, json};
@@ -72,10 +75,21 @@ impl Workspace {
             .collect()
     }
 
-    /// Ask before closing every pane of `target`'s tab but `target`.
-    pub(super) fn close_other_panes(&mut self, target: PaneTarget) {
+    /// Close every pane of `target`'s tab but `target`, with confirmation per Settings.
+    pub(super) fn close_other_panes(&mut self, target: PaneTarget, tx: &mut rune::Tx) {
         let others = self.other_panes(&target);
         if others.is_empty() {
+            return;
+        }
+        // The panes named now are the ones that close, not ones opened meanwhile.
+        let payload = json!({"session_id": target.session, "block_ids": others});
+        let closing = Closing::Panes {
+            session: &target.session,
+            blocks: &others,
+        };
+        if let Some(hold) = self.unasked_close(target.host, closing) {
+            self.close_panel(tx);
+            self.confirmed_pane_close(&target, &payload, hold);
             return;
         }
         let (title, which) = match others.len() {
@@ -92,57 +106,19 @@ impl Workspace {
             "Ends the program in {which} on {}; {} stays open. Closing the app itself keeps programs running.",
             self.settings.hosts[target.host].label, target.name
         );
-        // The panes named now are the ones that close, not ones opened meanwhile.
-        self.confirm(
-            &title,
-            "block.close",
-            json!({"session_id": target.session, "block_ids": others}),
-            &description,
-        );
+        self.confirm(&title, "block.close", payload, &description);
         self.panel.as_mut().unwrap().target = Some(target);
-    }
-
-    /// Closing the sole remaining program also closes its tab's session. Re-check the
-    /// snapshot at approval, so a pane or tab added meanwhile remains outside this close.
-    pub(super) fn confirmed_single_pane_close(&mut self, target: &PaneTarget, payload: Value) {
-        if !self.target_exists(target) {
-            return;
-        }
-        let last = self.hosts[target.host]
-            .model
-            .views
-            .get(&target.session)
-            .is_some_and(|view| {
-                view.windows.len() == 1
-                    && view.windows[0]
-                        .layers
-                        .iter()
-                        .flat_map(|l| &l.blocks)
-                        .count()
-                        == 1
-            });
-        self.send(
-            target.host,
-            HostCommand::Request {
-                method: if last {
-                    "session.destroy"
-                } else {
-                    "block.close"
-                }
-                .into(),
-                payload: if last {
-                    json!({"session_id":target.session})
-                } else {
-                    payload
-                },
-            },
-        );
     }
 
     /// A confirmed Close other panes: one `block.close` a pane, once. A pane that closed
     /// since the question was asked is skipped, and nothing closes when the pane that was
     /// to stay is gone.
-    pub(super) fn confirmed_pane_close(&mut self, target: &PaneTarget, payload: &Value) {
+    pub(super) fn confirmed_pane_close(
+        &mut self,
+        target: &PaneTarget,
+        payload: &Value,
+        hold: Hold,
+    ) {
         if !self.target_exists(target) {
             self.inform("That pane is no longer available.");
             return;
@@ -151,12 +127,11 @@ impl Workspace {
         let named = payload["block_ids"].as_array().into_iter().flatten();
         for id in named.filter_map(Value::as_str) {
             if open.iter().any(|block| block == id) {
-                self.send(
+                self.send_close(
                     target.host,
-                    HostCommand::Request {
-                        method: "block.close".into(),
-                        payload: json!({"session_id": target.session, "block_id": id}),
-                    },
+                    HumanClose::Pane,
+                    json!({"session_id": target.session, "block_id": id}),
+                    hold,
                 );
             }
         }

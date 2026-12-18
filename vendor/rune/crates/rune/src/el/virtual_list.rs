@@ -1,192 +1,346 @@
 //! Virtual row bookkeeping. Only geometry outside the mounted window is estimated.
 
-use std::cell::{Cell, Ref, RefCell};
+use std::collections::VecDeque;
 use std::ops::Range;
+use std::rc::Rc;
 
-use rune_taffy::CompactStyle;
-use taffy::style::{Display, FlexDirection, FlexWrap, LengthPercentage, LengthPercentageAuto, Position};
-
+#[cfg(test)]
 use crate::El;
-use crate::runtime::{HashMap, HashSet};
+use crate::runtime::HashSet;
 
-/// What a row keeps while its key stays.
-#[derive(Debug, Clone, Copy)]
-struct Row {
-    index: usize,
-    /// Its measured height, once it has been laid out.
-    height: Option<f32>,
+mod anchor;
+mod anchoring;
+mod append;
+mod axis;
+mod estimates;
+mod extent_index;
+mod heights;
+mod mounted;
+mod opt_extent;
+mod places;
+mod reconcile;
+mod rekey;
+mod row_key;
+mod sections;
+mod splice;
+mod sticky;
+mod undo;
+mod window;
+pub use anchor::ScrollAnchor;
+pub(crate) use axis::{VirtualAxis, VirtualGridSpec, child_bounds, child_bounds_styles, child_bounds_x, child_bounds_x_styles, gap_x, gap_y, grid_gaps, height_bound, resolve_horizontal, width_bound};
+pub(crate) use sections::{GridFullRow, GridRowMap};
+pub(crate) use extent_index::RowExtentIndex;
+pub(crate) use heights::{KnownHeightsKey, VirtualParkEnv, norm_f32_bits, norm_f64_bits};
+pub(crate) use mounted::{OverscanFill, SelectBudget};
+use opt_extent::OptExtent;
+use places::Places;
+pub(crate) use reconcile::{ExactNeed, SyncContext};
+pub(crate) use row_key::{RowKey, RowKeySet};
+pub(crate) use undo::VirtualListUndo;
+
+/// How an index-built virtual list ([`El::virtual_rows`](crate::El::virtual_rows),
+/// [`El::virtual_cols`](crate::El::virtual_cols), or [`El::virtual_grid`](crate::El::virtual_grid))
+/// fills its offscreen overscan window after mounting the visible viewport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VirtualFill {
+    /// Mount the full target window (viewport plus overscan) in one commit with no follow-up
+    /// fill frames. Best for short or inexpensive lists that should settle in a single frame.
+    Eager,
+    /// Mount the visible viewport plus a small guard on the first frame, then progressively fill
+    /// offscreen overscan over follow-up frames until the target window is populated (default).
+    #[default]
+    Budgeted,
+    /// Mount the visible viewport plus a small guard on the first frame and stop, scheduling zero
+    /// idle fill frames. Offscreen overscan tops up within budget on subsequent scroll, input, or
+    /// animation frames and commits whenever scrolling reaches the overscan edge.
+    Lazy,
 }
 
-#[derive(Debug, Default)]
+/// Logical offset / spacer threshold (points, `2^17`) beyond which non-nested vertical
+/// growth-row virtual lists rebase Taffy padding to window-local coordinates and cancel wide
+/// `f64` scroll origins before casting paint/hit coordinates to `f32`.
+pub(crate) const VIRTUAL_REBASE_THRESHOLD: f64 = 131_072.0;
+
+/// Logical span (points, `2^12`) between steps of [`VirtualList::scene_origin`].
+///
+/// A power of two so the origin lands on whole device pixels at any dyadic scale, and small
+/// enough that a row's inherited `scene_origin - scroll_offset` stays under
+/// `paint::shift::plan`'s `8,192` pt non-power-of-two magnitude limit even with default
+/// overscan above the viewport.
+pub(crate) const SCENE_ORIGIN_SPAN: f64 = 4_096.0;
+
+#[derive(Clone, Debug, Default)]
 pub(crate) struct VirtualList {
-    /// Row keys in order; replace them with [`VirtualList::set_keys`].
-    pub keys: Vec<String>,
-    rows: HashMap<String, Row>,
+    /// Row keys in order; replace them with [`VirtualList::set_keys_deduping`].
+    pub keys: VecDeque<RowKey>,
+    places: Places,
+    /// Each row's measured height, once it has been laid out, in `keys` order.
+    measured: VecDeque<OptExtent>,
+    /// Each row's app-supplied known height (`El::virtual_row_heights`), in `keys` order; stays
+    /// empty (zero allocations) when no known heights are supplied.
+    known: Vec<OptExtent>,
+    /// Unmeasured-only per-row estimates (`El::virtual_row_estimates`), in `keys` order; stays
+    /// empty (zero allocations) when no unmeasured estimates are stored.
+    estimates: Vec<OptExtent>,
+    heights_cache: heights::HeightsCache,
+    /// Rows excluded from scroll anchoring (`El::no_scroll_anchor`), in `keys` order; stays empty
+    /// (zero allocations) until a row opts out.
+    row_no_anchor: Vec<bool>,
     /// The commit each row in `keys` first appeared in.
-    born: Vec<u64>,
+    born: VecDeque<u64>,
+    /// Pooled scratch buffers for bounded [`Self::try_splice_rekey`] edits.
+    splice_scratch: splice::SpliceScratch,
     /// `keys` changed since the frame began ([`VirtualList::frame_begins`]).
     keys_fresh: bool,
     /// The last change to `keys` kept a row the reader could see.
     held: bool,
     /// Rows mounted with their insertion transition and not yet drawn; the runtime lands the
     /// ones that drew nothing (`runtime/unseen_presence.rs`).
-    pub entering: HashSet<String>,
-    /// Each row's height, measured or estimated, in `keys` order.
-    row_heights: Vec<f32>,
-    /// Running totals of `row_heights` (one longer), rebuilt when one changes. Every frame reads
-    /// them, so a long list doesn't hash every key to find its window.
-    sums: RefCell<Vec<f32>>,
-    sums_stale: Cell<bool>,
+    pub entering: RowKeySet,
+    /// Chunked order-statistic B-tree storing per-row extents and exact `f64` cumulative sums.
+    extents: RowExtentIndex,
     pub range: Range<usize>,
     pub before: f32,
     pub after: f32,
+    pub(crate) before_f64: f64,
+    pub(crate) after_f64: f64,
+    /// True only when this list is the direct sole in-flow child of a non-reversed vertical
+    /// scroll viewport (no sibling/footer elements, no second list, no enclosing wrapper).
+    pub(crate) sole_scroll_child: bool,
+    /// Leading extent omitted from Taffy `pad_top` when rebased (`0.0` below threshold, else `before_f64`).
+    pub(crate) layout_origin: f64,
+    /// Trailing extent omitted from Taffy `pad_bottom` when rebased (`0.0` below threshold, else `after_f64`).
+    pub(crate) tail_omitted: f64,
     estimate: f32,
-    /// Rows are built by index (`El::virtual_rows`), so a commit costs only the rows it mounts.
-    /// Such a list moves its window in small steps and spreads rows new to it over frames.
+    /// Rows are built by index (`El::virtual_rows`, `El::virtual_cols`, `El::virtual_grid`),
+    /// so a commit costs only the items it mounts.
     pub indexed: bool,
+    /// True when this list windows horizontally along X (`El::virtual_cols` or horizontal `.virtualize`).
+    pub horizontal: bool,
+    /// Non-zero when this list is a 2D wrapped virtual grid (`El::virtual_grid`): columns per row.
+    pub grid_cols: usize,
+    /// Grid column width in points (`El::virtual_grid`).
+    pub grid_cell_w: f32,
+    /// Grid horizontal column gap in points (`El::virtual_grid`).
+    pub grid_col_gap: f32,
+    /// Fixed column count override (`El::virtual_grid_cols`).
+    pub grid_fixed_cols: Option<usize>,
+    /// Actual laid-out container width recorded by `measure_virtuals` when a grid retry is needed.
+    pub grid_measured_width: Option<f32>,
+    /// Sorted, deduplicated full-width row entries (`El::virtual_grid_full_rows` /
+    /// `El::virtual_grid_sections`) for a 2D wrapped virtual grid.
+    pub grid_full_rows: Option<Rc<[GridFullRow]>>,
+    /// Precomputed `O(log S)` item <-> row mapping for sectioned 2D virtual grids; empty for
+    /// flat grids and 1D virtual lists.
+    grid_row_map: GridRowMap,
+    /// Available outer container width (points) used for full-width grid headers on the last pass.
+    pub grid_avail_w: f32,
+    /// Cached `Display::Grid` `CompactStyle` keyed by `(base_style, cols, cell_w_bits, pad_start_bits, pad_end_bits)`.
+    grid_style_cache: GridStyleCacheSlot,
+    /// Opt-in `(overscan, edge)` in viewports (`El::virtual_overscan`), already clamped;
+    /// `None` keeps `OVERSCAN` and `INDEXED_EDGE` (or `EAGER_EDGE` for `virtualize`).
+    overscan_override: Option<(f32, f32)>,
+    /// Offscreen overscan fill policy (`El::virtual_fill`); defaults to [`VirtualFill::Budgeted`].
+    fill_mode: VirtualFill,
+    /// App-supplied accessibility set position callback (`El::virtual_row_set_pos`), invoked
+    /// only for mounted rows during a11y passes.
+    pub(crate) set_pos: Option<crate::el::virtual_rows::RowSetPos>,
+    /// App-supplied searchable label callback (`El::virtual_row_labels`), queried on demand by
+    /// `focus_group` type-select across mounted and unmounted rows.
+    pub(crate) row_labels: Option<crate::el::virtual_rows::RowLabels>,
+    /// Ordered-set item counts across all eager `El::virtualize` children (when `set_pos` is
+    /// unset), computed before offscreen rows are culled.
+    pub(crate) eager_set_items: Option<crate::el::virtual_rows::EagerSetItems>,
     /// The rows the last applied commit mounted. Every measurement of a commit compares with
     /// these, not with the pass before it.
-    pub shown: HashSet<String>,
+    pub shown: HashSet<RowKey>,
     /// The rows drawn inside the viewport on the last frame (`Runtime::note_drawn_rows`).
-    pub drawn: Vec<String>,
+    pub drawn: Vec<RowKey>,
     /// The row holding the focused element, kept while that row is scrolled out.
     pub focused_row: Option<String>,
-    /// The rows holding the text selection's anchor and focus, kept built while scrolled out.
-    pub pinned_rows: Vec<String>,
-    /// Offscreen row state for text selection.
+    /// Offscreen row state for text selection: the rows its anchor and focus pin, their texts
+    /// and their row source, plus the kept rows a stored list builds from.
     pub selection: crate::runtime::selectable::virtual_selection::PinnedSelection,
     /// The selected row on the last commit of an `El::reveal_selected(true)` stack.
     pub selected_row: Option<String>,
     pub reveal_selected: Option<String>,
     pub scroll_path: String,
     pub viewport: f32,
-    pub top: f32,
+    /// Last committed non-zero scroll viewport main-axis extent (points), preserved across
+    /// [`VirtualList::prepare_for_park`] alongside `heights_cache.measured_env` so returning to
+    /// a parked tab seeds the scrollport extent before layout instead of the full window extent.
+    pub(crate) last_measured_viewport: f32,
+    pub top: f64,
+    /// The list lies in a row of another virtual list with the same scroll viewport (an open
+    /// section of a long list, itself long): it windows against that viewport where the row
+    /// places it ([`VirtualList::top`]), and only that viewport, not this list, is pinned to its
+    /// end ([`VirtualList::locate`]).
+    pub nested: bool,
+    /// How far the viewport's content runs on under a nested list, as last laid out: where its
+    /// window stands while the viewport is pinned to its end.
+    pub tail: f64,
+    /// A nested list wholly above the viewport's top holds no reader, so it anchors nothing:
+    /// its rows changing height move the rows under it, which the list around it anchors.
+    passed: bool,
     pub pad_top: f32,
     pub pad_bottom: f32,
+    pub pad_left: f32,
+    pub pad_right: f32,
+    /// Sorted, deduplicated row indices of sticky section headers (`El::virtual_sticky_headers`).
+    pub sticky_headers: Option<Rc<[usize]>>,
+    /// The out-of-window sticky header row mounted alongside `range` (always `< range.start`),
+    /// if any.
+    pub pinned_header: Option<usize>,
     gap: f32,
-    pub anchor: Option<(String, f32)>,
+    /// `El::no_scroll_anchor` on the virtual list or its scroll viewport: disables anchoring.
+    pub no_anchor: bool,
+    pub anchor: Option<(String, f64)>,
+    pub(crate) anchor_offset: Option<f64>,
     /// The `El::virtual_rows_version` that `keys` came with.
     pub keys_version: Option<u64>,
+    /// The `El::virtual_rows_prefix_version` that `keys` came with.
+    pub keys_prefix_version: Option<u64>,
+    /// Explicit `(start, end)` occlusion inset in points (`El::visible_rows_inset`).
+    pub(crate) visible_inset: (f32, f32),
     /// The visible row range last sent to `El::on_visible_rows`.
     pub reported_visible: Option<Range<usize>>,
+    /// The fully-visible row range last sent to `El::on_fully_visible_rows`.
+    pub reported_fully_visible: Option<Range<usize>>,
+    /// The detailed visible row ranges last sent to `El::on_visible_rows_detail`.
+    pub reported_visible_detail: Option<crate::el::VisibleRows>,
+    /// What the last applied commit mounted, for a memo holding this list to keep its nodes.
+    pub mounted: Option<Mounted>,
+    /// Incremental fill phase for deferred offscreen overscan rows (pinned and unpinned).
+    overscan_fill: OverscanFill,
+    /// Per-list one-shot hint set by `scroll_to_offsets` on the jumped viewport's virtual list(s)
+    /// so `remount` can fill small indexed overscans without overriding unrelated sibling lists.
+    instant_pose_fill: bool,
+    keys_gen: u64,
+    layout_gen: u64,
+    last_committed_geom: Option<(u32, u64, u32, u32)>,
+    /// What the last pass that built the rows read building them.
+    pub row_reads: crate::memo::Reads,
+    /// Debug-only: this list took the `virtual_rows_append_only` fast path since its last full
+    /// rekey, so newly mounted old rows check their key against `RowSource::key`.
+    #[cfg(debug_assertions)]
+    pub append_only_fast: bool,
+    /// Debug-only: call site of `El::virtual_rows_append_only`.
+    #[cfg(debug_assertions)]
+    pub append_source: Option<&'static std::panic::Location<'static>>,
 }
 
-/// The most an element can be tall before layout, so a list's first showing, which has no
-/// measured viewport yet, mounts what its viewport can show rather than the window's height.
-/// Its own height in points wins; otherwise `avail`, what its parent leaves it. An estimate
-/// short of the laid-out height only costs a retry pass, which never presents a blank.
-pub(crate) fn height_bound(style: &CompactStyle, avail: f32) -> f32 {
-    let h = style.size().height.into_option().unwrap_or(avail);
-    let h = length(style.max_size().height).map_or(h, |m| h.min(m));
-    length(style.min_size().height).map_or(h, |m| h.max(m))
+/// The rows a virtual list mounted and the padding standing in for the rest.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Mounted {
+    range: Range<usize>,
+    pinned_header: Option<usize>,
+    pinned_top: Option<f64>,
+    before: f64,
+    after: f64,
+    layout_origin: f64,
+    tail_omitted: f64,
+    pad_start: f32,
+    pad_end: f32,
+    horizontal: bool,
+    grid_cols: usize,
+    grid_full_row_w_bits: u32,
 }
 
-/// A column flex container's vertical gap in points; zero for non-column containers.
-pub(crate) fn gap_y(style: &CompactStyle) -> f32 {
-    let column = style.display() == Display::Flex && style.flex_wrap() == FlexWrap::NoWrap
-        && matches!(style.flex_direction(), FlexDirection::Column | FlexDirection::ColumnReverse);
-    if !column { return 0.0; }
-    match style.gap().height.expand() {
-        taffy::style::ExpandedLengthPercentage::Length(x) => x,
-        _ => 0.0,
+impl Mounted {
+    pub(crate) fn of(v: &VirtualList) -> Self {
+        Mounted {
+            range: v.range.clone(),
+            pinned_header: v.pinned_header,
+            pinned_top: v.pinned_header.map(|h| f64::from(v.pad_top) + v.item_offset(h)),
+            before: v.before_f64,
+            after: v.after_f64,
+            layout_origin: v.layout_origin,
+            tail_omitted: v.tail_omitted,
+            pad_start: v.pad_start(),
+            pad_end: v.pad_end(),
+            horizontal: v.horizontal,
+            grid_cols: v.grid_cols,
+            grid_full_row_w_bits: norm_f32_bits(v.grid_full_row_width()),
+        }
     }
 }
 
-/// The most each child of an element whose bound is `bound` can be tall: what padding leaves
-/// and, in a column, what siblings of fixed height and gaps don't take. A scroll viewport's
-/// content is unbounded, as is an out-of-flow child not pinned to both its parent's top and
-/// bottom.
-pub(crate) fn child_bounds(style: &CompactStyle, scrolls: bool, bound: f32, children: &[El]) -> ChildBounds {
-    if scrolls { return ChildBounds { outer: f32::INFINITY, inner: f32::INFINITY, fixed: 0.0, column: false } }
-    let points = |p: LengthPercentage| match p.expand() {
-        taffy::style::ExpandedLengthPercentage::Length(x) => x,
-        _ => 0.0,
-    };
-    let pad = style.padding();
-    let inner = bound - points(pad.top) - points(pad.bottom);
-    let column = style.display() == Display::Flex && style.flex_wrap() == FlexWrap::NoWrap
-        && matches!(style.flex_direction(), FlexDirection::Column | FlexDirection::ColumnReverse);
-    if !column || children.len() < 2 { return ChildBounds { outer: bound, inner, fixed: 0.0, column: false } }
-    let gaps = points(style.gap().height) * children.iter().filter(|c| in_flow(&c.style)).count().saturating_sub(1) as f32;
-    ChildBounds { outer: bound, inner: inner - gaps, fixed: children.iter().map(|c| fixed_height(&c.style)).sum(), column }
-}
 
-pub(crate) struct ChildBounds {
-    /// The parent's bound: an absolute child's insets are from its padding box.
-    outer: f32,
-    inner: f32,
-    fixed: f32,
-    column: bool,
-}
-
-impl ChildBounds {
-    pub fn of(&self, child: &El) -> f32 {
-        let style = &child.style;
-        let bound = if style.position() == Position::Absolute {
-            let inset = style.inset();
-            match (length(inset.top), length(inset.bottom)) {
-                (Some(top), Some(bottom)) => self.outer - top - bottom,
-                _ => f32::INFINITY,
-            }
-        } else if self.column && in_flow(style) {
-            self.inner - (self.fixed - fixed_height(style))
-        } else {
-            self.inner
-        };
-        bound.max(0.0)
-    }
-}
-
-fn length(d: LengthPercentageAuto) -> Option<f32> {
-    match d.expand() {
-        taffy::style::ExpandedLengthPercentageAuto::Length(x) => Some(x),
-        _ => None,
-    }
-}
-
-fn in_flow(style: &CompactStyle) -> bool {
-    style.display() != Display::None && style.position() != Position::Absolute
-}
-
-/// The height a column's child takes whatever the others need: its own height when it can't
-/// shrink, and its minimum.
-fn fixed_height(style: &CompactStyle) -> f32 {
-    if !in_flow(style) { return 0.0 }
-    let min = length(style.min_size().height).unwrap_or(0.0);
-    if style.flex_shrink() > 0.0 { return min }
-    let h = style.size().height.into_option().unwrap_or(0.0);
-    length(style.max_size().height).map_or(h, |m| h.min(m)).max(min)
-}
-
-/// How far ahead an index-built list keeps rows mounted, in viewports either side.
+/// How far ahead a virtual list keeps rows mounted by default, in viewports either side.
 const OVERSCAN: f32 = 2.0;
+/// Maximum opt-in overscan (`El::virtual_overscan`), in viewports either side.
+pub(crate) const MAX_OVERSCAN: f32 = 8.0;
 /// An index-built list moves its window once the viewport comes this close to its edge.
 const INDEXED_EDGE: f32 = 1.75;
-/// How much of an index-built list's overscan, in viewports per side, may be new in one commit.
-/// Rows past it mount over the next frames, so a jump or a prepended page doesn't shape it all
-/// in one frame.
+/// An eager `El::virtualize` list moves its window once the viewport comes this close to its edge.
+const EAGER_EDGE: f32 = 0.5;
+/// How much of an index-built list's overscan, in viewports per side, may be new in one commit
+/// when the viewport reaches unmounted rows (fast drags, PageDown, jumps) or while a deferred
+/// overscan fill (pinned or unpinned) is still completing. Rows past it mount over the next
+/// frames, so a jump or a prepended page doesn't shape it all in one frame.
 const INDEXED_BUDGET: f32 = 0.5;
+/// Paced overscan budget, in viewports per side, for [`SelectBudget::Scroll`] when an already
+/// settled list has every visible row covered (`!viewport_uncovered`) and ample buffer ahead:
+/// spreads steady-state proactive lookahead refill across frames (~1–2 rows/frame).
+const INDEXED_PACED_BUDGET: f32 = 0.15;
+/// Initial offscreen overscan guard above the viewport (in viewports) on a freshly mounted or
+/// restored bottom-pinned indexed list; remaining overscan fills on subsequent frames.
+const PINNED_FIRST_GUARD: f32 = 0.05;
+/// The fewest rows a list pinned to its end keeps mounted above the end when `El::virtual_overscan` is unset.
+const PINNED_ROWS: usize = 32;
+/// Minimum mounted content extent ceiling (points) for the default [`PINNED_ROWS`] floor.
+/// Compact rows (up to 37.5 pt stride including gap) retain the full 32-row floor
+/// (`32 * 37.5 = 1200 pt`), while taller rows stop once the mounted span reaches
+/// `(viewport * (1.0 + overscan_vp())).max(1200.0)`.
+const PINNED_FLOOR_MIN_PX: f64 = 1200.0;
+/// Minimum per-frame point budget for [`SelectBudget::PinnedFill`] so tiny viewports still fill
+/// their pixel-capped floor within `FILL_FRAMES` (12) without pausing for a resume timer.
+const PINNED_FILL_MIN_BUDGET_PX: f64 = PINNED_FLOOR_MIN_PX / 8.0;
+
+/// Clamps `(overscan, edge)` for `El::virtual_overscan`: returns `None` when either argument is
+/// non-finite, clamps `overscan` to `0.0..=MAX_OVERSCAN`, and keeps `edge` strictly below
+/// `overscan` when `overscan > 0.0` (or `0.0` when `overscan == 0.0`) so `needs_window` cannot
+/// oscillate on consecutive frames.
+pub(crate) fn clamp_virtual_overscan(overscan: f32, edge: f32) -> Option<(f32, f32)> {
+    if !overscan.is_finite() || !edge.is_finite() {
+        return None;
+    }
+    let overscan = if overscan <= 0.0 { 0.0 } else { overscan.min(MAX_OVERSCAN) };
+    let edge = if overscan == 0.0 {
+        0.0
+    } else {
+        let max_edge = (overscan - 0.05).min(overscan * 0.95).max(0.0);
+        if edge <= 0.0 { 0.0 } else { edge.min(max_edge) }
+    };
+    Some((overscan, edge))
+}
+
+/// Clamps `(start, end)` occlusion inset in points for `El::visible_rows_inset`: returns `None`
+/// when either argument is non-finite, and clamps negative finite values (and `-0.0`) to `0.0`.
+pub(crate) fn clamp_visible_rows_inset(start: f32, end: f32) -> Option<(f32, f32)> {
+    if !start.is_finite() || !end.is_finite() {
+        return None;
+    }
+    Some((if start <= 0.0 { 0.0 } else { start }, if end <= 0.0 { 0.0 } else { end }))
+}
 
 impl VirtualList {
     pub fn height(&self, key: &str) -> f32 {
-        self.rows.get(key).and_then(|r| r.height).unwrap_or(self.estimate)
-    }
-
-    pub fn has(&self, key: &str) -> bool {
-        self.rows.contains_key(key)
+        self.index_of(key).map_or(self.estimate, |i| self.item_extent(i))
     }
 
     pub fn index_of(&self, key: &str) -> Option<usize> {
-        self.rows.get(key).map(|r| r.index)
+        self.places.get(&self.keys, key)
     }
 
     /// Whether row `i`, mounting in `commit`, skips its insertion transition. A row scrolled into
-    /// view was there all along, so it does. One new to the rows enters as an insertion, and so
-    /// does one that a change to the rows this frame (a filter, a sort) mounts: the rows it
+    /// view, or pulled into the window by a change that kept the reader's view, was there all
+    /// along, so it does. One new to the rows enters as an insertion, and so does one that a
+    /// view-replacing change this frame (`replaced_view`, such as a filter) mounts: the rows it
     /// replaces leave with their exits. Rows mounting with their transition are noted in
     /// `entering`, and the runtime lands the ones that drew out of view, so only what shows fades.
     pub fn mounts_quietly(&mut self, i: usize, commit: u64) -> bool {
-        let quiet = self.born[i] < commit && !(self.keys_fresh && !self.shown.contains(&self.keys[i]));
+        let quiet = self.born[i] < commit && !(self.replaced_view() && !self.shown.contains(&self.keys[i]));
         if !quiet { self.entering.insert(self.keys[i].clone()); }
         quiet
     }
@@ -209,275 +363,287 @@ impl VirtualList {
         keys.len() == self.keys.len() && keys.zip(&self.keys).all(|(a, b)| a == Some(b.as_str()))
     }
 
-    /// Replaces the rows. Keys that stay keep their measured height and birth; new ones are born
-    /// at `commit`. Returns the first row visible at `offset` (when given) that stays, with its
-    /// top before the change, to anchor the reader to: none when no row in view stays.
-    pub fn set_keys(&mut self, keys: Vec<String>, commit: u64, offset: Option<f32>) -> Option<(String, f32)> {
-        let mut rows = HashMap::with_capacity_and_hasher(keys.len(), Default::default());
-        let mut born = Vec::with_capacity(keys.len());
-        let mut heights = Vec::with_capacity(keys.len());
-        for (index, key) in keys.iter().enumerate() {
-            let old = self.rows.get(key);
-            let height = old.and_then(|r| r.height);
-            born.push(old.map_or(commit, |r| self.born[r.index]));
-            heights.push(height.unwrap_or(self.estimate));
-            assert!(rows.insert(key.clone(), Row { index, height }).is_none(), "virtual row keys must be unique");
-        }
-        // A change that keeps none of the rows in view (a filter) leaves nothing to hold.
-        let anchor = offset.and_then(|offset| self.first_visible(offset, |k| rows.contains_key(k)))
-            .filter(|(_, top)| offset.is_some_and(|offset| *top < offset + self.viewport));
-        if keys != self.keys {
-            self.keys_fresh = true;
-            self.held = if offset.is_some() { anchor.is_some() } else { self.keys.iter().any(|k| rows.contains_key(k)) };
-        }
-        self.rows = rows;
-        self.born = born;
-        self.keys = keys;
-        self.row_heights = heights;
-        self.sums_stale.set(true);
-        self.reported_visible = None;
-        anchor
+    /// The rows' extent, their padding included.
+    pub(crate) fn extent(&self) -> f64 {
+        f64::from(self.pad_start()) + self.prefix(self.row_count()) + f64::from(self.pad_end())
     }
 
     pub fn set_estimate(&mut self, estimate: f32) {
         if estimate != self.estimate {
             self.estimate = estimate;
-            self.row_heights = self.keys.iter().map(|k| self.height(k)).collect();
-            self.sums_stale.set(true);
+            self.extents.set_default_extent(f64::from(estimate));
         }
     }
 
     pub fn set_gap(&mut self, gap: f32) {
         if gap != self.gap {
             self.gap = gap;
-            self.sums_stale.set(true);
+            self.extents.set_gap(f64::from(gap));
         }
     }
 
+    pub(crate) fn set_overscan(&mut self, override_vp: Option<(f32, f32)>) -> bool {
+        let changed = self.overscan_override != override_vp;
+        self.overscan_override = override_vp;
+        if changed { self.layout_gen = self.layout_gen.wrapping_add(1); }
+        changed
+    }
+
+    pub(crate) fn set_fill_mode(&mut self, mode: VirtualFill) -> bool {
+        let changed = self.fill_mode != mode;
+        self.fill_mode = mode;
+        if changed { self.layout_gen = self.layout_gen.wrapping_add(1); }
+        changed
+    }
+
+    #[inline]
+    pub(crate) fn fill_mode(&self) -> VirtualFill {
+        self.fill_mode
+    }
+
+    pub(crate) fn set_visible_inset(&mut self, inset: Option<(f32, f32)>) {
+        let next = inset.unwrap_or((0.0, 0.0));
+        if self.visible_inset.0.to_bits() != next.0.to_bits()
+            || self.visible_inset.1.to_bits() != next.1.to_bits()
+        {
+            self.visible_inset = next;
+            self.layout_gen = self.layout_gen.wrapping_add(1);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_reported_visible(&mut self) {
+        self.reported_visible = None;
+        self.reported_fully_visible = None;
+        self.reported_visible_detail = None;
+    }
+
+    #[inline]
+    pub(crate) fn is_mounted(&self, index: usize) -> bool {
+        self.range.contains(&index) || self.pinned_header == Some(index)
+    }
+
+    /// Every mounted row index in strictly ascending order (`pinned_header` first if present,
+    /// followed by `range`).
+    #[inline]
+    pub(crate) fn mounted_indices(&self) -> impl Iterator<Item = usize> + Clone + use<> {
+        self.pinned_header.into_iter().chain(self.range.clone())
+    }
+
+    #[inline]
+    pub(crate) fn overscan_vp(&self) -> f32 {
+        self.overscan_override.map_or(OVERSCAN, |(o, _)| o)
+    }
+
+    #[inline]
+    pub(crate) fn edge_vp(&self) -> f32 {
+        self.overscan_override.map_or(if self.indexed { INDEXED_EDGE } else { EAGER_EDGE }, |(_, e)| e)
+    }
+
+    #[inline]
+    pub(crate) fn pinned_rows(&self) -> usize {
+        if self.overscan_override.is_some() { 0 } else { PINNED_ROWS }
+    }
+
+    #[cfg(test)]
     pub fn set_height(&mut self, key: &str, height: f32) {
-        let Some(row) = self.rows.get_mut(key) else { return };
-        row.height = Some(height);
-        let i = row.index;
-        if self.row_heights[i] != height {
-            self.row_heights[i] = height;
-            self.sums_stale.set(true);
+        let Some(i) = self.index_of(key) else { return };
+        self.set_measured_slot(i, Some(height));
+        if height.is_finite() {
+            self.extents.set_extent(i, f64::from(height));
+        } else {
+            self.sync_row_extent(i);
         }
-    }
-
-    fn sums(&self) -> Ref<'_, Vec<f32>> {
-        if self.sums_stale.replace(false) || self.sums.borrow().len() != self.row_heights.len() + 1 {
-            let mut sums = self.sums.borrow_mut();
-            sums.clear();
-            sums.push(0.0);
-            let mut y = 0.0;
-            for h in &self.row_heights {
-                y += h + self.gap;
-                sums.push(y);
-            }
-        }
-        self.sums.borrow()
-    }
-
-    pub fn prefix(&self, end: usize) -> f32 {
-        let sums = self.sums();
-        if end == 0 || end < self.keys.len() { sums[end] } else { sums[end] - self.gap }
-    }
-
-    /// The bottom of the first `end` rows (without the gap after row `end - 1`).
-    pub fn row_end(&self, end: usize) -> f32 {
-        if end == 0 { 0.0 } else { self.sums()[end] - self.gap }
-    }
-
-    /// The first row still visible at `offset`, among those `keep` accepts, and its top.
-    pub fn first_visible(&self, offset: f32, keep: impl Fn(&str) -> bool) -> Option<(String, f32)> {
-        let sums = self.sums();
-        let first = sums[1..].partition_point(|&s| self.pad_top + s - self.gap <= offset);
-        (first..self.keys.len())
-            .find(|&i| keep(&self.keys[i]))
-            .map(|i| (self.keys[i].clone(), self.pad_top + sums[i]))
+        self.finish_reconcile_if_clean();
     }
 
     /// The furthest the rows can scroll: their extent less the viewport.
-    pub fn max_offset(&self) -> f32 {
-        (self.pad_top + self.prefix(self.keys.len()) + self.pad_bottom - self.viewport).max(0.0)
+    pub fn max_offset(&self) -> f64 {
+        (self.extent() - f64::from(self.viewport)).max(0.0)
     }
 
-    /// The row index range intersecting the scroll viewport (`offset .. offset + viewport`).
-    pub fn visible_range(&self, offset: f32, pinned: bool) -> Range<usize> {
-        if self.keys.is_empty() {
-            return 0..0;
-        }
-        let offset = if pinned { self.max_offset() } else { offset.clamp(0.0, self.max_offset()) };
-        let sums = self.sums();
-        let start = sums[1..].partition_point(|&s| self.pad_top + s - self.gap <= offset);
-        let end = sums[..self.keys.len()].partition_point(|&s| self.pad_top + s < offset + self.viewport).max(start);
-        start..end
+    /// The furthest camera offset along this list's axis that keeps content in view: includes
+    /// trailing scrollport content (`self.tail`) for nested or shared-viewport lists so window
+    /// queries and anchors do not clamp short nested lists to `0.0`.
+    #[inline]
+    pub(crate) fn camera_max_offset(&self) -> f64 {
+        let tail = if self.nested || !self.sole_scroll_child { self.tail } else { 0.0 };
+        (self.extent() + tail - f64::from(self.viewport)).max(0.0)
     }
 
-    /// Picks the rows to mount for `offset`, clamped to the rows' extent. With `budget` (the
-    /// rows shown last commit), at most [`INDEXED_BUDGET`] of rows not among them mount per
-    /// side beyond the viewport.
-    pub fn select(&mut self, offset: f32, pinned: bool, budget: Option<&HashSet<String>>) {
-        let offset = if pinned { self.max_offset() } else { offset.min(self.max_offset()) };
-        let (start, end) = self.overscan(offset);
-        let (mut start, mut end) = {
-            let sums = self.sums();
-            if let Some(shown) = budget.filter(|_| !pinned) {
-                let mounted = |k: &str| shown.contains(k);
-                // The viewport's own rows always mount; the overscan takes new rows up to a budget.
-                let first = sums[1..].partition_point(|&s| self.pad_top + s - self.gap <= offset).max(start);
-                let last = sums[..self.keys.len()].partition_point(|&s| self.pad_top + s < offset + self.viewport).max(first);
-                let budget = self.viewport * INDEXED_BUDGET;
-                let mut spent = 0.0;
-                let mut from = first;
-                while from > start {
-                    let i = from - 1;
-                    if !mounted(&self.keys[i]) {
-                        if spent >= budget { break; }
-                        spent += self.row_heights[i] + self.gap;
-                    }
-                    from = i;
-                }
-                let mut spent = 0.0;
-                let mut to = last.min(end);
-                while to < end {
-                    if !mounted(&self.keys[to]) {
-                        if spent >= budget { break; }
-                        spent += self.row_heights[to] + self.gap;
-                    }
-                    to += 1;
-                }
-                (from, to.max(from))
-            } else {
-                (start, end)
+    /// The item index whose row span contains `pos_in_list` (points from the list's start,
+    /// including `pad_start`), clamped to `0..keys.len()`. `None` when the list is empty.
+    pub fn row_at(&self, pos_in_list: f64) -> Option<usize> {
+        if self.row_count() == 0 { return None; }
+        let (idx, _) = self.extents.index_at_offset_with_pad(self.pad_start_f64(), pos_in_list);
+        Some(self.first_item_of_row(idx).min(self.keys.len() - 1))
+    }
+
+    /// Releases pooled splice scratch buffers and the cached grid style while idle or parked.
+    pub(crate) fn rest(&mut self) {
+        self.splice_scratch.rest();
+        self.grid_style_cache.0 = None;
+    }
+
+    /// Applies `Display::Grid` column tracks and vertical window padding to `style`, reusing the
+    /// cached `Rc<ColdStyle::Full>` across frames whenever `(base_style, cols, cell_w, pad_start,
+    /// pad_end)` matches so `LayoutStore::sync_node` hits `Rc::ptr_eq` with zero allocation.
+    pub(crate) fn apply_grid_style(
+        &mut self,
+        style: &mut rune_taffy::CompactStyle,
+        cols: usize,
+        cell_w: f32,
+        pad_start: f32,
+        pad_end: f32,
+    ) {
+        let cell_w_bits = cell_w.to_bits();
+        let pad_start_bits = pad_start.to_bits();
+        let pad_end_bits = pad_end.to_bits();
+        if let Some(cache) = self.grid_style_cache.0.as_mut()
+            && cache.cols == cols
+            && cache.cell_w_bits == cell_w_bits
+            && cache.base == *style
+        {
+            if cache.pad_start_bits != pad_start_bits || cache.pad_end_bits != pad_end_bits {
+                cache.resolved.set_pad_top(pad_start);
+                cache.resolved.set_pad_bottom(pad_end);
+                cache.pad_start_bits = pad_start_bits;
+                cache.pad_end_bits = pad_end_bits;
             }
-        };
-        // Rows drawn in the viewport stay while motion still shows them where layout has moved
-        // them out (rows below a fold gliding open), within an overscan of the window.
-        let (mut lo, mut hi) = (start, end);
-        for i in self.drawn.iter().filter_map(|k| self.index_of(k)) {
-            if i < start && self.prefix(start) - self.prefix(i) <= self.viewport * OVERSCAN { lo = lo.min(i); }
-            if i >= end && self.row_end(i + 1) - self.row_end(end) <= self.viewport * OVERSCAN { hi = hi.max(i + 1); }
+            *style = cache.resolved.clone();
+            return;
         }
-        (start, end) = (lo, hi);
-        // A row still at its estimate grows or shrinks once measured; anchoring to it would move
-        // the measured rows below, such as the reader's row under a page that just landed.
-        self.anchor = if pinned { None } else { self.anchor_at(offset) };
-        if pinned { start = start.min(end.saturating_sub(32)); }
-        end = end.max(start);
-        self.place(start..end);
+        let base = style.clone();
+        let tracks = vec![(cell_w, 0.0); cols];
+        style.set_grid_columns(&tracks);
+        style.set_pad_top(pad_start);
+        style.set_pad_bottom(pad_end);
+        self.grid_style_cache.0 = Some(Box::new(GridStyleCache {
+            base,
+            cols,
+            cell_w_bits,
+            pad_start_bits,
+            pad_end_bits,
+            resolved: style.clone(),
+        }));
     }
 
-    /// Keeps the rows mounted now (clamped to the rows), sets the anchor for `offset` as
-    /// [`select`](Self::select) does, and re-derives the space above and below them.
-    pub fn hold(&mut self, offset: f32, pinned: bool) {
-        let offset = if pinned { self.max_offset() } else { offset.min(self.max_offset()) };
-        self.anchor = if pinned { None } else { self.anchor_at(offset) };
-        let len = self.keys.len();
-        self.place(self.range.start.min(len)..self.range.end.min(len));
+    /// Hashes `self.keys[range]` identically to `<[RowKey] as Hash>::hash`.
+    #[inline]
+    pub(crate) fn hash_key_range(
+        &self,
+        range: std::ops::RangeInclusive<usize>,
+        hasher: &mut impl std::hash::Hasher,
+    ) {
+        use std::hash::Hash as _;
+        let (start, end) = (*range.start(), *range.end());
+        if start > end {
+            hasher.write_usize(0);
+            return;
+        }
+        hasher.write_usize(end - start + 1);
+        for i in start..=end {
+            self.keys[i].hash(hasher);
+        }
     }
 
-    fn place(&mut self, range: Range<usize>) {
-        let total = self.prefix(self.keys.len());
-        let (start, end) = (range.start, range.end.max(range.start));
-        self.range = start..end;
-        self.before = self.prefix(start);
-        self.after = if start < end { total - self.row_end(end) } else { total - self.before };
+    /// Computes an `FxHasher` digest of `self.keys[range]`, matching `hash_keys(&keys[range])`.
+    #[inline]
+    pub(crate) fn hash_keys_range(&self, range: std::ops::RangeInclusive<usize>) -> u64 {
+        use std::hash::Hasher as _;
+        let mut h = rustc_hash::FxHasher::default();
+        self.hash_key_range(range, &mut h);
+        h.finish()
     }
 
-    fn anchor_at(&self, offset: f32) -> Option<(String, f32)> {
-        let range = self.visible_range(offset, false);
-        let sums = self.sums();
-        range.into_iter().find(|&i| self.rows[&self.keys[i]].height.is_some())
-            .map(|i| (self.keys[i].clone(), self.pad_top + sums[i]))
-            .or_else(|| self.first_visible(offset, |_| true))
+    #[inline]
+    pub(crate) fn take_splice_mid_keys(&mut self) -> Vec<RowKey> {
+        let mut buf = std::mem::take(&mut self.splice_scratch.mid_keys);
+        buf.clear();
+        buf
     }
 
-    /// The rows within the overscan around `offset`: rows ending at or above its top go, rows
-    /// starting above its bottom stay.
-    fn overscan(&self, offset: f32) -> (usize, usize) {
-        let lo = offset - self.viewport * OVERSCAN;
-        let hi = offset + self.viewport * (1.0 + OVERSCAN);
-        let sums = self.sums();
-        let start = sums[1..].partition_point(|&s| self.pad_top + s - self.gap <= lo);
-        (start, sums[..self.keys.len()].partition_point(|&s| self.pad_top + s < hi))
+    #[inline]
+    pub(crate) fn return_splice_mid_keys(&mut self, mut buf: Vec<RowKey>) {
+        buf.clear();
+        if buf.capacity() > 4096 {
+            buf.shrink_to(256);
+        }
+        self.splice_scratch.mid_keys = buf;
     }
+}
 
-    /// How tall the mounted rows outside the overscan around `offset` are: rows that grew since
-    /// the window was picked and lay out for nothing.
-    pub(crate) fn spare(&self, offset: f32, pinned: bool) -> f32 {
-        if pinned || self.keys.is_empty() { return 0.0; }
-        let (start, end) = self.overscan(offset.min(self.max_offset()));
-        let above = self.prefix(start.min(self.range.end)) - self.prefix(self.range.start.min(start));
-        let below = self.row_end(self.range.end) - self.row_end(end.max(self.range.start).min(self.range.end));
-        above.max(0.0) + below.max(0.0)
+#[derive(Debug)]
+struct GridStyleCache {
+    base: rune_taffy::CompactStyle,
+    cols: usize,
+    cell_w_bits: u32,
+    pad_start_bits: u32,
+    pad_end_bits: u32,
+    resolved: rune_taffy::CompactStyle,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct GridStyleCacheSlot(Option<Box<GridStyleCache>>);
+
+impl Clone for GridStyleCacheSlot {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(None)
     }
+}
 
-    pub fn anchor_delta(&self) -> f32 {
-        let Some((key, old)) = &self.anchor else { return 0.0 };
-        let Some(i) = self.index_of(key) else { return 0.0 };
-        self.pad_top + self.prefix(i) - old
-    }
-
-    pub fn needs_window(&self, offset: f32, pinned: bool) -> bool {
-        if self.keys.is_empty() { return false; }
-        if pinned { return self.range.end != self.keys.len(); }
-        let edge = self.viewport * if self.indexed { INDEXED_EDGE } else { 0.5 };
-        let top = self.pad_top + self.before;
-        let bottom = self.pad_top + self.row_end(self.range.end);
-        (self.range.start > 0 && offset < top + edge)
-            || (self.range.end < self.keys.len() && offset + self.viewport > bottom - edge)
+impl GridStyleCacheSlot {
+    /// Counts only the uniquely owned `Box<GridStyleCache>` wrapper: `resolved`'s shared
+    /// `Rc<ColdStyle>` is already accounted by `LayoutStore::storage_stats` (`rune.runtime.layout`),
+    /// and `base` is either inline or shared with the originating element/memo.
+    #[inline]
+    pub(super) fn estimated_bytes(&self) -> usize {
+        self.0.as_ref().map_or(0, |_| size_of::<GridStyleCache>())
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{col, el};
+mod anchor_tests;
 
-    #[test]
-    fn gaps_surround_a_virtual_window_without_a_trailing_gap() {
-        let mut v = VirtualList::default();
-        v.set_estimate(20.0);
-        v.set_gap(7.0);
-        v.set_keys((0..100).map(|i| format!("r{i}")).collect(), 0, None);
-        v.viewport = 40.0;
-        assert_eq!(v.prefix(100), 2693.0);
-        assert_eq!(v.prefix(50), 1350.0);
-        assert_eq!(v.row_end(50), 1343.0);
-        // In a gap the next row is the first visible row, not the one above it.
-        assert_eq!(v.first_visible(21.0, |_| true), Some(("r1".into(), 27.0)));
-        v.select(1350.0, false, None);
-        let n = v.range.len();
-        let mounted = n as f32 * 20.0 + n.saturating_sub(1) as f32 * 7.0;
-        assert_eq!(v.before + mounted + v.after, 2693.0);
-        assert_eq!(v.before, v.range.start as f32 * 27.0);
-        v.set_height("r0", 35.0);
-        assert_eq!(v.prefix(50), 1365.0, "measured heights replace only the estimate, not the gap");
-        v.set_gap(3.0);
-        assert_eq!(v.prefix(100), 2312.0, "a changed gap invalidates prefix sums");
-        v.set_keys(Vec::new(), 1, None);
-        assert_eq!(v.prefix(0), 0.0);
-    }
+#[cfg(test)]
+mod axis_tests;
 
-    #[test]
-    fn growth_gap_uses_the_vertical_axis_only() {
-        assert_eq!(gap_y(&col().gaps(7.0, 19.0).style), 7.0);
-        assert_eq!(gap_y(&crate::row().gaps(7.0, 19.0).style), 0.0);
-    }
+#[cfg(test)]
+mod extent_index_tests;
 
-    #[test]
-    fn an_absolute_child_is_bounded_only_when_pinned_top_and_bottom() {
-        let children = [
-            el().pin(Some(0.0), Some(10.0), Some(0.0), Some(20.0)),
-            el().absolute(0.0, 10.0),
-            el().h(40.0),
-            el(),
-        ];
-        let parent = col().h(100.0).pt(5.0);
-        let bounds = child_bounds(&parent.style, false, 100.0, &children);
-        assert_eq!(bounds.of(&children[0]), 70.0, "between its insets in the padding box");
-        assert_eq!(bounds.of(&children[1]), f32::INFINITY, "free to grow past its parent");
-        assert_eq!(bounds.of(&children[3]), 55.0, "in flow, what padding and the fixed sibling leave");
-    }
-}
+#[cfg(test)]
+mod heights_tests;
+
+#[cfg(test)]
+mod lazy_resize_edge_tests;
+
+#[cfg(test)]
+mod lazy_resize_tests;
+
+#[cfg(test)]
+mod overscan_tests;
+
+#[cfg(test)]
+mod packing_tests;
+
+#[cfg(test)]
+mod rebase_tests;
+
+#[cfg(test)]
+mod rekey_tests;
+
+#[cfg(test)]
+mod mounted_tests;
+
+#[cfg(test)]
+mod precision_tests;
+
+#[cfg(test)]
+mod sections_tests;
+
+#[cfg(test)]
+mod sticky_tests;
+
+#[cfg(test)]
+mod tests;

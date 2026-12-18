@@ -60,7 +60,7 @@ fn the_window_title_leads_with_the_tab_on_screen() {
     rt.update(|s, tx| {
         let model = &mut s.hosts[0].model;
         model.views.get_mut("s").unwrap().windows[1].label =
-            Some(rex_linux::connection::DEFAULT_TAB_LABEL.into());
+            Some(rex_rune::connection::DEFAULT_TAB_LABEL.into());
         model
             .titles
             .insert("block:b".into(), ("vim notes".into(), None));
@@ -80,15 +80,12 @@ fn the_window_title_leads_with_the_tab_on_screen() {
 fn sidebar_names_session_groups_instead_of_counting_tabs() {
     let (mut ws, _rx) = tabbed_workspace("single");
     ws.sidebar.set_open(true);
+    ws.settings.vertical_tabs = true;
     let rt = runtime(ws);
-    assert!(has(&rt, "session-group:0:s"));
     assert!(has(&rt, "sidebar-tab:0:s:single"));
     assert!(has(&rt, "sidebar-tab:0:s:split"));
-    assert!(!rt.elements().iter().any(|e| {
-        e.key
-            .as_deref()
-            .is_some_and(|k| k.starts_with("session-count:"))
-    }));
+    // The rows name their session ("single", "split"); a count is only beside the name.
+    assert!(has(&rt, "sidebar-tab-name:0:s:single"));
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
@@ -122,8 +119,8 @@ fn the_identity_chip_fits_its_words_and_names_the_host_only_when_it_matters() {
     assert!(!has(&rt, "identity-host"));
     assert_eq!(element_text(&rt, "identity"), ["dev"]);
     let short = rect(&rt, "identity");
-    assert_eq!(short[2], 120., "a short name keeps the floor");
-    assert_eq!(short[3], 34.);
+    assert_eq!(short[2], 112., "a short name keeps the floor");
+    assert_eq!(short[3], 28.);
 
     // A longer name widens the chip; a very long one stops at the cap and truncates.
     rt.update(|s, _| {
@@ -131,23 +128,23 @@ fn the_identity_chip_fits_its_words_and_names_the_host_only_when_it_matters() {
     });
     settle(&mut rt);
     let wider = rect(&rt, "identity")[2];
-    assert!(wider > 120. && wider < 210., "{wider}");
+    assert!(wider > 112. && wider < 264., "{wider}");
     rt.update(|s, _| {
         s.hosts[0].model.views.get_mut("s").unwrap().label =
             Some("a-session-with-a-name-far-too-long-for-any-toolbar".into())
     });
     settle(&mut rt);
-    assert_eq!(rect(&rt, "identity")[2], 210.);
+    assert_eq!(rect(&rt, "identity")[2], 264.);
     let tabs = rect(&rt, "tab-track");
     assert!(
-        (tabs[0] - (rect(&rt, "identity")[0] + 210. + 8.)).abs() < 0.5,
+        (tabs[0] - (rect(&rt, "identity")[0] + 264. + 6.)).abs() < 0.5,
         "the tab track follows the chip: {tabs:?}"
     );
 
     // A second connected host: the name could be either's, so the host is named.
     rt.update(|s, _| s.hosts[1].model.connected = true);
     settle(&mut rt);
-    assert_eq!(element_text(&rt, "identity-host"), ["test-0"]);
+    assert_eq!(element_text(&rt, "identity-host"), ["· test-0"]);
 
     // Trouble is always worth words.
     rt.update(|s, _| {
@@ -155,9 +152,62 @@ fn the_identity_chip_fits_its_words_and_names_the_host_only_when_it_matters() {
         s.hosts[0].model.connected = false;
     });
     settle(&mut rt);
+    assert_eq!(element_text(&rt, "identity-host"), ["· Reconnecting"]);
+    rt.update(|s, _| s.hosts[0].model.selected = None);
+    settle(&mut rt);
     assert_eq!(
-        element_text(&rt, "identity-host"),
-        ["test-0 · Reconnecting"]
+        element_text(&rt, "identity"),
+        ["Choose session", "· Reconnecting"]
+    );
+    let words = rune::text::measure("Choose session", &[], crate::app::theme::medium(12.5), None).0;
+    let detail = rect(&rt, "identity-host");
+    let identity = rect(&rt, "identity");
+    assert!(detail[0] - identity[0] >= 8. + 14. + 6. + words - 0.5);
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn a_busy_minimum_toolbar_keeps_the_session_name_before_the_host_suffix() {
+    let mut ws = workspace_hosts(2);
+    let _a = capture_host(&mut ws, 0);
+    let _b = capture_host(&mut ws, 1);
+    let (mut source, _rx) = tabbed_workspace("single");
+    let mut view = source.hosts[0].model.views.remove("s").unwrap();
+    view.label = Some("Orchard".into());
+    ws.hosts[0].model.connected = true;
+    ws.hosts[1].model.connected = true;
+    ws.hosts[0].model.selected = Some("s".into());
+    ws.hosts[0].model.views.insert("s".into(), view);
+    super::key_mode_tests::with_download(&mut ws);
+    let mut rt = runtime_at(ws, (640., 480.));
+    for _ in 0..60 {
+        rt.frame(1. / 60.);
+    }
+    assert!(has(&rt, "download-chip"));
+    assert_eq!(element_text(&rt, "identity"), ["Orchard"]);
+    let elements = rt.elements();
+    let identity = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("identity"))
+        .unwrap();
+    assert!(
+        identity
+            .label
+            .as_deref()
+            .unwrap()
+            .contains("Orchard · test-0")
+    );
+    assert!(
+        identity
+            .help
+            .as_deref()
+            .unwrap()
+            .contains("Orchard · test-0")
+    );
+    assert!(
+        elements
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Orchard") && e.rect[2] >= 48.)
     );
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
@@ -226,10 +276,10 @@ fn the_pane_menu_offers_four_sides_in_groups_and_commands_adds_best_fit_and_focu
             "Split down",
             "Split up",
             "Zoom pane",
-            "Float or dock pane",
-            "Minimize floating pane",
             "Rename pane…",
             "Copy pane ID",
+            "Download file…",
+            "Listening ports…",
             "Clear terminal",
             "Reset terminal",
             "Reconnect terminal",
@@ -310,21 +360,22 @@ fn focus_moves_through_a_tabs_panes_and_needs_a_second_pane() {
 #[test]
 fn font_size_actions_step_one_point_within_range_and_say_so_once() {
     let mut ws = workspace();
-    assert_eq!(ws.settings.font_size, 15.);
+    let default = Settings::default().font_size;
+    assert_eq!(ws.settings.font_size, default);
     run(&mut ws, font_size::INCREASE, Value::Null);
-    assert_eq!(ws.settings.font_size, 16.);
-    assert_eq!(notices(&ws), ["Terminal font 16 pt"]);
+    assert_eq!(ws.settings.font_size, default + 1.);
+    assert_eq!(notices(&ws), [format!("Terminal font {} pt", default + 1.)]);
     run(&mut ws, font_size::DECREASE, Value::Null);
     run(&mut ws, font_size::DECREASE, Value::Null);
-    assert_eq!(ws.settings.font_size, 14.);
+    assert_eq!(ws.settings.font_size, default - 1.);
     assert_eq!(
         notices(&ws),
-        ["Terminal font 14 pt"],
+        [format!("Terminal font {} pt", default - 1.)],
         "one notice, replaced"
     );
     assert_eq!(
         Settings::load(&ws.settings_path).unwrap().font_size,
-        14.,
+        default - 1.,
         "saved"
     );
 
@@ -340,8 +391,11 @@ fn font_size_actions_step_one_point_within_range_and_say_so_once() {
     assert_eq!(notices(&ws), ["Terminal font 8 pt · minimum"]);
 
     run(&mut ws, font_size::RESET, Value::Null);
-    assert_eq!(ws.settings.font_size, 15.);
-    assert_eq!(notices(&ws), ["Terminal font 15 pt · default"]);
+    assert_eq!(ws.settings.font_size, default);
+    assert_eq!(
+        notices(&ws),
+        [format!("Terminal font {} pt · default", default)]
+    );
     assert_eq!(ws.settings.ui_scale, 1., "interface zoom is untouched");
     std::fs::remove_file(&ws.settings_path).ok();
 }
@@ -349,16 +403,17 @@ fn font_size_actions_step_one_point_within_range_and_say_so_once() {
 #[test]
 fn font_size_keys_are_the_users_to_bind_and_ctrl_keys_still_zoom_the_interface() {
     let mut rt = runtime(workspace());
+    let default = Settings::default().font_size;
     // No default: Ctrl Alt = / + / - / 0 are the terminal program's keys, as they were.
     for name in ['=', '+', '-', '0'] {
         key(&mut rt, Key::Command(name), mods(true, true, false));
     }
-    assert_eq!(rt.state.settings.font_size, 15.);
+    assert_eq!(rt.state.settings.font_size, default);
     assert!(rt.state.notices.is_empty());
 
     // Bound in shortcuts.json they size the font, a point at a time.
     rt.update(|s, _| {
-        s.settings.shortcut_file.overrides = rex_linux::keymap::Overrides::parse(&json!([
+        s.settings.shortcut_file.overrides = rex_rune::keymap::Overrides::parse(&json!([
             {"keys":"ctrl+alt+=","action":font_size::INCREASE},
             {"keys":"ctrl+alt+-","action":font_size::DECREASE},
             {"keys":"ctrl+alt+0","action":font_size::RESET}
@@ -368,16 +423,16 @@ fn font_size_keys_are_the_users_to_bind_and_ctrl_keys_still_zoom_the_interface()
     });
     key(&mut rt, Key::Command('='), mods(true, true, false));
     key(&mut rt, Key::Command('='), mods(true, true, false));
-    assert_eq!(rt.state.settings.font_size, 17.);
+    assert_eq!(rt.state.settings.font_size, default + 2.);
     key(&mut rt, Key::Command('-'), mods(true, true, false));
-    assert_eq!(rt.state.settings.font_size, 16.);
+    assert_eq!(rt.state.settings.font_size, default + 1.);
     key(&mut rt, Key::Command('0'), mods(true, true, false));
-    assert_eq!(rt.state.settings.font_size, 15.);
+    assert_eq!(rt.state.settings.font_size, default);
     assert_eq!(rt.state.settings.ui_scale, 1.);
 
     key(&mut rt, Key::Command('='), mods(true, false, false));
     assert_eq!(rt.state.settings.ui_scale, 1.1, "Ctrl = is interface zoom");
-    assert_eq!(rt.state.settings.font_size, 15.);
+    assert_eq!(rt.state.settings.font_size, default);
     key(&mut rt, Key::Command('0'), mods(true, false, false));
     assert_eq!(rt.state.settings.ui_scale, 1.);
     std::fs::remove_file(&rt.state.settings_path).ok();
@@ -454,17 +509,14 @@ fn the_new_actions_are_registered_bindable_and_denied_in_view_only_mode() {
     ] {
         let spec = actions::find(name).unwrap_or_else(|| panic!("{name} is not registered"));
         assert!(
-            matches!(
-                spec.remote(),
-                actions::Remote::Never(_) | actions::Remote::Workspace
-            ),
+            matches!(spec.remote(), actions::Remote::Never(_)),
             "{name} must not be available under view-only consent"
         );
         assert!(spec.accepts(&Value::Null) && spec.accepts(&json!({})));
         assert!(!spec.accepts(&json!({"extra":1})), "{name}");
     }
     // A user's shortcuts.json can bind them, with the split's new directions.
-    let overrides = rex_linux::keymap::Overrides::parse(&json!([
+    let overrides = rex_rune::keymap::Overrides::parse(&json!([
         {"keys":"ctrl+alt+]","action":"pane.focus_next"},
         {"keys":"ctrl+alt+enter","action":"pane.split","args":{"direction":"best_fit"}},
         {"keys":"f1","action":"client.help"}

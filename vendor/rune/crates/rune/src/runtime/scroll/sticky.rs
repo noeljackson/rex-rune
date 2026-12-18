@@ -1,4 +1,4 @@
-//! `El::sticky_top`, `El::sticky_bottom` and `El::sticky_left`: elements held to an edge of
+//! `El::sticky_top`, `El::sticky_bottom`, `El::sticky_left` and `El::sticky_right`: elements held to an edge of
 //! their scroll viewport while their parent is in view (CSS `position: sticky`), and
 //! `Tx::keep_on_screen`, which holds an element where it shows across a commit.
 //!
@@ -9,326 +9,123 @@ use super::*;
 use crate::el::StickyEdge;
 
 /// No viewport band and no parent box: nothing to stick within.
-pub(super) const UNBOUNDED: [f32; 8] = [f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY];
+pub(in crate::runtime) const UNBOUNDED: [f32; 8] = [f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY];
 
 /// Points of shift over which `El::stuck_shadow` fades in.
-pub(super) const SHADOW_RAMP: f32 = 8.0;
+pub(in crate::runtime) const SHADOW_RAMP: f32 = 8.0;
 
-/// One `Tx::keep_on_screen` anchor captured before a commit.
-#[derive(Clone)]
-pub(super) struct Keep {
-    pub path: String,
-    pub viewport: String,
-    pub was: f32,
-    /// When the element lives inside a virtual row: `(virtual_list_path, row_key, y_in_row)`.
-    pub virtual_row: Option<(String, String, f32)>,
-    /// The element, or the header it's in, was stuck to the top: it stays there for the commit.
-    pub hold: Option<Hold>,
-}
-
-/// A header stuck to the top when a `Tx::keep_on_screen` commit started. Until the motion
-/// settles it sticks `inset` points below its viewport's top whether or not it's still sticky,
-/// bounded by the bottom of the growth row it's drawn in rather than its parent's new layout, so
-/// the rows under it fold up to it before the scroll moves, on the same frame.
-#[derive(Clone)]
-pub(super) struct Hold {
-    pub path: String,
-    pub inset: f32,
-}
-
-/// One `Tx::scroll_into_view` or `Tx::scroll_center` request that follows its target while the
-/// viewport's subtree moves.
-#[derive(Clone)]
-pub(super) struct Reveal {
-    pub scope: Option<String>,
-    pub key: String,
-    pub viewport: String,
-    pub center: bool,
-    /// Whether this reveal lands at the bottom of a `stick_bottom` viewport.
-    pub at_end: bool,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Align, Live, Side, col, el, row};
-
-    #[derive(Default)]
-    struct FollowState {
-        height: f32,
-        removed: bool,
-        hidden: bool,
-        streaming: bool,
-    }
-
-    fn follow_view(s: &FollowState, _: &mut Cx<FollowState>) -> El {
-        if s.hidden { return el(); }
-        let mut stack = col().key("stack").w_full().growth(GrowthSpec::default())
-            .child(el().key("lead").w_full().h(400.0))
-            .child(el().key("grow").w_full().h(s.height).streaming(s.streaming));
-        if !s.removed { stack = stack.child(el().key("tail").w_full().h(35.0)); }
-        col().key("scroll").size(300.0, 200.0).scroll(ScrollSpec { stick_bottom: true }).child(stack)
-    }
-
-    fn following(keep: bool) -> Runtime<FollowState> {
-        let mut rt = Runtime::new(FollowState { height: 37.0, ..Default::default() }, follow_view, (300.0, 200.0), Env::default());
-        rt.frame(0.0);
-        rt.update(move |s, tx| {
-            s.height = 130.0;
-            if keep { tx.keep_on_screen("tail"); } else { tx.scroll_into_view("tail"); }
-        });
-        rt.frame(1.0 / 120.0);
-        rt
-    }
-
-    fn scroll(rt: &Runtime<FollowState>) -> &ScrollState {
-        &rt.scrolls[&rt.node("scroll").unwrap().id]
-    }
-
-    #[test]
-    fn completed_reveal_and_keep_repin_the_end_and_go_idle() {
-        for keep in [false, true] {
-            let mut rt = following(keep);
-            if !keep { assert!(!scroll(&rt).pinned()); }
-            for _ in 0..240 { rt.frame(1.0 / 120.0); }
-            assert!(rt.requests.is_empty());
-            assert!(!rt.animating);
-            assert!(scroll(&rt).pinned(), "the completed hold returns the end to stick_bottom");
-            rt.update(|s, _| { s.height = 230.0; s.streaming = true; });
-            for _ in 0..60 {
-                rt.frame(1.0 / 120.0);
-                assert!(scroll(&rt).pinned());
-                assert!((scroll(&rt).offset - scroll(&rt).max).abs() < 0.05);
-            }
-        }
-    }
-
-    #[test]
-    fn all_scroll_input_and_later_destinations_cancel_a_reveal() {
-        for input in 0..5 {
-            let mut rt = following(false);
-            assert!(rt.requests.reveals().next().is_some());
-            match input {
-                0 => rt.wheel_xy(100.0, 100.0, 0.0, 50.0),
-                1 => { let i = rt.node_index[&rt.node("scroll").unwrap().id]; rt.page_to(i, |_, _, _| 0.0); }
-                2 => rt.wheel(100.0, 100.0, 50.0),
-                3 => rt.fling(100.0, 100.0, 100.0),
-                _ => rt.update(|_, tx| { tx.scroll_into_view("tail"); tx.scroll_to_y("scroll", 0.0); }),
-            }
-            if input != 4 { assert!(rt.requests.reveals().next().is_none(), "input {input} cancels at arrival, even before wheel dispatch"); }
-            rt.frame(1.0 / 120.0);
-            assert!(rt.requests.reveals().next().is_none(), "input {input} cancels the reveal");
-            let offset = scroll(&rt).offset;
-            if input != 3 {
-                for _ in 0..60 { rt.frame(1.0 / 120.0); }
-                assert!((scroll(&rt).offset - offset).abs() < 0.05, "no reveal fights input {input}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_missing_reveal_target_or_viewport_is_pruned_during_other_growth() {
-        for hidden in [false, true] {
-            let mut rt = following(false);
-            rt.update(move |s, _| { s.removed = true; s.hidden = hidden; s.height = 300.0; });
-            rt.frame(1.0 / 120.0);
-            assert!(rt.requests.reveals().next().is_none(), "missing targets must not wait for unrelated growth");
-            for _ in 0..240 { rt.frame(1.0 / 120.0); }
-            assert!(!rt.animating);
-        }
-    }
-
-    #[test]
-    fn instant_only_overrides_scroll_requests_in_that_commit() {
-        let mut rt = Runtime::new(FollowState { height: 37.0, ..Default::default() }, follow_view, (300.0, 200.0), Env::default());
-        rt.frame(0.0);
-        rt.update(|_, tx| tx.scroll_to("scroll", 0.0, 0.0));
-        rt.frame(1.0 / 120.0);
-        assert!(scroll(&rt).glide_to().is_some());
-        rt.update(|_, tx| tx.instant());
-        rt.frame(1.0 / 120.0);
-        assert!(scroll(&rt).glide_to().is_some(), "an unrelated instant commit leaves an existing glide alone");
-        rt.update(|_, tx| { tx.instant(); tx.scroll_to("scroll", 0.0, 100.0); });
-        rt.frame(1.0 / 120.0);
-        assert!(scroll(&rt).glide_to().is_none());
-        assert!((scroll(&rt).offset - 100.0).abs() < 0.05);
-        rt.update(|_, tx| { tx.instant(); tx.scroll_to_bottom("scroll"); });
-        rt.frame(1.0 / 120.0);
-        assert!(scroll(&rt).glide().is_none());
-        assert!((scroll(&rt).offset - scroll(&rt).max).abs() < 0.05);
-    }
-
-    #[test]
-    fn revealing_an_already_visible_row_stops_a_running_glide() {
-        let mut rt = Runtime::new(FollowState { height: 37.0, ..Default::default() }, follow_view, (300.0, 200.0), Env::default());
-        rt.frame(0.0);
-        rt.update(|_, tx| tx.scroll_to("scroll", 0.0, 0.0));
-        rt.frame(0.0);
-        assert!(scroll(&rt).glide_to().is_some());
-        rt.update(|_, tx| tx.scroll_into_view("tail"));
-        rt.frame(1.0 / 120.0);
-        assert!(scroll(&rt).glide().is_none() && scroll(&rt).glide_to().is_none());
-        assert!((scroll(&rt).offset - scroll(&rt).max).abs() < 0.05);
-        assert!(!rt.animating);
-    }
-
-    #[test]
-    fn revealing_another_viewport_does_not_move_a_virtual_reading_anchor() {
-        fn view(_: &[f32; 2], _: &mut Cx<[f32; 2]>) -> El {
-            row().size(600.0, 200.0).children((0..2).map(|list| {
-                col().key(format!("scroll{list}")).size(300.0, 200.0).scroll(ScrollSpec { stick_bottom: false })
-                    .child(col().key(format!("stack{list}")).w_full().growth(GrowthSpec::default())
-                        .virtual_rows(12, 50.0,
-                            move |_: &[f32; 2], i| format!("r{list}-{i}").into(),
-                            move |s: &[f32; 2], i| el().w_full().h(if i == 1 { s[list] } else { 50.0 })))
-            }))
-        }
-        let mut rt = Runtime::new([50.0; 2], view, (600.0, 200.0), Env::default());
-        rt.frame(0.0);
-        rt.update(|_, tx| tx.scroll_to_y("scroll1", 150.0));
-        for _ in 0..30 { rt.frame(1.0 / 120.0); }
-        let y = |rt: &Runtime<[f32; 2]>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some("r1-3")).unwrap().rect[1];
-        let was = y(&rt);
-        for height in [100.0, 30.0] {
-            rt.update(move |s, tx| { s[1] = height; tx.scroll_into_view("r0-4"); });
-            for _ in 0..60 {
-                rt.frame(1.0 / 120.0);
-                assert!((y(&rt) - was).abs() < 0.05, "the reader's row moved after height {height}: {} vs {was}", y(&rt));
-            }
-        }
-    }
-
-    #[test]
-    fn sticky_left_holds_a_header_to_the_viewport_while_content_scrolls_sideways() {
-        struct S {
-            pressed: usize,
-            offset: Live<[f32; 2]>,
-        }
-        fn view(s: &S, _: &mut Cx<S>) -> El {
-            col().size(300.0, 200.0)
-                .child(col().key("scroll").size(300.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).scroll_xy()
-                    .child(col().key("content").min_w(1000.0)
-                        .child(row().key("header").w(300.0).h(30.0).justify_end().items_center().fill(Color::WHITE).sticky_left(0.0)
-                            .live_offset(&s.offset)
-                            .child(el().key("action").size(40.0, 20.0).focusable(true).help("Run action").on_press(|s: &mut S| s.pressed += 1)))
-                        .child(el().w_full().h(600.0))))
-                .child(el().key("pop").size(50.0, 20.0).anchored("action", Side::Bottom, Align::End, 0.0))
-        }
-        let mut rt = Runtime::new(S { pressed: 0, offset: Live::new([0.0, 0.0]) }, view, (300.0, 200.0), Env::default());
-        rt.frame(0.0);
-        rt.wheel_xy(100.0, 100.0, -250.0, 0.0);
-        for _ in 0..60 { rt.frame(1.0 / 60.0); }
-        let els = rt.elements();
-        let h = els.iter().find(|e| e.key.as_deref() == Some("header")).unwrap();
-        assert_eq!(h.rect[0], 0.0);
-        assert_eq!(h.stuck, 250.0);
-
-        // A control at the trailing end of the shifted header is clickable, focusable and anchors
-        // overlays and tooltips at its shifted viewport coordinates.
-        let action = els.iter().find(|e| e.key.as_deref() == Some("action")).unwrap();
-        assert_eq!(action.rect, [260.0, 5.0, 40.0, 20.0]);
-        let pop = els.iter().find(|e| e.key.as_deref() == Some("pop")).unwrap();
-        assert_eq!(pop.rect[0], 242.0, "anchored overlay follows sticky_left shift (kept 8pt inside viewport)");
-
-        rt.pointer_move(280.0, 15.0);
-        rt.frame(0.0);
-        rt.frame(rt.help_delay);
-        assert!(rt.help_tooltip().is_some(), "tooltip shows on shifted sticky_left child");
-        rt.pointer_down(280.0, 15.0);
-        rt.pointer_up(280.0, 15.0);
-        rt.frame(0.0);
-        assert_eq!(rt.state.pressed, 1, "shifted header action takes press after sideways scroll");
-
-        // `live_offset` on a sticky_left element translates from the stuck position rather than
-        // being clamped away by the sticky edge.
-        rt.state.offset.set([-12.0, 4.0]);
-        rt.frame(0.0);
-        let h = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("header")).unwrap();
-        assert_eq!((h.rect[0], h.rect[1], h.stuck), (-12.0, 4.0, 250.0));
-    }
-
-    #[test]
-    fn sticky_left_inside_nested_scrollers_moves_vertically_and_stops_at_parent_right() {
-        fn view(_: &(), _: &mut Cx<()>) -> El {
-            col().key("vscroll").size(300.0, 200.0).scroll(ScrollSpec { stick_bottom: false })
-                .child(col().w_full()
-                    .child(el().w_full().h(50.0))
-                    .child(col().key("hscroll").w(300.0).h(100.0).scroll(ScrollSpec { stick_bottom: false }).scroll_x()
-                        .child(row().key("band").w(500.0).h(40.0).pr(20.0)
-                            .child(el().key("pin").w(100.0).h(40.0).sticky_left(10.0))))
-                    .child(el().w_full().h(400.0)))
-        }
-        let mut rt = Runtime::new((), view, (300.0, 200.0), Env::default());
-        rt.frame(0.0);
-        // Scroll horizontally inside `hscroll` and vertically in `vscroll`.
-        rt.wheel_xy(150.0, 80.0, -120.0, 0.0);
-        rt.wheel(150.0, 80.0, -30.0);
-        for _ in 0..60 { rt.frame(1.0 / 60.0); }
-        let pin = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("pin")).unwrap();
-        assert_eq!(pin.rect[0], 10.0, "held at inset from horizontal viewport's left");
-        assert_eq!(pin.rect[1], 20.0, "scrolled vertically with its outer row");
-        assert_eq!(pin.stuck, 130.0);
-    }
-
-    #[test]
-    fn cached_section_with_sticky_descendant_stays_live_on_scroll() {
-        fn view(_: &(), _: &mut Cx<()>) -> El {
-            col().key("scroll").size(300.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).scroll_xy()
-                .child(col().key("cached").w_full().cache()
-                    .child(el().key("header").w_full().h(30.0).fill(Color::WHITE).sticky_top(0.0))
-                    .child(el().key("left").w(300.0).h(30.0).fill(Color::WHITE).sticky_left(0.0))
-                    .child(el().w_full().h(600.0)))
-        }
-        let mut rt = Runtime::new((), view, (300.0, 200.0), Env::default());
-        rt.frame(0.0);
-        rt.wheel_xy(100.0, 100.0, -80.0, -100.0);
-        rt.frame(0.0);
-        let cached = rt.nodes.iter().position(|n| n.key.as_deref() == Some("cached")).unwrap();
-        assert!(rt.cache_live_scratch[cached], "sticky contents must not reuse a frozen raster");
-        assert!(!rt.node_caches.contains_key(&rt.nodes[cached].id));
-        let h = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("header")).unwrap();
-        assert_eq!(h.rect[1], 0.0);
-        assert_eq!(h.stuck, 100.0);
-    }
-}
+mod keeps;
+pub(in crate::runtime) use keeps::{Hold, Keep, Reveal, keep_y};
 
 /// The nearest vertical scroll viewport around node `i` of `nodes`.
 fn vertical_viewport(nodes: &[Node], i: usize) -> Option<usize> {
-    std::iter::successors(nodes[i].parent, |&p| nodes[p].parent)
+    std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent())
         .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y())
+}
+
+/// Phase-A rigid-translation regime for a vertical `.sticky_top` header inside a vertical scroll
+/// viewport (`PoseOnly` safe when `Unstuck` or `Pushed`, fails closed when `Clamped`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::runtime) enum StickyTopPhase {
+    /// Strictly before sticking (`y < y_stick`): sticky shift is constantly `0.0`.
+    Unstuck { y_stick: f64 },
+    /// Actively clamped (`y_stick <= y <= y_push`): sticky shift varies with `y`.
+    Clamped,
+    /// Strictly past push-out (`y > y_push`): sticky shift is constantly `(B_0 - T_0 - h).max(0.0)`.
+    Pushed { y_push: f64 },
+}
+
+/// Legacy scalar `ElementInfo::stuck` from `[dx, dy]`: vertical shift when non-zero,
+/// otherwise horizontal shift.
+#[inline]
+pub(in crate::runtime) fn scalar_stuck([dx, dy]: [f32; 2]) -> f32 {
+    if dy != 0.0 { dy } else { dx }
+}
+
+/// Peak magnitude of sticky shift across both axes, for `El::stuck_shadow` and
+/// `El::stuck_reveal`.
+#[inline]
+pub(in crate::runtime) fn max_stuck([dx, dy]: [f32; 2]) -> f32 {
+    dx.abs().max(dy.abs())
+}
+
+/// Resolve an authored horizontal sticky edge to its physical edge: mirrors `Left` <-> `Right`
+/// when node `i` sits inside a `Flow::Rtl` parent unless `El::unmirrored` keeps it physical,
+/// matching Rune's `El::pin` / child-placement mirroring rule.
+#[inline]
+pub(in crate::runtime) fn resolve_horizontal_edge(nodes: &[Node], i: usize, edge: StickyEdge) -> StickyEdge {
+    let mirror = nodes[i].parent().is_some_and(|p| {
+        nodes[p].flow() == crate::el::Flow::Rtl && nodes[i].pin() == crate::el::Pin::Flowing
+    });
+    if !mirror {
+        return edge;
+    }
+    match edge {
+        StickyEdge::Left => StickyEdge::Right,
+        StickyEdge::Right => StickyEdge::Left,
+        other => other,
+    }
 }
 
 /// How far a sticky box with edges `top`, `bottom`, `left` and `right` moves from where
 /// scrolling put it, along the edge's axis. `frame` holds its viewport's top and bottom, then
 /// its parent's content box top and bottom, then the same four for the horizontal axis.
-pub(super) fn shift(edge: StickyEdge, inset: f32, [top, bottom, left, right]: [f32; 4], frame: [f32; 8]) -> f32 {
-    let [band_top, band_bottom, box_top, box_bottom, band_left, _, _, box_right] = frame;
+pub(in crate::runtime) fn shift(edge: StickyEdge, inset: f32, [top, bottom, left, right]: [f32; 4], frame: [f32; 8]) -> f32 {
+    let [band_top, band_bottom, box_top, box_bottom, band_left, band_right, box_left, box_right] = frame;
     let d = match edge {
         StickyEdge::Left => (band_left + inset - left).min(box_right - right).max(0.0),
+        StickyEdge::Right => (band_right - inset - right).max(box_left - left).min(0.0),
         StickyEdge::Top => (band_top + inset - top).min(box_bottom - bottom).max(0.0),
         StickyEdge::Bottom => (band_bottom - inset - bottom).max(box_top - top).min(0.0),
     };
-    if d.is_finite() { d } else { 0.0 }
+    if !d.is_finite() || d == 0.0 { 0.0 } else { d }
 }
 
 /// Target rect of node `j` after its scroll viewports' offsets and any sticky shift on `j` or
 /// its ancestors, for `El::anchored`.
-pub(super) fn anchored_target(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, j: usize, viewport: (f32, f32)) -> [f32; 4] {
-    let mut t = nodes[j].target;
-    for [ox, oy] in scroll_offsets(scrolls, nodes, j) {
-        t[0] -= ox;
-        t[2] -= ox;
-        t[1] -= oy;
-        t[3] -= oy;
-    }
-    let [mut dx, mut dy] = target_shift(nodes, scrolls, j);
-    if let Some(anc) = std::iter::successors(Some(j), |&p| nodes[p].parent).find(|&p| nodes[p].above.is_some())
+pub(in crate::runtime) fn anchored_target(
+    nodes: &[Node],
+    tables: &types::NodeTables,
+    scrolls: &HashMap<NodeId, ScrollState>,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    j: usize,
+    viewport: (f32, f32),
+    win: [f32; 4],
+) -> [f32; 4] {
+    anchored_target_inner(nodes, tables, scrolls, virtuals, j, viewport, win, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) fn anchored_target_inner(
+    nodes: &[Node],
+    tables: &types::NodeTables,
+    scrolls: &HashMap<NodeId, ScrollState>,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    j: usize,
+    viewport: (f32, f32),
+    win: [f32; 4],
+    depth: usize,
+) -> [f32; 4] {
+    let raw = nodes[j].target;
+    let [sx, sy] = scrolled_delta_f64(nodes, scrolls, virtuals, j);
+    let mut t = [
+        (f64::from(raw[0]) + sx) as f32,
+        (f64::from(raw[1]) + sy) as f32,
+        (f64::from(raw[2]) + sx) as f32,
+        (f64::from(raw[3]) + sy) as f32,
+    ];
+    let [mut dx, mut dy] = target_shift(nodes, tables, scrolls, virtuals, j);
+    if depth < crate::runtime::anchor::MAX_ANCHOR_CHAIN
+        && let Some(anc) = std::iter::successors(Some(j), |&p| nodes[p].parent()).find(|&p| nodes[p].above.is_some())
         && let Some(a) = &nodes[anc].above
-        && let Some(k) = nodes[..anc].iter().position(|n| n.key.as_ref() == Some(&a.key))
+        && let Some(k) = super::anchor_index(nodes, anc, a)
     {
-        let at = anchored_target(nodes, scrolls, k, viewport);
+        let at = anchored_target_inner(nodes, tables, scrolls, virtuals, k, viewport, win, depth + 1);
+        let b = crate::runtime::anchor::boundary_index(nodes, anc);
+        let anc_win = if a.backdrop { [0.0, 0.0, viewport.0, viewport.1] } else { win };
+        let bounds = crate::runtime::anchor::anchor_bounds_depth(nodes, tables, scrolls, virtuals, b, viewport, anc_win, depth + 1);
         let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
-        let (ax, ay) = super::anchor_position(a, at, (w, h), viewport);
+        let (ax, ay, _, _) = super::anchor_position(a, at, (w, h), bounds);
         dx += ax - nodes[anc].target[0];
         dy += ay - nodes[anc].target[1];
     }
@@ -339,182 +136,289 @@ pub(super) fn anchored_target(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollSt
     t
 }
 
+#[inline]
+fn virtual_sticky_section<'a>(
+    nodes: &[Node],
+    virtuals: &'a HashMap<String, crate::el::virtual_list::VirtualList>,
+    node: usize,
+    parent: usize,
+    edge: StickyEdge,
+) -> Option<(&'a crate::el::virtual_list::VirtualList, f64, f64)> {
+    if edge != StickyEdge::Top || !nodes[parent].virtual_list() { return None; }
+    let key = nodes[node].key.as_deref()?;
+    let v = virtuals.get(nodes[parent].path.as_str())?;
+    let row_idx = v.index_of(key)?;
+    Some((v, v.item_offset(row_idx), v.section_end(row_idx)?))
+}
+
+fn ancestors_through(nodes: &[Node], start: usize, stop: usize) -> impl Iterator<Item = usize> + '_ {
+    std::iter::successors(Some(start), |&u| nodes[u].parent())
+        .take_while(move |&u| u != stop)
+        .chain(std::iter::once(stop))
+}
+
+/// Viewport-relative horizontal `(left, right, band_w, dx)` for sticky node `a` (child of `p`,
+/// inside horizontal scroll viewport `s`).
+fn sticky_horizontal_axis(
+    nodes: &[Node],
+    tables: &types::NodeTables,
+    scrolls: &HashMap<NodeId, ScrollState>,
+    (a, p, s): (usize, usize, usize),
+    (edge, inset): (StickyEdge, f32),
+) -> (f32, f32, f32, f32) {
+    let ox: f32 = ancestors_through(nodes, p, s)
+        .filter_map(|u| scrolls.get(&nodes[u].id).map(|st| st.x.shift() as f32))
+        .sum();
+    let st_x = nodes[s].target[0];
+    let band_w = nodes[s].target[2] - st_x;
+    let (box_left, box_right) = if p == s {
+        (f32::NEG_INFINITY, f32::INFINITY)
+    } else {
+        let pins = tables.node_inset(&nodes[p]);
+        (nodes[p].target[0] - st_x - ox + pins[0], nodes[p].target[2] - st_x - ox - pins[2])
+    };
+    let left = nodes[a].target[0] - st_x - ox;
+    let right = nodes[a].target[2] - st_x - ox;
+    let frame = [f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, 0.0, band_w, box_left, box_right];
+    (left, right, band_w, shift(edge, inset, [0.0, 0.0, left, right], frame))
+}
+
+/// Viewport-relative vertical `(top, bottom, band_h, dy)` for sticky node `a` (child of `p`,
+/// inside vertical scroll viewport `s`).
+fn sticky_vertical_axis(
+    nodes: &[Node],
+    tables: &types::NodeTables,
+    scrolls: &HashMap<NodeId, ScrollState>,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    (a, p, s): (usize, usize, usize),
+    (edge, inset, tail): (StickyEdge, f32, bool),
+    use_pinned: bool,
+) -> (f32, f32, f32, f32) {
+    let oy: f64 = ancestors_through(nodes, p, s)
+        .filter_map(|u| {
+            scrolls.get(&nodes[u].id).map(|st| if use_pinned && st.pinned() { st.max } else { st.offset })
+        })
+        .sum();
+    let st_y = nodes[s].target[1];
+    let band_h = nodes[s].target[3] - st_y;
+    let p_origin = if p == s { 0.0 } else { virtual_layout_origin_between_in(nodes, virtuals, p, Some(s)) };
+    let (box_top, box_bottom) = if p == s {
+        (f32::NEG_INFINITY, f32::INFINITY)
+    } else if let Some((v, sec_start, sec_end)) = virtual_sticky_section(nodes, virtuals, a, p, edge) {
+        let pins = tables.node_inset(&nodes[p]);
+        let base = f64::from(nodes[p].target[1] - st_y) + f64::from(pins[1] - v.taffy_before()) + p_origin;
+        ((base + (sec_start - oy)) as f32, (base + (sec_end - oy)) as f32)
+    } else {
+        let pins = tables.node_inset(&nodes[p]);
+        let p_extra = if nodes[p].virtual_list() {
+            virtuals.get(nodes[p].path.as_str()).filter(|v| !v.horizontal).map_or(0.0, crate::el::virtual_list::VirtualList::layout_extent_correction)
+        } else {
+            0.0
+        };
+        (
+            (f64::from(nodes[p].target[1] - st_y + pins[1]) + (p_origin - oy)) as f32,
+            (f64::from(nodes[p].target[3] - st_y - pins[3]) + (p_origin + p_extra - oy)) as f32,
+        )
+    };
+    let origin = p_origin + if nodes[p].virtual_list() { virtuals.get(nodes[p].path.as_str()).map_or(0.0, |v| v.layout_origin) } else { 0.0 };
+    let top = (f64::from(nodes[a].target[1] - st_y) + (origin - oy)) as f32;
+    let bottom = top + nodes[a].local.h;
+    let frame = [0.0, band_h, box_top, box_bottom, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY];
+    let dy = shift(edge, if tail { inset - (bottom - top) } else { inset }, [top, bottom, 0.0, 0.0], frame);
+    (top, bottom, band_h, dy)
+}
+
 /// Total sticky shift `[dx, dy]` on node `j` and its ancestors from `nodes`'s laid-out rects and
 /// `scrolls`.
-fn target_shift(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, j: usize) -> [f32; 2] {
+fn target_shift(
+    nodes: &[Node],
+    tables: &types::NodeTables,
+    scrolls: &HashMap<NodeId, ScrollState>,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    j: usize,
+) -> [f32; 2] {
     let mut total = [0.0; 2];
-    for a in std::iter::successors(Some(j), |&p| nodes[p].parent.filter(|_| nodes[p].above.is_none())) {
-        let Some((edge, inset, tail)) = nodes[a].sticky.as_ref().and_then(|s| Some((s.edge?, s.inset, s.tail))) else { continue };
-        let Some(p) = nodes[a].parent else { continue };
-        if edge == StickyEdge::Left {
-            let Some(s) = std::iter::successors(Some(p), |&u| nodes[u].parent)
-                .find(|&u| nodes[u].scroll.is_some() && nodes[u].scroll_axes.x()) else { continue };
-            let ox: f32 = std::iter::successors(Some(p), |&u| nodes[u].parent)
-                .take_while(|&u| u != s)
-                .chain(std::iter::once(s))
-                .filter_map(|u| scrolls.get(&nodes[u].id).map(|st| st.x.shift() as f32))
-                .sum();
-            let st_x = nodes[s].target[0];
-            let band_w = nodes[s].target[2] - st_x;
-            let (box_left, box_right) = if p == s {
-                (f32::NEG_INFINITY, f32::INFINITY)
-            } else {
-                (nodes[p].target[0] - st_x - ox + nodes[p].inset[0], nodes[p].target[2] - st_x - ox - nodes[p].inset[2])
-            };
-            let left = nodes[a].target[0] - st_x - ox;
-            let right = nodes[a].target[2] - st_x - ox;
-            let frame = [f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, 0.0, band_w, box_left, box_right];
-            total[0] += shift(edge, inset, [0.0, 0.0, left, right], frame);
-        } else {
-            let Some(s) = std::iter::successors(Some(p), |&u| nodes[u].parent)
-                .find(|&u| nodes[u].scroll.is_some() && nodes[u].scroll_axes.y()) else { continue };
-            let oy: f32 = std::iter::successors(Some(p), |&u| nodes[u].parent)
-                .take_while(|&u| u != s)
-                .chain(std::iter::once(s))
-                .filter_map(|u| scrolls.get(&nodes[u].id).map(|st| st.offset as f32))
-                .sum();
-            let st_y = nodes[s].target[1];
-            let band_h = nodes[s].target[3] - st_y;
-            let (box_top, box_bottom) = if p == s {
-                (f32::NEG_INFINITY, f32::INFINITY)
-            } else {
-                (nodes[p].target[1] - st_y - oy + nodes[p].inset[1], nodes[p].target[3] - st_y - oy - nodes[p].inset[3])
-            };
-            let top = nodes[a].target[1] - st_y - oy;
-            let bottom = nodes[a].target[3] - st_y - oy;
-            let frame = [0.0, band_h, box_top, box_bottom, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY];
-            total[1] += shift(edge, if tail { inset - (bottom - top) } else { inset }, [top, bottom, 0.0, 0.0], frame);
+    for a in std::iter::successors(Some(j), |&p| nodes[p].parent().filter(|_| nodes[p].above.is_none())) {
+        let Some(st_spec) = nodes[a].sticky.as_ref() else { continue };
+        let Some(p) = nodes[a].parent() else { continue };
+        if let Some((raw_edge, inset)) = st_spec.horizontal()
+            && let Some(s) = std::iter::successors(Some(p), |&u| nodes[u].parent())
+                .find(|&u| nodes[u].scroll.is_some() && nodes[u].scroll_axes.x())
+        {
+            let edge = resolve_horizontal_edge(nodes, a, raw_edge);
+            let (_, _, _, dx) = sticky_horizontal_axis(nodes, tables, scrolls, (a, p, s), (edge, inset));
+            total[0] += dx;
+        }
+        if let Some((edge, inset, tail)) = st_spec.vertical()
+            && let Some(s) = std::iter::successors(Some(p), |&u| nodes[u].parent())
+                .find(|&u| nodes[u].scroll.is_some() && nodes[u].scroll_axes.y())
+        {
+            let (_, _, _, dy) = sticky_vertical_axis(nodes, tables, scrolls, virtuals, (a, p, s), (edge, inset, tail), false);
+            total[1] += dy;
         }
     }
     total
 }
 
-impl<S: 'static> Runtime<S> {
-    /// Replay just one inherited fade edge without the nearest viewport's content-aware
-    /// fade. Explicit clips inside it and fades outside it still apply. Recursion follows
-    /// parents already painted this frame and needs no scratch allocation.
-    pub(super) fn sticky_fade(&self, i: usize, viewport: usize, slot: usize, paint: bool) -> (f32, f32) {
-        if i == viewport {
-            let up = self.nodes[i].parent.map_or(Inh::default(), |p| self.inh_scratch[p]);
-            return if paint { (up.paint_fade[slot], up.paint_fade_origin[slot]) }
-                else { (up.fade[slot], up.fade_origin[slot]) };
-        }
-        let n = &self.nodes[i];
-        let (width, origin) = self.sticky_fade(n.parent.unwrap(), viewport, slot, paint);
-        let mut widths = [0.0; 4];
-        let mut origins = NO_CLIP;
-        widths[slot] = width;
-        origins[slot] = origin;
-        let r = self.drawn[i].map(|v| v * self.env.scale);
-        let r = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
-        if let Some(clip) = n.vis.clip {
-            inherit_fade(&mut widths, &mut origins, r, clip.map(|v| v * self.inh_scratch[i].scale * self.env.scale));
-        }
-        if self.row_mask[i] >= 0.0 {
-            inherit_fade(&mut widths, &mut origins, r, [0.0, 0.0, 0.0, self.row_mask[i] * self.env.scale]);
-        }
-        // An isolation layer already consumed the parent's paint fade. Its descendants
-        // must not apply that same fade a second time.
-        if paint && self.inh_scratch[i].paint_fade[slot] == 0.0 { return (0.0, NO_CLIP[slot]); }
-        (widths[slot], origins[slot])
-    }
-
-    /// The nearest vertical scroll viewport around node `i`.
-    pub(super) fn viewport_of(&self, i: usize) -> Option<usize> {
-        vertical_viewport(&self.nodes, i)
-    }
-
-    /// Records where each `Tx::keep_on_screen` element showed on the last frame, before the
-    /// commit moves it.
-    pub(super) fn capture_keeps(&mut self, tx: &mut Tx) {
-        self.anchor_keeps(tx);
-        if tx.keep_on_screen.is_empty() { return; }
-        let keys = std::mem::take(&mut tx.keep_on_screen);
-        // The last frame's rects describe these nodes only until a commit replaces them.
-        if !self.built || self.drawn.len() != self.nodes.len() { return; }
-        for key in keys {
-            let found = (0..self.nodes.len()).find(|&i| {
-                let n = &self.nodes[i];
-                n.named(&key) && !self.subtree_exiting(i)
-            });
-            let Some(i) = found else { continue };
-            let Some(s) = self.viewport_of(i) else { continue };
-            let hold = self.stuck_header(i, s).map(|h| Hold {
-                path: self.nodes[h].path.clone(),
-                inset: (self.drawn[h][1] - self.drawn[s][1]) / self.drawn_scale[s].max(1e-4),
-            });
-            let virtual_row = std::iter::successors(Some(i), |&p| self.nodes[p].parent)
-                .take_while(|&p| p != s)
-                .find_map(|r| {
-                    let c = self.nodes[r].parent?;
-                    self.virtuals.contains_key(&self.nodes[c].path).then(|| (
-                        self.nodes[c].path.clone(),
-                        self.nodes[r].key.clone().unwrap_or_default(),
-                        self.nodes[i].target[1] - self.nodes[r].target[1],
-                    ))
-                });
-            self.requests.step(requests::Event::Arrive(requests::Request::Capture(Keep {
-                path: self.nodes[i].path.clone(),
-                viewport: self.nodes[s].path.clone(),
-                was: self.drawn[i][1] - self.drawn[s][1],
-                virtual_row,
-                hold,
-            })));
+impl requests::ScrollTables {
+    /// Read prior scene targets before this commit applies new frames. A section borrows
+    /// only the height it actually lost, never height lost by its siblings or ancestors.
+    pub(in crate::runtime) fn capture_fold_sections(&mut self, nodes: &[Node], row: usize, prev_remaining: f32, scene: &Scene) {
+        let mut captured = HashSet::default();
+        for i in (row + 1..nodes.len()).take_while(|&i| nodes[i].parent().is_some_and(|p| p >= row)) {
+            if nodes[i].sticky.as_ref().is_none_or(|s| !s.is_top()) { continue; }
+            let Some(p) = nodes[i].parent() else { continue };
+            if !captured.insert(nodes[p].id) { continue; }
+            let key = (nodes[row].id, nodes[p].id);
+            // An unchanged scene target can still have uncollapsed height in flight.
+            // Carry it once per section, and subtract any height this commit restores.
+            let prev = if prev_remaining > 0.0 {
+                self.fold_sections.get(&key).copied().unwrap_or(0.0).min(prev_remaining)
+            } else { 0.0 };
+            // Static sections may have no property track yet; their scene base is the
+            // prior frame until the commit applies the new layout.
+            let old_h = scene.store().target(nodes[p].id, prop::FRAME)
+                .or_else(|| scene.get(nodes[p].id, prop::FRAME)).map_or(nodes[p].local.h, |r| r.h);
+            let lost = (old_h + prev - nodes[p].local.h).max(0.0);
+            if lost > 0.5 {
+                self.fold_sections.insert(key, lost);
+            } else {
+                self.fold_sections.remove(&key);
+            }
         }
     }
 
     /// Node `i`, or the header holding it, if it's drawn stuck to the top of viewport `s`.
-    fn stuck_header(&self, i: usize, s: usize) -> Option<usize> {
-        if !self.has_sticky || self.stuck.len() != self.nodes.len() { return None; }
-        std::iter::successors(Some(i), |&p| self.nodes[p].parent)
+    pub(super) fn stuck_header(&self, nodes: &[Node], has_sticky: bool, i: usize, s: usize) -> Option<usize> {
+        if !has_sticky || self.stuck.len() != nodes.len() { return None; }
+        std::iter::successors(Some(i), |&p| nodes[p].parent())
             .take_while(|&p| p != s)
-            .find(|&h| self.stuck[h] > 0.0 && self.sticky_of(h).is_some_and(|(edge, ..)| edge == StickyEdge::Top))
+            .find(|&h| self.stuck[h][1] > 0.0 && self.sticky_y_of(nodes, h).is_some_and(|(edge, ..)| edge == StickyEdge::Top))
+    }
+
+    /// Node `i`'s vertical sticky constraint `(edge, inset, tail)`: a `Hold`'s, else its own.
+    #[inline]
+    pub(in crate::runtime) fn sticky_y_of(&self, nodes: &[Node], i: usize) -> Option<(StickyEdge, f32, bool)> {
+        if let Some(h) = self.hold_of(&nodes[i].path) { return Some((StickyEdge::Top, h.inset, false)); }
+        nodes[i].sticky.as_deref().and_then(crate::el::Sticky::vertical)
+    }
+
+    /// Node `i`'s resolved physical horizontal sticky constraint `(edge, inset)`, with
+    /// `Direction::Rtl` mirroring applied unless `El::unmirrored` opts out.
+    #[inline]
+    pub(in crate::runtime) fn sticky_x_of(&self, nodes: &[Node], i: usize) -> Option<(StickyEdge, f32)> {
+        let (edge, inset) = nodes[i].sticky.as_deref().and_then(crate::el::Sticky::horizontal)?;
+        Some((resolve_horizontal_edge(nodes, i, edge), inset))
+    }
+
+    /// Node `i`'s primary sticky constraint (vertical if present, else horizontal), for callers
+    /// checking whether a node is sticky on any axis.
+    #[inline]
+    pub(in crate::runtime) fn sticky_of(&self, nodes: &[Node], i: usize) -> Option<(StickyEdge, f32, bool)> {
+        self.sticky_y_of(nodes, i).or_else(|| self.sticky_x_of(nodes, i).map(|(e, inset)| (e, inset, false)))
+    }
+}
+
+impl RuntimeCore {
+    /// Replay just one inherited fade edge without the nearest viewport's content-aware
+    /// fade. Explicit clips inside it and fades outside it still apply. Recursion follows
+    /// parents already painted this frame and needs no scratch allocation.
+    pub(in crate::runtime) fn sticky_fade(&self, i: usize, viewport: usize, slot: usize, paint: bool) -> (f32, f32) {
+        if i == viewport {
+            let up = self.tree.nodes[i].parent().map_or(&InhCold::DEFAULT, |p| self.paint.inh_cold_of(&self.paint.inh_scratch[p]));
+            return if paint { (up.paint_fade[slot], up.paint_fade_origin[slot]) }
+                else { (up.fade[slot], up.fade_origin[slot]) };
+        }
+        let n = &self.tree.nodes[i];
+        let (width, origin) = self.sticky_fade(n.parent().unwrap(), viewport, slot, paint);
+        let mut widths = [0.0; 4];
+        let mut origins = NO_CLIP;
+        widths[slot] = width;
+        origins[slot] = origin;
+        let inh = &self.paint.inh_scratch[i];
+        let active_clip = if paint { self.paint.inh_paint_clip_of(inh) } else { self.paint.inh_clip_of(inh) };
+        let r = self.paint.drawn[i].map(|v| v * self.env.scale);
+        let r = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
+        if let Some(clip) = n.vis.clip && self.clip_fade_active(i) {
+            let masked = n.clip_axes().unwrap_or(crate::el::ClipAxes::Both).mask_fade(clip);
+            inherit_fade(&mut widths, &mut origins, active_clip, r, masked.map(|v| (v * inh.scale * self.env.scale).clamp(-65504.0, 65504.0)));
+        }
+        if self.paint.row_mask_at(i) >= 0.0 {
+            inherit_fade(&mut widths, &mut origins, active_clip, r, [0.0, 0.0, 0.0, self.growth_feather(i)]);
+        }
+        // An isolation layer already consumed the parent's paint fade. Its descendants
+        // must not apply that same fade a second time.
+        if paint && self.paint.inh_cold_of(inh).paint_fade[slot] == 0.0 { return (0.0, NO_CLIP[slot]); }
+        (widths[slot], origins[slot])
+    }
+
+    /// The nearest vertical scroll viewport around node `i`.
+    pub(in crate::runtime) fn viewport_of(&self, i: usize) -> Option<usize> {
+        vertical_viewport(&self.tree.nodes, i)
     }
 
     /// Whether a `Tx::keep_on_screen` holds a stuck header (`Hold`).
-    pub(super) fn holding(&self) -> bool {
-        self.requests.keeps().any(|k| k.hold.is_some())
+    #[inline]
+    pub(in crate::runtime) fn holding(&self) -> bool {
+        self.scroll.holding()
     }
 
-    fn hold_of(&self, i: usize) -> Option<&Hold> {
-        if !self.requests.has_keeps() { return None; }
-        let path = &self.nodes[i].path;
-        self.requests.keeps().find_map(|k| k.hold.as_ref().filter(|h| h.path == *path))
+    /// Node `i`'s vertical sticky constraint: a `Hold`'s, else its own.
+    #[inline]
+    pub(in crate::runtime) fn sticky_y_of(&self, i: usize) -> Option<(StickyEdge, f32, bool)> {
+        self.scroll.sticky_y_of(&self.tree.nodes, i)
     }
 
-    /// Node `i`'s sticky edge, inset and whether the inset counts from its bottom: a `Hold`'s,
-    /// else its own.
-    pub(super) fn sticky_of(&self, i: usize) -> Option<(StickyEdge, f32, bool)> {
-        if let Some(h) = self.hold_of(i) { return Some((StickyEdge::Top, h.inset, false)); }
-        self.nodes[i].sticky.as_ref().and_then(|s| Some((s.edge?, s.inset, s.tail)))
+    /// Node `i`'s resolved physical horizontal sticky constraint.
+    #[inline]
+    pub(in crate::runtime) fn sticky_x_of(&self, i: usize) -> Option<(StickyEdge, f32)> {
+        self.scroll.sticky_x_of(&self.tree.nodes, i)
+    }
+
+    /// Node `i`'s primary sticky constraint (vertical if present, else horizontal).
+    #[inline]
+    pub(crate) fn sticky_of(&self, i: usize) -> Option<(StickyEdge, f32, bool)> {
+        self.scroll.sticky_of(&self.tree.nodes, i)
     }
 
     /// `El::stuck_fade`: how much of node `i`'s children show, drawn with its top at `drawn`
     /// (a frame point, `dy` the offset its siblings draw at): whole until the next sticky-top
     /// sibling's top comes within `lead + span` of it, gone at `lead`.
-    pub(super) fn stuck_fade(&self, i: usize, drawn: f32, dy: f32) -> f32 {
-        let n = &self.nodes[i];
+    pub(in crate::runtime) fn stuck_fade(&self, i: usize, drawn: f32, dy: f32) -> f32 {
+        let n = &self.tree.nodes[i];
         let Some([lead, span]) = n.sticky.as_ref().and_then(|s| s.fade) else { return 1.0 };
-        let next = (i + 1..self.nodes.len())
-            .filter(|&j| self.nodes[j].parent == n.parent)
-            .find(|&j| self.nodes[j].sticky.as_ref().is_some_and(|s| s.edge == Some(StickyEdge::Top)));
-        let Some(p) = next.and_then(|j| self.scene.presented(self.nodes[j].id).map(|p| (j, p))) else { return 1.0 };
+        let next = (i + 1..self.tree.nodes.len())
+            .filter(|&j| self.tree.nodes[j].parent() == n.parent())
+            .find(|&j| self.tree.nodes[j].sticky.as_deref().is_some_and(crate::el::Sticky::is_top));
+        let Some(p) = next.and_then(|j| self.scene.presented(self.tree.nodes[j].id).map(|p| (j, p))) else { return 1.0 };
         let (j, p) = p;
-        let own = self.scene.get(self.nodes[j].id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
-        let top = p.rect.y - own.y + dy + self.row_dy[j] - self.row_dy[i];
+        let own = self.scene.get(self.tree.nodes[j].id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+        let top = p.rect.y - own.y + dy + self.paint.row_dy_at(j) - self.paint.row_dy_at(i);
         ((top - drawn - lead) / span.max(1e-3)).clamp(0.0, 1.0)
     }
 
     /// The bands and box node `i` sticks within along `edge` (see `shift`), from its ancestors'
     /// drawn places this frame, and the viewport it sticks to.
-    pub(super) fn sticky_frame_of(&self, i: usize, edge: StickyEdge) -> ([f32; 8], Option<usize>) {
-        let n = &self.nodes[i];
-        let mut frame = n.parent.map_or(UNBOUNDED, |pr| self.sticky_frame[pr]);
-        let horizontal = edge == StickyEdge::Left;
-        let mut ancestor = n.parent;
+    pub(in crate::runtime) fn sticky_frame_of(&self, i: usize, edge: StickyEdge) -> ([f32; 8], Option<usize>) {
+        let n = &self.tree.nodes[i];
+        let mut frame = n.parent().map_or(UNBOUNDED, |pr| self.scroll.sticky_frame[pr]);
+        let horizontal = edge.is_horizontal();
+        // A sticky section header in a virtual list sticks across its section (up to the next
+        // header or the list's end) rather than the list's currently mounted window box.
+        if let Some(p) = n.parent()
+            && let Some((v, sec_start, sec_end)) = virtual_sticky_section(&self.tree.nodes, &self.commit.virtuals, i, p, edge)
+        {
+            // The list's drawn content top carries `virtual_growth_origin(p)` and its Taffy spacer.
+            let origin = self.virtual_growth_origin(p);
+            let base = f64::from(self.scroll.sticky_frame[p][2]) - f64::from(v.taffy_before());
+            frame[2] = (base + (sec_start - origin)) as f32;
+            frame[3] = (base + (sec_end - origin)) as f32;
+        }
+        let mut ancestor = n.parent();
         let mut viewport = None;
+        let mut growth_parent = true;
         while let Some(a) = ancestor {
-            let nd = &self.nodes[a];
+            let nd = &self.tree.nodes[a];
             if nd.scroll.is_some() && if horizontal { nd.scroll_axes.x() } else { nd.scroll_axes.y() } {
                 viewport = Some(a);
                 break;
@@ -522,207 +426,331 @@ impl<S: 'static> Runtime<S> {
             // A section nested inside a growth row must stop at that row's presented
             // bottom, not its descendants' final layout height. Only sticky nodes
             // need this ancestor walk; ordinary painting keeps its existing fast path.
-            if !horizontal && self.row_h[a] >= 0.0 {
-                frame[2] = frame[2].max(self.sticky_frame[a][2]);
-                frame[3] = frame[3].min(self.sticky_frame[a][3]);
+            let row_h = self.paint.row_h_at(a);
+            if !horizontal && row_h >= 0.0 {
+                // A closing fold lays its contents out at their final (short) height while
+                // its row still presents the old height. The nearest row owns that missing
+                // space: bound its sticky descendants by the presented bottom, otherwise
+                // their parent's final box ejects them above the viewport on the press frame.
+                if growth_parent {
+                    if nd.growth.is_none()
+                        && self.motion.grows.get(&nd.id).is_some_and(|g| g.shutting_fold())
+                        && let Some(p) = n.parent()
+                    {
+                        let lost = self.scroll.fold_sections.get(&(nd.id, self.tree.nodes[p].id)).copied().unwrap_or(0.0);
+                        let remaining = (row_h - (nd.target[3] - nd.target[1])).max(0.0);
+                        frame[3] += lost.min(remaining);
+                    }
+                    // A stack owns its section bounds too; never borrow an outer fold's
+                    // remaining height after reaching a virtual list or growth stack.
+                    growth_parent = false;
+                }
+                frame[2] = frame[2].max(self.scroll.sticky_frame[a][2]);
+                frame[3] = frame[3].min(self.scroll.sticky_frame[a][3]);
             }
-            ancestor = nd.parent;
+            ancestor = nd.parent();
         }
-        // A held header's parent may have shrunk in the commit while the growth row it's drawn
-        // in folds: it stops at that row's drawn bottom, less what the row lays out below the
-        // parent, so it rests where its parent ends once the row settles.
-        if !horizontal && self.hold_of(i).is_some() && let Some(p) = n.parent {
-            let r = std::iter::successors(Some(p), |&a| self.nodes[a].parent)
+        // A held or lifted fold header's parent may have shrunk (or been shifted by `-lift` in
+        // `place_growth_rows`) while the growth row it's drawn in folds: stop it at that row's
+        // drawn bottom, less what the row lays out below the parent, so `-lift` on the parent
+        // never corrupts `frame[3]` or ejects the header upward, and it rests where its parent
+        // ends once the row settles.
+        let held_or_lifted_fold_hdr = self.scroll.hold_of(&n.path).is_some()
+            || self.motion.fold_headers.values().any(|path| path == &n.path);
+        if !horizontal && held_or_lifted_fold_hdr && let Some(p) = n.parent() {
+            let r = std::iter::successors(Some(p), |&a| self.tree.nodes[a].parent())
                 .take_while(|&a| Some(a) != viewport)
-                .find(|&a| self.row_h[a] >= 0.0)
+                .find(|&a| self.paint.row_h_at(a) >= 0.0)
                 .unwrap_or(p);
-            let content_bottom = |a: usize| self.nodes[a].target[3] - self.nodes[a].inset[3];
+            let content_bottom = |a: usize| self.tree.nodes[a].target[3] - self.tree.tables.node_inset(&self.tree.nodes[a])[3];
             frame[2] = f32::NEG_INFINITY;
-            frame[3] = self.sticky_frame[r][3] - (content_bottom(r) - content_bottom(p));
+            frame[3] = self.scroll.sticky_frame[r][3] - (content_bottom(r) - content_bottom(p));
         }
         (frame, viewport)
     }
 
-    /// Scrolls each kept element's viewport so the element's top lands where it showed before
-    /// the commit, clamped to the content, re-pinning a `stick_bottom` end, and remounting any
-    /// virtual rows the jump brings into view.
-    pub(super) fn apply_keeps(&mut self) {
-        if !self.requests.has_keeps() { return; }
-        let mut keeps = self.requests.take_keeps();
-        for pass in 0..4 {
-            // Step with the keeps in place: they own their viewports (`ease_to_shrunk_end`).
-            self.requests.restore_keeps(keeps);
-            self.step_scroll(0.0);
-            keeps = self.requests.take_keeps();
-            let mut moved = false;
-            for k in &keeps {
-                let Some(s) = self.nodes.iter().position(|n| n.path == k.viewport && n.scroll.is_some() && n.scroll_axes.y()) else { continue };
-                let laid = if let Some(i) = self.nodes.iter().position(|n| n.path == k.path) {
-                    if self.viewport_of(i) != Some(s) { continue; }
-                    if self.scroll_stack(s).and_then(|c| self.stacks.get(&self.nodes[c].id)).is_some_and(|st| st.growing)
-                        && let Some(st) = self.scrolls.get_mut(&self.nodes[s].id)
-                    {
-                        st.unpin();
-                    }
-                    // Mounted anchors follow drawn geometry after the motion step.
-                    continue;
-                } else if let Some((v_path, row_key, in_row)) = &k.virtual_row
-                    && let Some(v) = self.virtuals.get(v_path)
-                    && let Some(idx) = v.index_of(row_key)
-                {
-                    f64::from(v.top + v.pad_top + v.prefix(idx) + *in_row)
-                } else {
-                    continue;
-                };
-                let stick = self.nodes[s].scroll.is_some_and(|sc| sc.stick_bottom);
-                let id = self.nodes[s].id;
-                let Some(st) = self.scrolls.get_mut(&id) else { continue };
-                st.direct = true;
-                let to = (laid - f64::from(k.was)).clamp(0.0, st.max);
-                if pass > 0 && (to - st.offset).abs() < 0.5 { continue; }
-                st.offset = to;
-                st.land(stick);
-                moved = true;
-            }
-            if !moved || !self.virtual_window_changed() { break; }
-            self.commit(&Tx::default());
-        }
-        self.requests.restore_keeps(keeps);
+    /// What a reveal of row `key` (within `scope`, when given) in viewport `path` must leave to
+    /// stuck headers: `None` when the row is, or is inside, a header stuck in view (it shows
+    /// already), else the height stuck headers cover at the viewport's top, which the reveal keeps
+    /// the row clear of.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::runtime) fn stuck_cover(&self, path: &str, scope: Option<&str>, key: &str) -> Option<f64> {
+        self.stuck_cover_for(path, scope, key, None)
     }
 
-    /// Compensate this frame's drawn displacement, in viewport coordinates. Sticky
-    /// clamping may absorb part of a correction; the caller permits a bounded repaint.
-    pub(super) fn follow_keeps(&mut self) -> bool {
-        if self.requests.is_empty() { return false; }
-        self.end_takes_over();
-        let mut moved = false;
-        for k in self.requests.keeps() {
-            let Some(i) = self.nodes.iter().enumerate().position(|(i, n)| n.path == k.path && !self.subtree_exiting(i)) else { continue };
-            let Some(s) = self.viewport_of(i).filter(|&s| self.nodes[s].path == k.viewport) else { continue };
-            let scale = self.drawn_scale[s];
-            if scale <= 1e-4 { continue; }
-            let delta = (self.drawn[i][1] - self.drawn[s][1] - k.was) / scale;
-            if delta.abs() < 1.0 / 64.0 { continue; }
-            let stick = self.nodes[s].scroll.is_some_and(|s| s.stick_bottom);
-            let Some(st) = self.scrolls.get_mut(&self.nodes[s].id) else { continue };
-            let to = (st.offset + f64::from(delta)).clamp(0.0, st.max);
-            if (to - st.offset).abs() < 1e-5 { continue; }
-            st.offset = to;
-            st.land(stick && delta >= 0.0);
-            st.direct = true;
-            moved = true;
-        }
-        for r in self.requests.reveals() {
-            let target = (0..self.nodes.len()).find(|&i| self.reveal_names(r, i))
-                .map(|i| (i, self.drawn[i][1], self.drawn[i][3]))
-                .or_else(|| {
-                    let (i, [_, y0, _, y1]) = self.highlight_target_in(&self.nodes, r.scope.as_deref(), &r.key)?;
-                    if self.subtree_exiting(i) { return None; }
-                    let scale = self.drawn_scale.get(i).copied().unwrap_or(1.0);
-                    let dy = (y0 - self.nodes[i].target[1]) * scale;
-                    Some((i, self.drawn[i][1] + dy, (y1 - y0).max(0.0) * scale))
-                });
-            let Some((i, drawn_top, drawn_h)) = target else { continue };
-            let Some(s) = self.viewport_of(i).filter(|&s| self.nodes[s].path == r.viewport) else { continue };
-            let scale = self.drawn_scale[s];
-            if scale <= 1e-4 { continue; }
-            let Some(cover) = self.stuck_cover(&r.viewport, &r.key) else { continue };
-            let cover = cover / f64::from(scale);
-            let rel_top = f64::from((drawn_top - self.drawn[s][1]) / scale) - cover;
-            let height = f64::from(drawn_h / scale) + cover;
-            let viewport = f64::from(self.drawn[s][3] / scale);
-            let margin = f64::from(self.nodes[s].scroll_edges.margin);
-            let stick = self.nodes[s].scroll.is_some_and(|s| s.stick_bottom);
-            let growing = self.scroll_stack(s).and_then(|c| self.stacks.get(&self.nodes[c].id)).is_some_and(|st| st.growing);
-            let Some(st) = self.scrolls.get_mut(&self.nodes[s].id) else { continue };
-            let top = st.offset + rel_top;
-            let to = reveal::place(r.center, st.offset, top, height, viewport, margin).clamp(0.0, st.max);
-            // A `Tx::scroll_center` glide follows its target once the target moves.
-            if let ScrollMode::Glide { v, to: aim } = st.mode {
-                if aim.offset().is_none_or(|g| (to - g).abs() >= 1.0 / 64.0) {
-                    let aim = if let GlideTo::ShrunkEnd(_) = aim { GlideTo::ShrunkEnd(to) } else { GlideTo::Offset(to) };
-                    st.mode = ScrollMode::Glide { v: scroll_offset::retarget_v(st.glide_spring(), st.offset, v, to), to: aim };
-                }
-                continue;
-            }
-            if (to - st.offset).abs() < 1.0 / 64.0 {
-                if growing { st.unpin(); }
-                continue;
-            }
-            st.offset = to;
-            st.land(stick && !growing);
-            st.direct = true;
-            moved = true;
-        }
-        // Once the content end prevents holding the anchor, let stick-bottom own the
-        // viewport again, including growth committed while the collapse is still settling.
-        self.requests.step(requests::EndClamps { shown: |k: &Keep| {
-            let Some(i) = self.nodes.iter().position(|n| n.path == k.path) else { return requests::Shown::Unmounted };
-            let Some(s) = vertical_viewport(&self.nodes, i) else { return requests::Shown::Loose };
-            if !self.scrolls.get(&self.nodes[s].id).is_some_and(|st| st.pinned()) { return requests::Shown::Free; }
-            requests::Shown::Pinned(self.drawn[i][1] - self.drawn[s][1])
-        } });
-        moved
-    }
-
-    /// A user or explicit scroll ends the holds and reveals that would pull the view back.
-    pub(super) fn drop_scroll_holds(&mut self) {
-        self.requests.step(requests::Event::Cancel);
-    }
-
-    /// Colour, hover or decorative motion must not extend the anchor's lifetime.
-    pub(super) fn finish_keeps(&mut self) {
-        if self.requests.is_empty() { return; }
-        let mut requests = std::mem::take(&mut self.requests);
-        let animating = |viewport: &str| self.nodes.iter().any(|n| {
-            let within = n.path == viewport || (n.path.starts_with(viewport)
-                && n.path.as_bytes().get(viewport.len()) == Some(&b'/'));
-            within && (self.scene.store().is_animating(n.id, prop::FRAME)
-                || self.scene.store().is_animating(n.id, prop::TRAVEL)
-                || self.grows.get(&n.id).is_some_and(|g| g.moving())
-                || self.scrolls.get(&n.id).is_some_and(|st| st.slack.moving()))
-        });
-        let gliding = |viewport: &str| self.path_ids.get(viewport)
-            .and_then(|id| self.scrolls.get(id))
-            .is_some_and(|st| st.glide().is_some());
-        // A glide keeps its reveal until it lands; otherwise a reveal lasts while its viewport's
-        // subtree moves with its target in it.
-        requests.step(requests::Finish { animating, gliding, mounted: |r: &Reveal| self.reveal_mounted(r) });
-        self.requests = requests;
-    }
-
-    /// Whether node `i` is reveal `r`'s target element.
-    fn reveal_names(&self, r: &Reveal, i: usize) -> bool {
-        let n = &self.nodes[i];
-        n.named(&r.key) && !self.subtree_exiting(i)
-            && n.parent.is_none_or(|p| super::in_scope(&self.nodes[p].path, r.scope.as_deref()))
-    }
-
-    /// Whether reveal `r`'s target element or highlight is mounted in its viewport.
-    fn reveal_mounted(&self, r: &Reveal) -> bool {
-        let in_viewport = |i: usize| self.viewport_of(i).is_some_and(|s| self.nodes[s].path == r.viewport);
-        (0..self.nodes.len()).any(|i| self.reveal_names(r, i) && in_viewport(i))
-            || self.highlight_target_in(&self.nodes, r.scope.as_deref(), &r.key)
-                .is_some_and(|(i, _)| !self.subtree_exiting(i) && in_viewport(i))
-    }
-
-    /// What a reveal of row `key` in viewport `path` must leave to stuck headers: `None` when
-    /// the row is, or is inside, a header stuck in view (it shows already), else the height
-    /// stuck headers cover at the viewport's top, which the reveal keeps the row clear of.
-    pub(super) fn stuck_cover(&self, path: &str, key: &str) -> Option<f64> {
-        if !self.has_sticky || self.stuck.len() != self.nodes.len() || self.drawn.len() != self.nodes.len() { return Some(0.0) }
-        let Some(s) = self.nodes.iter().position(|n| n.path == path) else { return Some(0.0) };
-        let view = self.drawn[s];
-        let row = self.nodes.iter().position(|n| n.key.as_deref() == Some(key) || n.path == key);
-        let holder = row.and_then(|r| std::iter::successors(Some(r), |&p| self.nodes[p].parent).take_while(|&p| p != s).find(|&p| self.stuck[p] != 0.0 && self.nodes[p].sticky.as_ref().is_none_or(|s| s.edge != Some(StickyEdge::Left))));
+    /// Like [`Self::stuck_cover`], also matching an optional `TextHighlight` key inside `key`.
+    pub(in crate::runtime) fn stuck_cover_for(&self, path: &str, scope: Option<&str>, key: &str, highlight: Option<&str>) -> Option<f64> {
+        if !self.tree.has_sticky || self.scroll.stuck.len() != self.tree.nodes.len() || self.paint.drawn.len() != self.tree.nodes.len() { return Some(0.0) }
+        let Some(s) = self.tree.find_path(path, |_| true) else { return Some(0.0) };
+        let view = self.paint.drawn[s];
+        let row = self.resolve_reveal_target(scope, key, highlight).map(|(i, _, _)| i).filter(|&r| self.viewport_of(r) == Some(s));
+        let holder = row.and_then(|r| std::iter::successors(Some(r), |&p| self.tree.nodes[p].parent()).take_while(|&p| p != s).find(|&p| self.scroll.stuck[p][1] != 0.0));
         if let (Some(r), Some(_)) = (row, holder) {
-            let d = self.drawn[r];
+            let d = self.paint.drawn[r];
             if d[1] >= view[1] - 0.5 && d[1] + d[3] <= view[1] + view[3] + 0.5 { return None; }
         }
-        let cover = (0..self.nodes.len())
-            .filter(|&j| self.stuck[j] > 0.0 && self.nodes[j].sticky.as_ref().is_none_or(|s| s.edge != Some(StickyEdge::Left)) && Some(j) != holder && self.viewport_of(j) == Some(s))
-            .map(|j| self.drawn[j][1] + self.drawn[j][3] - view[1])
+        let cover = (0..self.tree.nodes.len())
+            .filter(|&j| self.scroll.stuck[j][1] > 0.0 && Some(j) != holder && self.viewport_of(j) == Some(s))
+            .map(|j| self.paint.drawn[j][1] + self.paint.drawn[j][3] - view[1])
             .fold(0.0f32, f32::max);
         Some(f64::from(cover))
     }
+
+    /// Pre-paint `(leading, trailing)` occlusion in points produced by sticky elements actively
+    /// stuck inside scroll viewport `scroll_idx` along `horizontal`'s axis and overlapping
+    /// `list_idx` on the cross axis. Computed directly from laid-out rects, live `ScrollState`
+    /// offsets, and virtual section bounds so `on_fully_visible_rows` / `on_visible_rows_detail`
+    /// reflect stuck headers on the same frame before paint runs.
+    pub(in crate::runtime) fn sticky_cover_in_viewport(
+        &self,
+        scroll_idx: usize,
+        list_idx: usize,
+        horizontal: bool,
+    ) -> (f64, f64) {
+        if !self.tree.has_sticky {
+            return (0.0, 0.0);
+        }
+        let nodes = &self.tree.nodes;
+        let tables = &self.tree.tables;
+        let scrolls = &self.scroll.scrolls;
+        let virtuals = &self.commit.virtuals;
+        let s = scroll_idx;
+        let list_t = nodes[list_idx].target;
+        let (list_cross_lo, list_cross_hi) = if horizontal { (list_t[1], list_t[3]) } else { (list_t[0], list_t[2]) };
+        let check_cross = list_cross_hi > list_cross_lo;
+        let (mut leading, mut trailing) = (0.0_f64, 0.0_f64);
+        for a in (s + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(s)) {
+            if horizontal {
+                let Some((edge, inset)) = self.scroll.sticky_x_of(nodes, a) else { continue };
+                if nodes[a].hidden() || self.subtree_exiting(a) { continue; }
+                let Some(p) = nodes[a].parent() else { continue };
+                let Some(vp) = std::iter::successors(Some(p), |&u| nodes[u].parent())
+                    .find(|&u| nodes[u].scroll.is_some() && nodes[u].scroll_axes.x())
+                else { continue };
+                if vp != s { continue; }
+                if check_cross
+                    && nodes[a].target[3] > nodes[a].target[1]
+                    && (nodes[a].target[3] <= list_cross_lo || nodes[a].target[1] >= list_cross_hi)
+                {
+                    continue;
+                }
+                let (left, right, band_w, dx) = sticky_horizontal_axis(nodes, tables, scrolls, (a, p, s), (edge, inset));
+                if edge == StickyEdge::Left && dx > 0.0 {
+                    leading = leading.max(f64::from((right + dx).max(0.0)));
+                } else if edge == StickyEdge::Right && dx < 0.0 {
+                    trailing = trailing.max(f64::from((band_w - (left + dx)).max(0.0)));
+                }
+            } else {
+                let Some((edge, inset, tail)) = self.scroll.sticky_y_of(nodes, a) else { continue };
+                if nodes[a].hidden() || self.subtree_exiting(a) { continue; }
+                let Some(p) = nodes[a].parent() else { continue };
+                if vertical_viewport(nodes, a) != Some(s) { continue; }
+                if check_cross
+                    && nodes[a].target[2] > nodes[a].target[0]
+                    && (nodes[a].target[2] <= list_cross_lo || nodes[a].target[0] >= list_cross_hi)
+                {
+                    continue;
+                }
+                let (top, bottom, band_h, dy) = sticky_vertical_axis(nodes, tables, scrolls, virtuals, (a, p, s), (edge, inset, tail), true);
+                if edge == StickyEdge::Top && dy > 0.0 {
+                    leading = leading.max(f64::from((bottom + dy).max(0.0)));
+                } else if edge == StickyEdge::Bottom && dy < 0.0 {
+                    trailing = trailing.max(f64::from((band_h - (top + dy)).max(0.0)));
+                }
+            }
+        }
+        (leading, trailing)
+    }
+
+    /// Whether descendant `node_idx` inside `viewport_idx` is a Phase-A vertical `.sticky_top`
+    /// candidate (vertical-only scrollport, `StickyEdge::Top` only, and no `sticky_x`,
+    /// `stuck_fade`, or `stuck_reveal`). `stuck_shadow` is admitted because its shadow alpha is
+    /// constantly `0.0` while `Unstuck` and constant while `Pushed`, and fails closed once
+    /// `Clamped` with `ScrollThresholdBounds` clamping travel strictly before `y_stick`.
+    #[inline]
+    pub(in crate::runtime) fn is_phase_a_sticky_top_candidate(
+        &self,
+        viewport_idx: usize,
+        node_idx: usize,
+    ) -> bool {
+        if node_idx <= viewport_idx {
+            return false;
+        }
+        let Some(vp) = self.tree.nodes.get(viewport_idx) else {
+            return false;
+        };
+        if vp.scroll.is_none() || !vp.scroll_axes.y() || vp.scroll_axes.x() {
+            return false;
+        }
+        let Some(sticky) = self.tree.nodes.get(node_idx).and_then(|n| n.sticky.as_deref()) else {
+            return false;
+        };
+        matches!(sticky.vertical(), Some((StickyEdge::Top, _, _)))
+            && sticky.x.is_none()
+            && sticky.fade.is_none()
+            && sticky.reveal.is_none()
+    }
+
+    /// Classifies a Phase-A vertical `.sticky_top` header `node_idx` inside vertical scroll
+    /// viewport `viewport_idx` at logical offset `ref_y` (and optional baked `drawn_y`), returning
+    /// its exact DPI-grid-safe rigid-translation interval or `Err(())` when ineligible.
+    pub(in crate::runtime) fn sticky_top_phase_for_node(
+        &self,
+        viewport_idx: usize,
+        node_idx: usize,
+        ref_y: f64,
+        drawn_y: Option<f64>,
+    ) -> Result<StickyTopPhase, ()> {
+        if !self.is_phase_a_sticky_top_candidate(viewport_idx, node_idx)
+            || !ref_y.is_finite()
+            || drawn_y.is_some_and(|d| !d.is_finite())
+        {
+            return Err(());
+        }
+        let nodes = &self.tree.nodes;
+        let node = &nodes[node_idx];
+        let Some((StickyEdge::Top, inset, tail)) = node.sticky.as_deref().and_then(crate::el::Sticky::vertical)
+        else {
+            return Err(());
+        };
+        if !inset.is_finite()
+            || self.scroll.hold_of(&node.path).is_some()
+            || self.motion.fold_headers.values().any(|p| p == &node.path)
+        {
+            return Err(());
+        }
+        let Some(p) = node.parent() else {
+            return Err(());
+        };
+        if self.scroll.sticky_bands.iter().any(|b| b.0 == p)
+            || vertical_viewport(nodes, node_idx) != Some(viewport_idx)
+        {
+            return Err(());
+        }
+        let mut cur = node_idx;
+        while cur != viewport_idx {
+            let cn = &nodes[cur];
+            if cur != node_idx && cn.sticky.is_some() {
+                return Err(());
+            }
+            if self.paint.row_dy_at(cur).abs() > 1e-3 {
+                return Err(());
+            }
+            let row_h = self.paint.row_h_at(cur);
+            if row_h >= 0.0 && (row_h - (cn.target[3] - cn.target[1])).abs() > 1e-3 {
+                return Err(());
+            }
+            if self.motion.grows.get(&cn.id).is_some_and(|g| g.moving() || g.shutting_fold()) {
+                return Err(());
+            }
+            if self.scene.get(cn.id, prop::OFFSET).is_some_and(|o| o.y != 0.0)
+                || self.scene.get(cn.id, prop::SCALE).is_some_and(|s| (s - 1.0).abs() > 1e-4)
+            {
+                return Err(());
+            }
+            cur = cn.parent().ok_or(())?;
+        }
+
+        let st_y = f64::from(nodes[viewport_idx].target[1]);
+        let p_origin = if p == viewport_idx {
+            0.0
+        } else {
+            virtual_layout_origin_between_in(nodes, &self.commit.virtuals, p, Some(viewport_idx))
+        };
+        let origin = p_origin
+            + if nodes[p].virtual_list() {
+                self.commit
+                    .virtuals
+                    .get(nodes[p].path.as_str())
+                    .map_or(0.0, |v| v.layout_origin)
+            } else {
+                0.0
+            };
+        let t0 = f64::from(node.target[1]) - st_y + origin;
+        let h = f64::from(node.local.h);
+        if !t0.is_finite() || !h.is_finite() || h < 0.0 {
+            return Err(());
+        }
+        let mut b0 = if p == viewport_idx {
+            f64::INFINITY
+        } else if let Some((v, _, sec_end)) =
+            virtual_sticky_section(nodes, &self.commit.virtuals, node_idx, p, StickyEdge::Top)
+        {
+            let pins = self.tree.tables.node_inset(&nodes[p]);
+            f64::from(nodes[p].target[1]) - st_y + f64::from(pins[1] - v.taffy_before())
+                + p_origin
+                + sec_end
+        } else {
+            let pins = self.tree.tables.node_inset(&nodes[p]);
+            let p_extra = if nodes[p].virtual_list() {
+                self.commit
+                    .virtuals
+                    .get(nodes[p].path.as_str())
+                    .filter(|v| !v.horizontal)
+                    .map_or(0.0, crate::el::virtual_list::VirtualList::layout_extent_correction)
+            } else {
+                0.0
+            };
+            f64::from(nodes[p].target[3]) - st_y - f64::from(pins[3]) + p_origin + p_extra
+        };
+        let mut anc = (p != viewport_idx).then(|| nodes[p].parent()).flatten();
+        while let Some(a) = anc {
+            if a == viewport_idx {
+                break;
+            }
+            if self.paint.row_h_at(a) >= 0.0 {
+                let a_origin = virtual_layout_origin_between_in(
+                    nodes,
+                    &self.commit.virtuals,
+                    a,
+                    Some(viewport_idx),
+                );
+                let a_pins = self.tree.tables.node_inset(&nodes[a]);
+                let a_bot = f64::from(nodes[a].target[3]) - st_y - f64::from(a_pins[3]) + a_origin;
+                b0 = b0.min(a_bot);
+            }
+            anc = nodes[a].parent();
+        }
+        if b0.is_nan() || b0 == f64::NEG_INFINITY {
+            return Err(());
+        }
+
+        let eff_inset = if tail { f64::from(inset) - h } else { f64::from(inset) };
+        let y_stick = t0 - eff_inset;
+        if !y_stick.is_finite() {
+            return Err(());
+        }
+        let y_push = if b0.is_infinite() {
+            f64::INFINITY
+        } else {
+            (b0 - h - eff_inset).max(y_stick)
+        };
+        let scale = f64::from(if self.env.scale.is_finite() && self.env.scale > 0.0 {
+            self.env.scale
+        } else {
+            1.0
+        });
+        let safe_y_stick = (y_stick * scale).floor() / scale;
+        let safe_y_push = if y_push.is_infinite() {
+            f64::INFINITY
+        } else {
+            (y_push * scale).ceil() / scale
+        };
+        if ref_y < safe_y_stick && drawn_y.is_none_or(|d| d < y_stick - 1e-3) {
+            return Ok(StickyTopPhase::Unstuck { y_stick: safe_y_stick });
+        }
+        if safe_y_push.is_finite() && ref_y > safe_y_push && drawn_y.is_none_or(|d| d > y_push + 1e-3)
+        {
+            return Ok(StickyTopPhase::Pushed { y_push: safe_y_push });
+        }
+        Ok(StickyTopPhase::Clamped)
+    }
 }
+
+#[cfg(test)]
+#[path = "sticky_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "sticky_virtual_tests.rs"]
+mod virtual_tests;

@@ -1,23 +1,21 @@
-//! Spellings from Rex's action reference. Aliases reuse the original handlers;
-//! remote permission is declared separately and exhaustively in `Spec::remote`.
+//! Local-only spellings from Rex's action reference. Aliases reuse the original handlers;
+//! declaring one here must never enlarge the remote allowed set.
 use super::{
     actions,
     panel::{Intent, PaneAction, PanelKind},
     workspace::Workspace,
 };
-use rex_linux::{
+use rex_rune::{
     connection::{Command, HostCommand},
     layout,
 };
 use rune::Tx;
 use serde_json::{Value, json};
 
-pub const PROMPTS: &str = "Prompt navigation is recognized but not supported: Rex Linux does not yet track OSC 133 prompt positions in scrollback.";
 pub const NEW_TAB: &str = "Move pane to new tab is recognized but not supported by the supported Rex server API: session.new_window creates new programs, not a window for an existing pane. Move to an existing tab instead.";
 
 pub fn unsupported(name: &str) -> Option<&'static str> {
     match name {
-        "client.prompt.previous" | "client.prompt.next" => Some(PROMPTS),
         "pane.move_to_new_tab" => Some(NEW_TAB),
         _ => None,
     }
@@ -38,6 +36,8 @@ pub fn alias(name: &str) -> Option<(&'static str, Value)> {
         return Some(("pane.move", json!({"direction":direction})));
     }
     Some(match name {
+        "pane.prompt_previous" => ("client.prompt.previous", Value::Null),
+        "pane.prompt_next" => ("client.prompt.next", Value::Null),
         "client.find.open" => (actions::SEARCH, Value::Null),
         "client.find.next" => (super::find::NEXT, Value::Null),
         "client.find.previous" => (super::find::PREVIOUS, Value::Null),
@@ -49,21 +49,11 @@ pub fn alias(name: &str) -> Option<(&'static str, Value)> {
 }
 
 pub fn title(name: &str) -> &'static str {
-    if super::floating::is_action(name) {
-        return super::floating::title(name);
-    }
     match name {
-        "client.window.new" => "New desktop window",
-        "client.window.close" => "Close desktop window",
-        "client.window.fullscreen.toggle" => "Toggle fullscreen",
-        "client.tab.move_to_new_window" => "Move tab to new desktop window",
-        "client.tab.go_to_window" => "Go to tab window",
-        "client.tab.restore_to_window" => "Restore tab to this window",
-
-        "client.config.reload" => "Reload config",
-        "client.config.copy_path" => "Copy config file path",
-        "client.prompt.previous" => "Previous prompt (not supported)",
-        "client.prompt.next" => "Next prompt (not supported)",
+        "client.config.reload" => "Reload the host's Rex config",
+        "client.config.copy_path" => "Copy the host's config file path",
+        "client.prompt.previous" | "pane.prompt_previous" => "Previous prompt",
+        "client.prompt.next" | "pane.prompt_next" => "Next prompt",
         "pane.resize" => "Resize pane",
         "pane.balance" => "Balance splits",
         "pane.rename" => "Rename pane",
@@ -118,9 +108,6 @@ pub fn category(name: &str) -> &'static str {
 }
 
 pub fn schema(name: &str) -> Option<Value> {
-    if super::floating::is_action(name) {
-        return super::floating::schema(name);
-    }
     let direction = json!({"type":"string","enum":["left","right","up","down"]});
     Some(match name {
         "pane.resize" => {
@@ -143,9 +130,6 @@ pub fn schema(name: &str) -> Option<Value> {
 }
 
 pub fn accepts(name: &str, args: &Value) -> bool {
-    if super::floating::is_action(name) {
-        return super::floating::accepts(name, args);
-    }
     let Some(object) = args.as_object() else {
         return args.is_null()
             && !matches!(name, "pane.resize" | "pane.move" | "client.mode.enter");
@@ -181,10 +165,6 @@ pub fn accepts(name: &str, args: &Value) -> bool {
 }
 
 pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) {
-    if super::floating::is_action(name) {
-        super::floating::run(s, name, args);
-        return;
-    }
     if args["when"] == "searching" && s.active_terminal().is_none_or(|t| t.search.is_none()) {
         return;
     }
@@ -197,30 +177,14 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) {
         return;
     }
     match name {
-        "client.window.new" => s.open_desktop(false, None, tx),
-        "client.tab.move_to_new_window" => s.open_desktop(true, None, tx),
-        "client.tab.go_to_window" => s.go_to_detached(tx),
-        "client.tab.restore_to_window" => s.restore_detached(tx),
-        "client.window.close" => tx.close_window(),
-        "client.window.fullscreen.toggle" => tx.toggle_full_screen(),
+        // The session's host, whichever config a key bound to these came from; this
+        // computer's server has its own rows in Commands.
         "client.config.reload" => {
             s.reload_shortcuts();
             s.bindings.clear_modes();
-            s.send(
-                s.active,
-                HostCommand::Request {
-                    method: "server.config_reload".into(),
-                    payload: json!({}),
-                },
-            );
+            s.reload_rex_config(s.active);
         }
-        "client.config.copy_path" => {
-            if let Some(snapshot) = s.keymap_snapshot() {
-                tx.copy(snapshot.reply.config.path.clone());
-            } else {
-                s.notify("The server config path is not available until its keymap arrives.");
-            }
-        }
+        "client.config.copy_path" => s.copy_rex_config_path(s.active, tx),
         "pane.rename" => {
             if let Some(target) = s.focused_block().and_then(|b| s.target(&b)) {
                 s.perform(Intent::Pane(target, PaneAction::Rename), tx);
@@ -228,7 +192,7 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) {
         }
         "pane.close_others" => {
             if let Some(target) = s.focused_block().and_then(|b| s.target(&b)) {
-                s.close_other_panes(target);
+                s.close_other_panes(target, tx);
             }
         }
         "pane.move" => s.move_pane(super::pane_moves::side(args).unwrap()),
@@ -266,6 +230,10 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) {
                     &[("", "Filter tabs…", "")],
                 );
                 s.panel.as_mut().unwrap().target = Some(target);
+                // Its tabs are known only now: the one it opens on is the keyboard's row.
+                if let Some(first) = s.entries().iter().position(|e| e.enabled) {
+                    s.select_row(first);
+                }
             }
         }
         "client.host.switch" => s.open_panel(
@@ -283,17 +251,16 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) {
         }
         "client.mode.enter" => {
             let name = args["name"].as_str().unwrap();
-            let known = s
-                .effective_keymap()
+            let effective = s.keymap_for(s.active);
+            let known = effective
+                .resolved
                 .bindings
                 .iter()
                 .any(|b| b.binding.mode.as_deref() == Some(name))
-                || s.keymap_snapshot()
-                    .is_some_and(|k| k.reply.modes.iter().any(|m| m.name == name));
+                || effective.modes().iter().any(|m| m.name == name);
             if known {
-                s.bindings
-                    .enter_mode(name, args["once"].as_bool().unwrap_or(false));
-                s.inform(format!("Key mode: {name} · Escape to leave"));
+                s.enter_key_mode(name, args["once"].as_bool().unwrap_or(false));
+                // The mode chip names it for as long as it lasts, so no notice repeats it.
             } else {
                 s.notify(format!(
                     "Key mode {name:?} is not defined by this host's keymap."
@@ -304,8 +271,14 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) {
             s.bindings.exit_mode();
         }
         "client.mode.exit_all" => s.bindings.clear_modes(),
+        "client.prompt.previous" | "client.prompt.next" => {
+            s.exit_copy_mode();
+            if let Some(term) = s.active_terminal_mut() {
+                term.send(Command::PromptStep(name == "client.prompt.previous"));
+            }
+        }
         "client.scroll.page_up" | "client.scroll.page_down" => {
-            let cell = super::term::metrics(s.settings.font_size).cell;
+            let cell = s.metrics().cell;
             if let Some(term) = s.active_terminal_mut() {
                 let rows = term.visible_rows(cell).max(1) as isize;
                 term.send(Command::Scroll(if name.ends_with("up") {

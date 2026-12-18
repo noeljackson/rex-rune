@@ -1,24 +1,31 @@
 //! AppKit cursors set directly: for overlays, which are rarely the key window, and for image
 //! cursors, which winit would size in pixels (twice too big on Retina).
 
+#![allow(unsafe_code)]
+
 use std::cell::RefCell;
 #[cfg(feature = "macos-background-cursor")]
 use std::cell::Cell;
 
-use objc2::rc::Retained;
-use objc2::{msg_send, msg_send_id};
-use objc2_foundation::{NSObject, NSPoint, NSSize};
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::Sel;
+use objc2::{AnyThread, ClassType, msg_send, sel};
+use objc2_app_kit::{
+    NSBitmapFormat, NSBitmapImageRep, NSColorSpace, NSCursor, NSCursorFrameResizeDirections,
+    NSCursorFrameResizePosition, NSDeviceRGBColorSpace, NSImage,
+};
+use objc2_foundation::{NSData, NSPoint, NSSize, NSString};
 
 use crate::cursor::CursorImage;
 use crate::cursor::image::{Decoded, ImageCursors, SOURCE_SCALE};
 use crate::el::Cursor;
 
 thread_local! {
-    static IMAGES: RefCell<ImageCursors<Retained<NSObject>>> = const { RefCell::new(ImageCursors::new()) };
+    static IMAGES: RefCell<ImageCursors<Retained<NSCursor>>> = const { RefCell::new(ImageCursors::new()) };
 }
 
 /// The NSCursor for `image`, made once. `None` if it didn't decode.
-fn native(image: CursorImage) -> Option<Retained<NSObject>> {
+fn native(image: CursorImage) -> Option<Retained<NSCursor>> {
     IMAGES.with(|c| c.borrow_mut().get(image, SOURCE_SCALE, ns_cursor))
 }
 
@@ -29,24 +36,19 @@ fn native(image: CursorImage) -> Option<Retained<NSObject>> {
 pub(crate) fn window_cursor(window: &winit::window::Window, next: Cursor) -> Option<Cursor> {
     let Some(ns_window) = crate::platform::macos::ns_window(window) else { return Some(next) };
     if let Cursor::Image(image) = next && let Some(cursor) = native(image) {
-        // SAFETY: NSWindow and NSCursor on the main thread, where winit applies cursors.
-        unsafe {
-            let _: () = msg_send![&*ns_window, disableCursorRects];
-            let _: () = msg_send![&*cursor, set];
-        }
+        ns_window.disableCursorRects();
+        cursor.set();
         return None;
     }
     let next = if matches!(next, Cursor::Image(_)) { Cursor::Default } else { next };
-    // SAFETY: as above.
-    unsafe {
-        let enabled: bool = msg_send![&*ns_window, areCursorRectsEnabled];
-        if !enabled {
-            let _: () = msg_send![&*ns_window, enableCursorRects];
-            if let Some(view) = crate::platform::macos::content_view(window) { let _: () = msg_send![&*ns_window, invalidateCursorRectsForView: &*view]; }
-            // The rects come back on AppKit's next pass, and not at all once the pointer has
-            // left: the image mustn't stay until then.
-            set_ns_cursor(next);
+    if !ns_window.areCursorRectsEnabled() {
+        ns_window.enableCursorRects();
+        if let Some(view) = crate::platform::macos::content_view(window) {
+            ns_window.invalidateCursorRectsForView(&view);
         }
+        // The rects come back on AppKit's next pass, and not at all once the pointer has
+        // left: the image mustn't stay until then.
+        set_ns_cursor(next);
     }
     Some(next)
 }
@@ -55,109 +57,160 @@ pub(crate) fn window_cursor(window: &winit::window::Window, next: Cursor) -> Opt
 /// on the way (a window edge's resize arrows), and the window's rects are off.
 pub(crate) fn reassert(image: CursorImage) {
     let Some(Some(cursor)) = IMAGES.with(|c| c.borrow_mut().cached(image, SOURCE_SCALE)) else { return };
-    // SAFETY: NSCursor on the main thread.
-    unsafe { let _: () = msg_send![&*cursor, set]; }
+    cursor.set();
 }
 
 /// An NSCursor whose image is sized in points with `d`'s pixels as its bitmap, so a 2x PNG is
 /// sharp on Retina and its size in points everywhere. winit sizes the image in pixels.
-pub(crate) fn ns_cursor(d: &Decoded) -> Result<Retained<NSObject>, String> {
-    use objc2::rc::Allocated;
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2_foundation::NSString;
-    let class = |name: &str| AnyClass::get(name).ok_or_else(|| format!("{name} is unavailable"));
-    let (bitmap, image, cursor, color_space) = (class("NSBitmapImageRep")?, class("NSImage")?, class("NSCursor")?, class("NSColorSpace")?);
+pub(crate) fn ns_cursor(d: &Decoded) -> Result<Retained<NSCursor>, String> {
     let (w, h) = (d.width as isize, d.height as isize);
-    // SAFETY: AppKit image and cursor construction; every object is retained, the bitmap
-    // written only within its rows.
-    objc2::rc::autoreleasepool(|_| unsafe {
-        let rep: Allocated<AnyObject> = msg_send_id![bitmap, alloc];
-        let null: *mut *mut u8 = std::ptr::null_mut();
+    autoreleasepool(|_| {
         // Default bitmapFormat: premultiplied alpha-last RGBA.
-        let rep: Option<Retained<AnyObject>> = msg_send_id![rep,
-            initWithBitmapDataPlanes: null pixelsWide: w pixelsHigh: h bitsPerSample: 8isize
-            samplesPerPixel: 4isize hasAlpha: Bool::YES isPlanar: Bool::NO
-            colorSpaceName: &*NSString::from_str("NSDeviceRGBColorSpace") bitmapFormat: 0usize
-            bytesPerRow: w * 4 bitsPerPixel: 32isize];
-        let rep = rep.ok_or("could not allocate a cursor bitmap")?;
-        let data: *mut u8 = msg_send![&*rep, bitmapData];
-        let stride: isize = msg_send![&*rep, bytesPerRow];
+        // SAFETY: null planes asks `NSBitmapImageRep` to allocate its own width × height × 4
+        // buffer; `NSDeviceRGBColorSpace` is an immutable AppKit constant.
+        let rep = unsafe {
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(),
+                std::ptr::null_mut(),
+                w,
+                h,
+                8,
+                4,
+                true,
+                false,
+                NSDeviceRGBColorSpace,
+                NSBitmapFormat::empty(),
+                w * 4,
+                32,
+            )
+        }
+        .ok_or("could not allocate a cursor bitmap")?;
+        let data = rep.bitmapData();
+        let stride = rep.bytesPerRow();
         if data.is_null() || stride < w * 4 { return Err("the cursor bitmap has no pixels".into()); }
-        for (y, row) in d.rgba.chunks_exact(w as usize * 4).enumerate() {
-            let out = std::slice::from_raw_parts_mut(data.offset(y as isize * stride), w as usize * 4);
-            for (o, p) in out.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
+        let row_bytes = w as usize * 4;
+        for (y, row) in d.rgba.chunks_exact(row_bytes).enumerate() {
+            // SAFETY: `rep` owns `h` rows of `stride >= row_bytes` bytes starting at `data`.
+            let out = unsafe { std::slice::from_raw_parts_mut(data.offset(y as isize * stride), row_bytes) };
+            for (o, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(row.as_chunks::<4>().0.iter()) {
                 for i in 0..3 { o[i] = ((p[i] as u32 * p[3] as u32 + 127) / 255) as u8; }
                 o[3] = p[3];
             }
         }
-        let srgb: *mut AnyObject = msg_send![color_space, sRGBColorSpace];
-        let tagged: Option<Retained<AnyObject>> = msg_send_id![&*rep, bitmapImageRepByRetaggingWithColorSpace: srgb];
-        let rep = tagged.unwrap_or(rep);
+        let rep = rep
+            .bitmapImageRepByRetaggingWithColorSpace(&NSColorSpace::sRGBColorSpace())
+            .unwrap_or(rep);
         let size = NSSize::new(d.width as f64 / d.scale as f64, d.height as f64 / d.scale as f64);
-        let ns_image: Allocated<NSObject> = msg_send_id![image, alloc];
-        let ns_image: Option<Retained<NSObject>> = msg_send_id![ns_image, initWithSize: size];
-        let ns_image = ns_image.ok_or("NSImage refused the size")?;
-        let _: () = msg_send![&*ns_image, addRepresentation: &*rep];
+        let ns_image = NSImage::initWithSize(NSImage::alloc(), size);
+        ns_image.addRepresentation(&rep);
         let [x, y] = d.hot.map(|h| h as f64 / d.scale as f64);
-        let ns_cursor: Allocated<NSObject> = msg_send_id![cursor, alloc];
-        let ns_cursor: Option<Retained<NSObject>> = msg_send_id![ns_cursor, initWithImage: &*ns_image, hotSpot: NSPoint::new(x, y)];
-        ns_cursor.ok_or_else(|| "NSCursor refused the image".into())
+        Ok(NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &ns_image, NSPoint::new(x, y)))
     })
+}
+
+/// Resolves AppKit's `NSCursor` for `cursor` without calling `-[NSCursor set]`. Main thread.
+#[allow(deprecated)] // Legacy resize*Cursor methods remain the pre-macOS 15 AppKit fallback.
+pub(crate) fn resolve_ns_cursor(cursor: Cursor) -> Option<Retained<NSCursor>> {
+    use crate::cursor::{MacCursor as M, mac_cursor};
+    use NSCursorFrameResizePosition as Pos;
+    thread_local! {
+        static TRANSPARENT: Option<Retained<NSCursor>> = image_cursor(None);
+        static MOVE: Option<Retained<NSCursor>> = image_cursor(Some("move"));
+        static CELL: Option<Retained<NSCursor>> = image_cursor(Some("cell"));
+    }
+    let meta = NSCursor::class().metaclass();
+    let resolved = match mac_cursor(cursor) {
+        M::Arrow => NSCursor::arrowCursor(),
+        M::PointingHand => NSCursor::pointingHandCursor(),
+        M::IBeam => NSCursor::IBeamCursor(),
+        M::OpenHand => NSCursor::openHandCursor(),
+        M::ClosedHand => NSCursor::closedHandCursor(),
+        M::NotAllowed => NSCursor::operationNotAllowedCursor(),
+        // Public from macOS 15; before that fall back to the legacy selectors winit uses.
+        M::ResizeLeftRight if meta.responds_to(sel!(columnResizeCursor)) => NSCursor::columnResizeCursor(),
+        M::ResizeLeftRight => NSCursor::resizeLeftRightCursor(),
+        M::ResizeUpDown if meta.responds_to(sel!(rowResizeCursor)) => NSCursor::rowResizeCursor(),
+        M::ResizeUpDown => NSCursor::resizeUpDownCursor(),
+        // Public from macOS 15; before that fall back to the legacy/private selectors winit uses.
+        M::ResizeEw => frame_resize(Pos::Left).unwrap_or_else(NSCursor::resizeLeftRightCursor),
+        M::ResizeNs => frame_resize(Pos::Top).unwrap_or_else(NSCursor::resizeUpDownCursor),
+        M::ResizeNwse => frame_resize(Pos::TopLeft).unwrap_or_else(|| {
+            // SAFETY: private `NSCursor` class method returning an `NSCursor` on older macOS.
+            unsafe { named(sel!(_windowResizeNorthWestSouthEastCursor)) }
+        }),
+        M::ResizeNesw => frame_resize(Pos::TopRight).unwrap_or_else(|| {
+            // SAFETY: private `NSCursor` class method returning an `NSCursor` on older macOS.
+            unsafe { named(sel!(_windowResizeNorthEastSouthWestCursor)) }
+        }),
+        M::ResizeN => NSCursor::resizeUpCursor(),
+        M::ResizeE => NSCursor::resizeRightCursor(),
+        M::ResizeS => NSCursor::resizeDownCursor(),
+        M::ResizeW => NSCursor::resizeLeftCursor(),
+        M::Alias => NSCursor::dragLinkCursor(),
+        M::Copy => NSCursor::dragCopyCursor(),
+        M::Crosshair => NSCursor::crosshairCursor(),
+        // Public from macOS 15; before that only as the private selectors winit uses.
+        M::ZoomIn if meta.responds_to(sel!(zoomInCursor)) => NSCursor::zoomInCursor(),
+        // SAFETY: private `NSCursor` class method returning an `NSCursor` on older macOS.
+        M::ZoomIn => unsafe { named(sel!(_zoomInCursor)) },
+        M::ZoomOut if meta.responds_to(sel!(zoomOutCursor)) => NSCursor::zoomOutCursor(),
+        // SAFETY: private `NSCursor` class method returning an `NSCursor` on older macOS.
+        M::ZoomOut => unsafe { named(sel!(_zoomOutCursor)) },
+        // AppKit has none of these in public: the private selectors winit, Chrome, and Safari
+        // use, else the arrow.
+        // SAFETY: private `NSCursor` class method returning an `NSCursor`.
+        M::Help => unsafe { named(sel!(_helpCursor)) },
+        // SAFETY: private `NSCursor` class method returning an `NSCursor`.
+        M::Progress | M::Wait => unsafe { named(sel!(busyButClickableCursor)) },
+        // No built-in NSCursor class method: loaded from the system/app image, falling back to
+        // the arrow if unavailable. MoveImage backs both Move and AllScroll (matching winit,
+        // Chrome, and Safari).
+        M::Transparent => TRANSPARENT.with(Clone::clone).unwrap_or_else(NSCursor::arrowCursor),
+        M::MoveImage => MOVE.with(Clone::clone).unwrap_or_else(NSCursor::arrowCursor),
+        M::CellImage => CELL.with(Clone::clone).unwrap_or_else(NSCursor::arrowCursor),
+        M::Custom(image) => native(image).unwrap_or_else(NSCursor::arrowCursor),
+    };
+    Some(resolved)
 }
 
 /// `[NSCursor set]` with winit's shape for each cursor. Main thread.
 pub(crate) fn set_ns_cursor(cursor: Cursor) {
-    use Cursor as C;
-    thread_local! {
-        static TRANSPARENT: Option<Retained<NSObject>> = image_cursor(None);
-        static MOVE: Option<Retained<NSObject>> = image_cursor(Some("move"));
-    }
-    let Some(class) = objc2::runtime::AnyClass::get("NSCursor") else { return };
     #[cfg(feature = "macos-background-cursor")]
     sets_cursor_in_background();
-    // SAFETY: NSCursor class methods and -set on the main thread.
-    unsafe {
-        let image = match cursor {
-            C::Hidden => TRANSPARENT.with(Clone::clone),
-            C::Move => MOVE.with(Clone::clone),
-            C::Image(image) => native(image),
-            _ => None,
-        };
-        let ns: Option<Retained<NSObject>> = match (image, cursor) {
-            (Some(image), _) => Some(image),
-            (None, C::Pointer) => msg_send_id![class, pointingHandCursor],
-            (None, C::Text) => msg_send_id![class, IBeamCursor],
-            (None, C::Grab) => msg_send_id![class, openHandCursor],
-            (None, C::Grabbing) => msg_send_id![class, closedHandCursor],
-            (None, C::NotAllowed) => msg_send_id![class, operationNotAllowedCursor],
-            (None, C::ResizeColumn) => msg_send_id![class, resizeLeftRightCursor],
-            (None, C::ResizeRow) => msg_send_id![class, resizeUpDownCursor],
-            (None, C::ResizeEdge(crate::WindowEdge::East | crate::WindowEdge::West)) => msg_send_id![class, resizeLeftRightCursor],
-            (None, C::ResizeEdge(_)) => msg_send_id![class, resizeUpDownCursor],
-            (None, C::Crosshair) => msg_send_id![class, crosshairCursor],
-            // Public from macOS 15; before that only as the private selectors winit uses.
-            (None, C::ZoomIn) => named(class, &[objc2::sel!(zoomInCursor), objc2::sel!(_zoomInCursor)]),
-            (None, C::ZoomOut) => named(class, &[objc2::sel!(zoomOutCursor), objc2::sel!(_zoomOutCursor)]),
-            (None, _) => msg_send_id![class, arrowCursor],
-        };
-        if let Some(ns) = ns { let _: () = msg_send![&*ns, set]; }
+    if let Some(ns) = resolve_ns_cursor(cursor) {
+        ns.set();
     }
 }
 
-/// The first of `selectors` NSCursor answers, else the arrow.
+/// macOS 15's public `+[NSCursor frameResizeCursorFromPosition:inDirections:]`, or `None` on
+/// older macOS that lack the selector.
+fn frame_resize(position: NSCursorFrameResizePosition) -> Option<Retained<NSCursor>> {
+    NSCursor::class()
+        .metaclass()
+        .responds_to(sel!(frameResizeCursorFromPosition:inDirections:))
+        .then(|| {
+            NSCursor::frameResizeCursorFromPosition_inDirections(
+                position,
+                NSCursorFrameResizeDirections::All,
+            )
+        })
+}
+
+/// Calls a private `NSCursor` class-method selector if present, else returns the arrow cursor.
 ///
 /// # Safety
-/// Main thread; each selector is a class method returning an NSCursor.
-unsafe fn named(class: &objc2::runtime::AnyClass, selectors: &[objc2::runtime::Sel]) -> Option<Retained<NSObject>> {
-    for &sel in selectors {
-        // SAFETY: the caller's; `respondsToSelector:` guards the send.
-        unsafe {
-            let responds: bool = msg_send![class, respondsToSelector: sel];
-            if responds { return msg_send_id![class, performSelector: sel]; }
+/// `selector` must be a zero-argument `NSCursor` class method returning an `NSCursor` (or `nil`).
+unsafe fn named(selector: Sel) -> Retained<NSCursor> {
+    let class = NSCursor::class();
+    if class.metaclass().responds_to(selector) {
+        // SAFETY: caller guarantees `selector` is a zero-argument `NSCursor` class method;
+        // `metaclass().responds_to(selector)` verified it exists.
+        let cursor: Option<Retained<NSCursor>> = unsafe { msg_send![class, performSelector: selector] };
+        if let Some(cursor) = cursor {
+            return cursor;
         }
     }
-    // SAFETY: as above.
-    unsafe { msg_send_id![class, arrowCursor] }
+    NSCursor::arrowCursor()
 }
 
 /// The window server ignores `[NSCursor set]` from an app that isn't active, which an overlay's
@@ -186,9 +239,7 @@ fn sets_cursor_in_background() {
 }
 
 /// A transparent cursor (`None`), or one of the system's WebKit cursors as winit loads them.
-fn image_cursor(name: Option<&str>) -> Option<Retained<NSObject>> {
-    use objc2::runtime::AnyClass;
-    use objc2_foundation::NSString;
+fn image_cursor(name: Option<&str>) -> Option<Retained<NSCursor>> {
     // A 16x16 transparent GIF.
     const TRANSPARENT: &[u8] = &[
         0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x10, 0x00, 0x10, 0x00, 0xf0, 0x00, 0x00, 0x00, 0x00,
@@ -196,25 +247,14 @@ fn image_cursor(name: Option<&str>) -> Option<Retained<NSObject>> {
         0x00, 0x00, 0x10, 0x00, 0x10, 0x00, 0x00, 0x02, 0x0e, 0x84, 0x8f, 0xa9, 0xcb, 0xed, 0x0f,
         0xa3, 0x9c, 0xb4, 0xda, 0x8b, 0xb3, 0x3e, 0x05, 0x00, 0x3b,
     ];
-    let (image_class, cursor_class) = (AnyClass::get("NSImage")?, AnyClass::get("NSCursor")?);
-    // SAFETY: AppKit image and cursor construction on the main thread; every object is retained.
-    unsafe {
-        let image: Option<Retained<NSObject>> = match name {
-            None => {
-                let data: Option<Retained<NSObject>> = msg_send_id![objc2::class!(NSData), dataWithBytes: TRANSPARENT.as_ptr().cast::<std::ffi::c_void>(), length: TRANSPARENT.len()];
-                let image: objc2::rc::Allocated<NSObject> = msg_send_id![image_class, alloc];
-                msg_send_id![image, initWithData: &*data?]
-            }
-            Some(name) => {
-                let path = NSString::from_str(&format!("/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/HIServices.framework/Versions/A/Resources/cursors/{name}/cursor.pdf"));
-                let image: objc2::rc::Allocated<NSObject> = msg_send_id![image_class, alloc];
-                msg_send_id![image, initByReferencingFile: &*path]
-            }
-        };
-        let image = image?;
-        let size: NSSize = msg_send![&*image, size];
-        let hot = if name.is_some() { NSPoint::new(size.width / 2.0, size.height / 2.0) } else { NSPoint::new(0.0, 0.0) };
-        let cursor: objc2::rc::Allocated<NSObject> = msg_send_id![cursor_class, alloc];
-        msg_send_id![cursor, initWithImage: &*image, hotSpot: hot]
-    }
+    let image = match name {
+        None => NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(TRANSPARENT)),
+        Some(name) => {
+            let path = NSString::from_str(&format!("/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/HIServices.framework/Versions/A/Resources/cursors/{name}/cursor.pdf"));
+            NSImage::initByReferencingFile(NSImage::alloc(), &path)
+        }
+    }?;
+    let size = image.size();
+    let hot = if name.is_some() { NSPoint::new(size.width / 2.0, size.height / 2.0) } else { NSPoint::new(0.0, 0.0) };
+    Some(NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &image, hot))
 }

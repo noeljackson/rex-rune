@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Write};
 struct State { name: &'static str, native: Option<WindowHandle>, polls: usize, focus: Vec<bool> }
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
-    el().fill(oklch(0.25, 0.01, 280.0)).padding(24.0).child(text(s.name).color(Color::WHITE))
+    el().fill(oklch(0.25, 0.01, 280.0)).padding(24.0).window_drag().child(text(s.name).color(Color::WHITE))
 }
 
 fn spec() -> AppSpec<State> {
@@ -27,6 +27,7 @@ fn app(name: &'static str) -> App<State> {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 fn inspect(s: &State) -> serde_json::Value {
     use objc2::{class, msg_send, runtime::AnyObject};
     use winit::raw_window_handle::RawWindowHandle;
@@ -45,7 +46,7 @@ fn inspect(s: &State) -> serde_json::Value {
             let frontmost: *mut AnyObject = msg_send![workspace, frontmostApplication];
             let frontmost_pid: i32 = msg_send![frontmost, processIdentifier];
             let frame: objc2_foundation::NSRect = msg_send![window, frame];
-            let app = objc2_app_kit::NSApplication::sharedApplication(objc2_foundation::MainThreadMarker::new().unwrap());
+            let app = objc2_app_kit::NSApplication::sharedApplication(objc2::MainThreadMarker::new().unwrap());
             serde_json::json!({"key":key,"visible":visible,"alpha":alpha,"ignores_mouse":ignores_mouse,
                 "ready":s.native.as_ref().unwrap().is_ready(),"style":style,"active":app.isActive(),
                 "frontmost_pid":frontmost_pid,"number":s.native.as_ref().unwrap().window_number(),
@@ -67,7 +68,7 @@ fn main() {
         #[cfg(not(unix))]
         let _ = native_rx;
         #[cfg(unix)]
-        if let Ok(path) = std::env::var("WINDOW_PANEL_SOCKET") {
+        if let Some(path) = rune::env::var("WINDOW_PANEL_SOCKET") {
             let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
             let (main, quick) = (main_handle.clone(), quick_handle.clone());
             std::thread::spawn(move || {
@@ -90,7 +91,10 @@ fn main() {
                             main.update(move |s, _| { other.send(inspect(s)).unwrap(); });
                             quick.update(move |s, _| { tx.send(inspect(s)).unwrap(); });
                             let rows: Vec<_> = (0..2).map(|_| rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()).collect();
-                            writeln!(stream, "{}", serde_json::to_string(&rows).unwrap()).unwrap();
+                            let mut w = std::io::BufWriter::new(&mut stream);
+                            serde_json::to_writer(&mut w, &rows).unwrap();
+                            w.write_all(b"\n").unwrap();
+                            w.flush().unwrap();
                             continue;
                         }
                         "quit" => main.quit(),
@@ -102,11 +106,16 @@ fn main() {
         }
         vec![
             WindowSpec::from_app("main", main).on_created(move |h| main_handle.update(move |s, _| s.native = Some(h))),
-            WindowSpec::from_app("quick", quick).configured_options(if launcher { WindowOptions::launcher_panel() } else { WindowOptions {
-                borderless: true, min_size: Some((0.0, 0.0)), ..Default::default()
-            }.macos(MacWindowOptions::default().nonactivating_panel(true)) })
+            WindowSpec::from_app("quick", quick).options(if launcher {
+                WindowOptions::launcher_panel()
+            } else {
+                WindowOptions::default()
+                    .borderless(true)
+                    .min_size((0.0, 0.0))
+                    .macos(|m| m.nonactivating_panel(true))
+            })
                 .on_created(move |h| {
-                    let _ = native_tx.send(h.clone());
+                    native_tx.send(h.clone()).ok();
                     quick_handle.update(move |s, _| s.native = Some(h));
                 })
                 .on_ready(|h| {

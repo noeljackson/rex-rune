@@ -8,7 +8,7 @@
 //!   slot), [`select_row`] (a setting whose control is a [`value_popup`]), [`disclosure`]
 //!   (the whole row is a button that opens a form or a sub-page) and [`row_frame`] for a row
 //!   with its own content.
-//! - Controls: [`segmented`] and [`segmented_fixed`], [`value_popup`], [`stepper`],
+//! - Controls: [`segmented_fixed`], [`value_popup`], [`stepper`],
 //!   [`button`], and the [`value`], [`mono_value`] and [`state_chip`] read-outs.
 //!
 //! A popup opened from a [`value_popup`] is a list panel drawn over Settings and placed
@@ -26,17 +26,15 @@ use rune_kit::IconButton;
 pub const PANEL_WIDTH: f32 = 816.;
 pub const PANEL_HEIGHT: f32 = 680.;
 /// The section list beside the page.
-pub const NAV_WIDTH: f32 = 214.;
+pub const NAV_WIDTH: f32 = 204.;
 /// A row's inset from its card's edges; also the inset of a card's dividers, and of the
 /// headings and footnotes outside it.
 pub const INSET: f32 = 12.;
 /// A row with a label only, and one with a helper line under it.
 pub const ROW: f32 = 40.;
 pub const ROW_WITH_HELPER: f32 = 48.;
-/// Buttons, popup buttons and steppers in a row's trailing slot.
+/// Buttons and popup buttons in a row's trailing slot. Steppers use 28 pt targets.
 pub const CONTROL: f32 = 26.;
-/// One segment of a [`segmented`] control.
-pub const SEGMENT: f32 = 120.;
 const SEGMENT_HEIGHT: f32 = 28.;
 
 /// A page's sections, top to bottom.
@@ -47,17 +45,35 @@ pub fn page(sections: impl IntoIterator<Item = El>) -> El {
 /// A group of cards under a heading; `""` for a group that needs no name. Cards, a row of
 /// actions and a [`footnote`] are all children.
 pub fn section(title: &str, children: impl IntoIterator<Item = El>) -> El {
+    section_with_action(title, None, children)
+}
+
+/// A section whose action applies to the whole group, above the per-row controls.
+pub fn section_with_action(
+    title: &str,
+    action: Option<El>,
+    children: impl IntoIterator<Item = El>,
+) -> El {
     let mut body = col().w_full().gap(8.);
     if !title.is_empty() {
         body = body.child(
-            text(title.to_owned())
-                .role("heading")
-                .font(medium(13.))
-                .color(rgb(ink()))
-                .px(INSET),
+            row()
+                .w_full()
+                .center_y()
+                .px(INSET)
+                .child(
+                    text(title.to_owned())
+                        .role("heading")
+                        .font(medium(13.))
+                        .color(rgb(ink()))
+                        .grow(1.),
+                )
+                .children(action),
         );
     }
-    body.children(children)
+    let body = body.children(children);
+    super::settings_nav::heading(title);
+    body
 }
 
 /// Rows on one inset surface, with a hairline between each pair.
@@ -66,14 +82,15 @@ pub fn card(rows: impl IntoIterator<Item = El>) -> El {
         .w_full()
         .radius(CARD_RADIUS)
         .continuous_corners()
-        .fill(white(0.04));
+        .fill(rgb(palette().card_inset))
+        .border(1., border_subtle());
     for (index, row_el) in rows.into_iter().enumerate() {
         if index > 0 {
             card = card.child(
                 row()
                     .w_full()
                     .px(INSET)
-                    .child(el().role("separator").grow(1.).h(1.).fill(white(0.06))),
+                    .child(el().role("separator").grow(1.).h(1.).fill(border_subtle())),
             );
         }
         card = card.child(row_el);
@@ -85,19 +102,53 @@ pub fn card(rows: impl IntoIterator<Item = El>) -> El {
 pub fn footnote(words: impl Into<String>) -> El {
     text(words.into())
         .font(ui(11.5))
-        .color(rgb(muted()))
+        .color(rgb(muted_on_card_inset()))
         .wrap()
         .px(INSET)
+}
+
+/// Search Settings' field surface, with the same focus cue as the page controls.
+pub fn search_box(key: &str, height: f32, input: El) -> El {
+    row()
+        .key(key.to_owned())
+        .w_full()
+        .h(height)
+        .center_y()
+        .radius(8.)
+        .continuous_corners()
+        .fill(tint(0.055))
+        .focus_within_ring(1.5, 0., rgb(palette().focus_border))
+        .child(input.w_full())
 }
 
 /// [`footnote`] for a path, a command or another value to copy.
 pub fn mono_footnote(words: impl Into<String>) -> El {
     text(words.into())
         .font(mono(11.))
-        .color(rgb(muted()))
+        .color(rgb(muted_on_card_inset()))
         .wrap()
         .selectable(true)
         .px(INSET)
+}
+
+/// A steady terminal sample inset inside a card. Wide samples clip at the well's edge;
+/// the height follows the terminal font, without changing its metrics.
+pub fn preview_well(key: &str, label: &str, ground: u32, height: f32, content: El) -> El {
+    row().w_full().padding(6.).child(
+        row()
+            .key(key.to_owned())
+            .role("img")
+            .label(label.to_owned())
+            .w_full()
+            .h(height + 12.)
+            .px(10.)
+            .center_y()
+            .radius(8.)
+            .clip_rounded(8.)
+            .fill(rgb(ground))
+            .border(1., border_subtle())
+            .child(content),
+    )
 }
 
 /// The frame every card row shares: full width, the card's inset, content centred on the
@@ -128,7 +179,11 @@ pub fn words(label: &str, detail: &str) -> El {
         words = words.child(
             text(detail.to_owned())
                 .font(ui(11.5))
-                .color(rgb(muted()))
+                .color(rgb(if super::settings_nav::will_mark(label) {
+                    ink()
+                } else {
+                    muted_on_card_inset()
+                }))
                 .wrap(),
         );
     }
@@ -138,16 +193,68 @@ pub fn words(label: &str, detail: &str) -> El {
 /// A labelled setting: its words on the left and its control in the trailing slot, which
 /// ends at the card's inset on every row.
 pub fn setting(label: &str, detail: &str, control: El) -> El {
-    row_frame(!detail.is_empty())
-        .child(words(label, detail))
+    // Resolve the words before the registry consumes this match. The mark paints behind them.
+    let words = words(label, detail);
+    super::settings_nav::row(label, detail, row_frame(!detail.is_empty()))
+        .child(words)
         .child(control)
+}
+
+/// Let a wide control drop below the words when they would get less than
+/// 160 pt. Both layouts keep the control on the card's trailing inset.
+pub fn setting_wide(label: &str, detail: &str, control: El) -> El {
+    let words = words(label, detail).w(160.).min_w(160.);
+    let frame = row_frame(!detail.is_empty()).flex_wrap().gaps(4.5, 16.);
+    super::settings_nav::row(label, detail, frame)
+        .child(words)
+        .child(row().grow(1.).justify_end().py(3.5).child(control))
+}
+
+/// A compact read-only fact. Only the label goes in the search index. Truncation
+/// leaves the entire original value available for selection and in the tooltip.
+pub fn fact_inline(label: &str, value: impl Into<String>, control: Option<El>) -> El {
+    fact_inline_keyed(label, value, control, "fact-value")
+}
+
+pub fn fact_inline_keyed(
+    label: &str,
+    value: impl Into<String>,
+    control: Option<El>,
+    key: &'static str,
+) -> El {
+    let value = value.into();
+    let ink_color = if super::settings_nav::will_mark(label) {
+        ink()
+    } else {
+        muted_on_card_inset()
+    };
+    super::settings_nav::row(
+        label,
+        "",
+        row().w_full().h(36.).px(INSET).gap(12.).center_y(),
+    )
+    .child(text(label.to_owned()).font(ui(13.)).color(rgb(ink())))
+    .child(
+        row().grow(1.).shrink().min_w(0.).justify_end().child(
+            text(value.clone())
+                .key(key)
+                .font(mono(12.5))
+                .color(rgb(ink_color))
+                .selectable(true)
+                .shrink()
+                .min_w(0.)
+                .truncate_middle()
+                .help_when_truncated(value),
+        ),
+    )
+    .children(control)
 }
 
 /// A read-only value in a row's trailing slot.
 pub fn value(value: impl Into<String>) -> El {
     text(value.into())
         .font(ui(13.))
-        .color(rgb(muted()))
+        .color(rgb(muted_on_card_inset()))
         .selectable(true)
 }
 
@@ -155,7 +262,7 @@ pub fn value(value: impl Into<String>) -> El {
 pub fn mono_value(value: impl Into<String>) -> El {
     text(value.into())
         .font(mono(12.))
-        .color(rgb(muted()))
+        .color(rgb(muted_on_card_inset()))
         .selectable(true)
 }
 
@@ -175,9 +282,14 @@ pub enum ChipTone {
 /// needs a sentence.
 pub fn state_chip(key: &str, label: &str, tone: ChipTone, why: &str) -> El {
     let (ink_color, chip) = match tone {
-        ChipTone::Good => (rgb(ink()), row().fill(white(0.07))),
-        ChipTone::Off => (rgb(muted()), row().border(1., white(0.1))),
-        ChipTone::Attention => (rgb(warning()), row().fill(rgb(warning()).alpha(0.12))),
+        ChipTone::Good => (rgb(ink()), row().fill(tint(0.07))),
+        ChipTone::Off => (rgb(muted_on_card_inset()), row().border(1., tint(0.1))),
+        ChipTone::Attention => (
+            rgb(warning_on_tint()),
+            row()
+                .fill(rgb(warning()).alpha(0.12))
+                .border(1., rgb(warning()).alpha(0.35)),
+        ),
     };
     let mut chip = chip
         .key(key.to_owned())
@@ -193,13 +305,16 @@ pub fn state_chip(key: &str, label: &str, tone: ChipTone, why: &str) -> El {
         chip = chip.help(why.to_owned());
     }
     if tone == ChipTone::Good {
-        chip = chip.child(el().ml(-3.).child(glyph(&CHECK, 13., rgb(accent()))));
+        chip = chip.child(
+            el().ml(-3.)
+                .child(glyph(&CHECK, 13., rgb(palette().focus_border))),
+        );
     }
-    chip.child(text(label.to_owned()).font(medium(11.)).color(ink_color))
+    chip.child(text(label.to_owned()).font(medium(11.5)).color(ink_color))
 }
 
 /// Return presses a focused control as Space does: Settings has no default button to take it.
-fn on_return(e: El, action: impl Fn(&mut Workspace, &mut Tx) + 'static) -> El {
+pub(super) fn on_return(e: El, action: impl Fn(&mut Workspace, &mut Tx) + 'static) -> El {
     e.on_key(move |s: &mut Workspace, event: &KeyEvent, tx: &mut Tx| {
         (event.key == Key::Enter).then(|| action(s, tx)).is_some()
     })
@@ -219,8 +334,9 @@ pub fn button(
 /// its tooltip.
 pub fn unavailable(key: &str, label: &str, why: &str) -> El {
     let e = pill(key, label, Pill::Neutral, CONTROL, |_, _| {})
-        .opacity(0.4)
-        .focusable(false);
+        .opacity(0.35)
+        .focusable(false)
+        .disabled(true);
     if why.is_empty() {
         e.inert()
     } else {
@@ -235,18 +351,20 @@ pub fn stepper(
     down: impl Fn(&mut Workspace, &mut Tx) + Clone + 'static,
     up: impl Fn(&mut Workspace, &mut Tx) + Clone + 'static,
 ) -> El {
-    let k = kit();
+    let palette = palette();
+    let k = palette.kit();
     row()
         .gap(8.)
         .center_y()
         .child(on_return(
             IconButton::new(&MINUS)
                 .label("Smaller")
-                .on_press_tx({
+                .on_press({
                     let down = down.clone();
                     move |s: &mut Workspace, tx: &mut Tx| down(s, tx)
                 })
                 .build(k)
+                .size(28., 28.)
                 .key(format!("{key}-smaller")),
             down,
         ))
@@ -259,27 +377,37 @@ pub fn stepper(
         .child(on_return(
             IconButton::new(&PLUS)
                 .label("Larger")
-                .on_press_tx({
+                .on_press({
                     let up = up.clone();
                     move |s: &mut Workspace, tx: &mut Tx| up(s, tx)
                 })
                 .build(k)
+                .size(28., 28.)
                 .key(format!("{key}-larger")),
             up,
         ))
 }
 
-/// One choice of a [`segmented`] control: a word, and a glyph before it when a picture says
+/// One choice of a [`segmented_fixed`] control: a word, and a glyph before it when a picture says
 /// it faster.
 #[derive(Clone, Copy)]
 pub struct Segment<'a> {
     label: &'a str,
     icon: Option<&'static Icon>,
+    description: Option<&'a str>,
 }
 
 impl<'a> Segment<'a> {
     pub fn new(label: &'a str) -> Self {
-        Self { label, icon: None }
+        Self {
+            label,
+            icon: None,
+            description: None,
+        }
+    }
+    pub fn described(mut self, description: &'a str) -> Self {
+        self.description = Some(description);
+        self
     }
     pub fn icon(mut self, icon: &'static Icon) -> Self {
         self.icon = Some(icon);
@@ -287,24 +415,22 @@ impl<'a> Segment<'a> {
     }
 }
 
-/// A segmented control for two or three choices, every segment [`SEGMENT`] wide, so the
-/// controls of neighbouring rows line up on both edges.
-pub fn segmented(
-    key: &str,
-    segments: &[Segment<'_>],
-    selected: Option<usize>,
-    pick: impl Fn(&mut Workspace, usize, &mut Tx) + Clone + 'static,
-) -> El {
-    segmented_fixed(
-        key,
-        SEGMENT * segments.len().max(1) as f32,
-        segments,
-        selected,
-        pick,
-    )
+/// Size a group of aligned controls for its widest label, including the glyph and gap.
+pub fn segment_width<'a>(segments: impl Iterator<Item = &'a Segment<'a>>) -> f32 {
+    segments
+        .map(|segment| {
+            let glyph = if segment.icon.is_some() { 15. + 6. } else { 0. };
+            rune::text::measure(segment.label, &[], medium(13.), None)
+                .0
+                .ceil()
+                + glyph
+                + 24.
+        })
+        .fold(84., f32::max)
+        .min(112.)
 }
 
-/// [`segmented`] at a width of the caller's choosing, divided equally. It draws in the kit's
+/// A segmented control at a width of the caller's choosing, divided equally. It draws in the kit's
 /// tokens, as its `SegmentedControl` does, and adds what that one lacks: a leading glyph.
 /// Left and Right move between segments; Tab visits the selected one.
 pub fn segmented_fixed(
@@ -314,7 +440,8 @@ pub fn segmented_fixed(
     selected: Option<usize>,
     pick: impl Fn(&mut Workspace, usize, &mut Tx) + Clone + 'static,
 ) -> El {
-    let k = kit();
+    let palette = palette();
+    let k = palette.kit();
     let c = &k.c;
     let each = width / segments.len().max(1) as f32;
     let hairline = |color| Shadow {
@@ -345,7 +472,11 @@ pub fn segmented_fixed(
     }
     for (index, segment) in segments.iter().enumerate() {
         let on = selected == Some(index);
-        let ink = if on { c.text_base } else { c.text_muted };
+        let ink = if on {
+            c.text_base
+        } else {
+            rgb(muted_on_popover())
+        };
         let mut label = text(segment.label.to_owned())
             .key("label")
             .font(if on { medium(13.) } else { ui(13.) })
@@ -360,18 +491,18 @@ pub fn segmented_fixed(
         let mut cell = row()
             .key(format!("segment{index}"))
             .role("radio")
-            .label(segment.label.to_owned())
+            .label(segment.description.unwrap_or(segment.label).to_owned())
             .focusable(true)
             .focus_selected(on)
-            .focus_ring(2., 1., c.border_focus)
+            .focus_ring(2., 2., c.border_focus)
             .w(each)
             .h(SEGMENT_HEIGHT)
-            .px(8.)
+            .px(5.)
             .gap(6.)
             .center()
             .radius(k.radius.sm)
             .hover_group()
-            .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| pick(s, index, tx))
+            .on_press(move |s: &mut Workspace, tx: &mut Tx| pick(s, index, tx))
             .children(picture)
             .child(label);
         if !on {
@@ -387,16 +518,36 @@ pub fn segmented_fixed(
 /// this control, and focus comes back here when it closes. `key` names the control and is
 /// what the list is placed by.
 pub fn value_popup(key: &str, value: &str, open: Intent) -> El {
+    value_popup_with(key, value, open, None)
+}
+
+pub fn theme_popup(
+    key: &str,
+    theme: &rex_rune::chrome_theme::ResolvedTheme,
+    slot: super::appearance::ChromeSlot,
+) -> El {
+    value_popup_with(
+        key,
+        &theme.name,
+        Intent::ChooseChromeSlot(slot),
+        Some(swatch(&theme.palette)),
+    )
+}
+
+fn value_popup_with(key: &str, value: &str, open: Intent, sample: Option<El>) -> El {
     let control = key.to_owned();
     let press = move |s: &mut Workspace, tx: &mut Tx| s.open_anchored(&control, open.clone(), tx);
-    popup_button(key, value, press)
+    popup_button(key, value, sample, press)
 }
 
 fn popup_button(
     key: &str,
     value: &str,
+    leading: Option<El>,
     press: impl Fn(&mut Workspace, &mut Tx) + Clone + 'static,
 ) -> El {
+    // Keep room for the setting's label at the layout floor, even with a long theme name.
+    let value_width = if leading.is_some() { 150. } else { 240. };
     on_return(
         row()
             .key(key.to_owned())
@@ -407,27 +558,29 @@ fn popup_button(
             .pr(3.)
             .gap(7.)
             .center_y()
-            .radius(CONTROL / 2.)
+            .radius(6.)
             .continuous_corners()
             .cursor(Cursor::Pointer)
-            .hover(white(0.07))
-            .press(white(0.11))
+            .hover(tint(0.07))
+            .press(tint(0.11))
             .focusable(true)
-            .focus_ring(2., 2., rgb(accent()))
-            .on_press_tx(press.clone())
+            .focus_ring(2., 2., rgb(palette().focus_border))
+            .on_press(press.clone())
+            .children(leading)
             .child(
                 text(value.to_owned())
                     .font(medium(13.))
                     .color(rgb(ink()))
                     .truncate()
-                    .max_w(240.),
+                    .help_when_truncated(value.to_owned())
+                    .max_w(value_width),
             )
             .child(
                 el().size(20., 20.)
                     .radius(10.)
-                    .fill(white(0.09))
+                    .fill(tint(0.09))
                     .center()
-                    .child(glyph(&UPDOWN, 15., rgb(muted()))),
+                    .child(glyph(&UPDOWN, 15., rgb(muted_on_card_inset()))),
             ),
         press,
     )
@@ -442,9 +595,20 @@ pub fn select_row(
     detail: &str,
     options: &[&str],
     current: usize,
-    apply: impl Fn(&mut Workspace, usize, &mut Tx) + Send + Sync + 'static,
+    apply: fn(&mut Workspace, usize, &mut Tx),
 ) -> El {
-    let apply: super::panel::ChoiceApply = std::sync::Arc::new(apply);
+    select_row_with_notes(key, label, detail, options, &[], current, apply)
+}
+
+pub fn select_row_with_notes(
+    key: &str,
+    label: &str,
+    detail: &str,
+    options: &[&str],
+    notes: &'static [Option<&'static str>],
+    current: usize,
+    apply: fn(&mut Workspace, usize, &mut Tx),
+) -> El {
     let (control, title) = (key.to_owned(), label.to_owned());
     let list: Vec<String> = options.iter().map(|o| (*o).to_owned()).collect();
     let press = move |s: &mut Workspace, _: &mut Tx| {
@@ -454,7 +618,8 @@ pub fn select_row(
             Choice {
                 options: list.clone(),
                 current: Some(current),
-                apply: apply.clone(),
+                notes,
+                apply,
             },
         )
     };
@@ -464,6 +629,7 @@ pub fn select_row(
         popup_button(
             key,
             options.get(current).copied().unwrap_or_default(),
+            None,
             press,
         ),
     )
@@ -472,35 +638,44 @@ pub fn select_row(
 /// A row that is one button: its words, what it is set to now, and a chevron. For a setting
 /// edited in a form or on a page of its own.
 pub fn disclosure(
+    s: &Workspace,
     key: &str,
     label: &str,
     detail: &str,
     current: &str,
     open: impl Fn(&mut Workspace, &mut Tx) + Clone + 'static,
 ) -> El {
-    let mut e = row_frame(!detail.is_empty())
+    let words = words(label, detail);
+    let mut e = super::settings_nav::row(label, detail, row_frame(!detail.is_empty()))
         .key(key.to_owned())
         .role("button")
         .label(label.to_owned())
         .cursor(Cursor::Pointer)
         .radius(CARD_RADIUS - 2.)
-        .hover(white(0.04))
-        .press(white(0.07))
+        .hover(tint(0.04))
+        .press(tint(0.07))
         .focusable(true)
-        .focus_ring(2., -2., rgb(accent()))
-        .on_press_tx(open.clone())
-        .child(words(label, detail));
+        .focus_ring(2., -2., rgb(palette().focus_border))
+        // A search result can open a form by pointer without taking focus
+        // from the query. The modal then restores the field on return.
+        .preserve_focus_on_press(s.settings_nav.search.focused)
+        .on_press(open.clone())
+        .child(words);
     if !current.is_empty() {
         e = e.child(
             text(current.to_owned())
                 .font(ui(13.))
-                .color(rgb(muted()))
+                .color(rgb(muted_on_card_inset()))
                 .truncate()
                 .max_w(260.),
         );
     }
     on_return(
-        e.child(el().ml(-8.).mr(-4.).child(glyph(&RIGHT, 16., rgb(muted())))),
+        e.child(
+            el().ml(-8.)
+                .mr(-4.)
+                .child(glyph(&RIGHT, 16., rgb(muted_on_card_inset()))),
+        ),
         open,
     )
 }
@@ -540,6 +715,13 @@ impl Workspace {
             (choice.apply)(self, index, tx);
         }
     }
+}
+
+/// A second form can be reached through the SSH agent or Add host list.
+/// Follow only the saved panel chain, never the last section the user visited.
+pub fn has_settings_ancestor(panel: &Panel) -> bool {
+    std::iter::successors(panel.back.as_deref(), |p| p.back.as_deref())
+        .any(|p| matches!(p.kind, PanelKind::Settings))
 }
 
 /// The panel a list is drawn over, when it was opened from a control in Settings.

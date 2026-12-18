@@ -211,7 +211,8 @@ pub struct DownloadBeginResponse {
 
 /// Open a file on the terminal's machine for download, and get a ticket for the rex.data.bytes.v1
 /// data stream that carries its bytes from the terminal. A relative path is relative to the working
-/// directory of the terminal's foreground process. Only regular files can be downloaded.
+/// directory of the terminal's foreground process. On Windows, the path of a file URL such as /C:/x
+/// is accepted as well. Only regular files can be downloaded.
 ///
 /// Wire method: `com.superlogical.terminal.download_begin`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
@@ -221,7 +222,10 @@ pub struct DownloadBegin {
     /// canonical form, which the client chooses.
     pub r#ref: String,
     /// The file to download. A relative path is relative to the working directory of the terminal's
-    /// foreground process, and a leading ~ is the home directory.
+    /// foreground process, and a leading ~ is the home directory. On Windows, /C:/x names C:\x, so
+    /// the path of a file:///C:/x URL can be sent as it is, and any other path that starts with a
+    /// single slash or backslash, such as \x, is on the drive of the working directory. Percent
+    /// escapes are not decoded.
     pub path: String,
     /// The version of the copy the client already has, from an earlier result for the same path. If
     /// the file still has it, the result has not_modified and no ticket.
@@ -255,8 +259,8 @@ impl crate::api::BlockMethod for DownloadBegin {
 /// The result of [`Format`].
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 pub struct FormatResponse {
-    /// The screen and scrollback in the requested format. If id is set, this is only the first
-    /// part.
+    /// The screen and scrollback in the requested format, or only the area if the request set one.
+    /// If id is set, this is only the first part.
     pub content: String,
     /// Set only when more output remains. To read the rest, call blob_read with this id and with
     /// offset set to the length of content in bytes. A reply without id holds the whole output.
@@ -272,7 +276,72 @@ pub struct FormatResponse {
     pub eof: Option<bool>,
 }
 
-/// Get the screen and scrollback as plain text, HTML, or escape sequences.
+/// Return only this part of the terminal. If left out, the reply holds the whole scrollback and
+/// live screen. Both ends are included, and they may be given in either order. If from is left out,
+/// the area starts at the first cell of the scrollback. If to is left out, it ends at the last cell
+/// of the live screen. For example, {"from": {"tag": "active", "x": 0, "y": 0}} is only the live
+/// screen, and {"to": "cursor"} is everything up to the cursor. Older servers ignore area and
+/// return everything, so the reply may hold more than the area.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+#[non_exhaustive]
+pub struct Area {
+    /// The first cell, either 'cursor' or a point such as {"tag": "active", "x": 0, "y": 0}. If
+    /// left out, the area starts at the first cell of the scrollback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<serde_json::Value>,
+    /// The last cell, either 'cursor' or a point such as {"tag": "active", "x": 79, "y": 23}. If
+    /// left out, the area ends at the last cell of the live screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<serde_json::Value>,
+    /// If true, the area is the block of cells with from and to at opposite corners, such as one
+    /// column of a full-screen program. If false or left out, the area is every cell from from to
+    /// to, read like text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rectangle: Option<bool>,
+}
+
+impl Area {
+    /// Creates a `Area` with every field left out.
+    pub fn new() -> Self {
+        Self {
+            from: Default::default(),
+            to: Default::default(),
+            rectangle: Default::default(),
+        }
+    }
+
+    /// The first cell, either 'cursor' or a point such as {"tag": "active", "x": 0, "y": 0}. If
+    /// left out, the area starts at the first cell of the scrollback.
+    pub fn from(mut self, value: serde_json::Value) -> Self {
+        self.from = Some(value);
+        self
+    }
+
+    /// The last cell, either 'cursor' or a point such as {"tag": "active", "x": 79, "y": 23}. If
+    /// left out, the area ends at the last cell of the live screen.
+    pub fn to(mut self, value: serde_json::Value) -> Self {
+        self.to = Some(value);
+        self
+    }
+
+    /// If true, the area is the block of cells with from and to at opposite corners, such as one
+    /// column of a full-screen program. If false or left out, the area is every cell from from to
+    /// to, read like text.
+    pub fn rectangle(mut self, value: bool) -> Self {
+        self.rectangle = Some(value);
+        self
+    }
+}
+
+/// Get the screen and scrollback as plain text, HTML, or escape sequences. To get only part of the
+/// terminal, set area. Its from and to are each 'cursor' or a point such as {"tag": "active", "x":
+/// 0, "y": 0}. The tag 'active' counts rows from the top of the live screen, 'screen' counts from
+/// the top of the scrollback, and 'history' covers only the scrollback. While a full-screen program
+/// runs, 'active' and 'screen' both mean the program's screen. Examples: {"area": {"from": {"tag":
+/// "active", "x": 0, "y": 0}}} returns only the live screen. {"area": {"to": "cursor"}, "trim":
+/// true, "unwrap": true} returns everything up to the cursor. {"area": {"from": {"tag": "active",
+/// "x": 0, "y": 0}, "to": {"tag": "active", "x": 39, "y": 23}, "rectangle": true}} returns the left
+/// 40 columns of the live screen.
 ///
 /// Wire method: `com.superlogical.terminal.format`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
@@ -282,6 +351,14 @@ pub struct Format {
     /// escape sequences that redraw the screen with its colors and styles. Defaults to 'text'.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
+    /// Return only this part of the terminal. If left out, the reply holds the whole scrollback and
+    /// live screen. Both ends are included, and they may be given in either order. If from is left
+    /// out, the area starts at the first cell of the scrollback. If to is left out, it ends at the
+    /// last cell of the live screen. For example, {"from": {"tag": "active", "x": 0, "y": 0}} is
+    /// only the live screen, and {"to": "cursor"} is everything up to the cursor. Older servers
+    /// ignore area and return everything, so the reply may hold more than the area.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<Area>,
     /// Remove spaces from the end of each line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trim: Option<bool>,
@@ -338,6 +415,7 @@ impl Format {
     pub fn new() -> Self {
         Self {
             format: Default::default(),
+            area: Default::default(),
             trim: Default::default(),
             unwrap: Default::default(),
             extra_charsets: Default::default(),
@@ -360,6 +438,17 @@ impl Format {
     /// escape sequences that redraw the screen with its colors and styles. Defaults to 'text'.
     pub fn format(mut self, value: impl Into<String>) -> Self {
         self.format = Some(value.into());
+        self
+    }
+
+    /// Return only this part of the terminal. If left out, the reply holds the whole scrollback and
+    /// live screen. Both ends are included, and they may be given in either order. If from is left
+    /// out, the area starts at the first cell of the scrollback. If to is left out, it ends at the
+    /// last cell of the live screen. For example, {"from": {"tag": "active", "x": 0, "y": 0}} is
+    /// only the live screen, and {"to": "cursor"} is everything up to the cursor. Older servers
+    /// ignore area and return everything, so the reply may hold more than the area.
+    pub fn area(mut self, value: Area) -> Self {
+        self.area = Some(value);
         self
     }
 
@@ -463,6 +552,91 @@ impl crate::api::BlockMethod for Format {
     type Response = FormatResponse;
 }
 
+/// The result of [`Input`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct InputResponse {
+    /// The number of bytes queued once every part was encoded.
+    pub bytes_written: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+#[non_exhaustive]
+pub struct Part {
+    /// Text to send exactly as given, as write sends its data. It may contain escape sequences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Text to send as a paste. If the program has turned on bracketed paste, the text is wrapped
+    /// in paste markers. Otherwise each newline becomes a carriage return. Control characters that
+    /// could act as commands are replaced with spaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paste: Option<String>,
+    /// A key to press and release, such as enter or ctrl+c, written as in a key binding. It is
+    /// encoded for the program's keyboard modes and does not trigger key bindings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+impl Part {
+    /// Creates a `Part` with every field left out.
+    pub fn new() -> Self {
+        Self {
+            text: Default::default(),
+            paste: Default::default(),
+            key: Default::default(),
+        }
+    }
+
+    /// Text to send exactly as given, as write sends its data. It may contain escape sequences.
+    pub fn text(mut self, value: impl Into<String>) -> Self {
+        self.text = Some(value.into());
+        self
+    }
+
+    /// Text to send as a paste. If the program has turned on bracketed paste, the text is wrapped
+    /// in paste markers. Otherwise each newline becomes a carriage return. Control characters that
+    /// could act as commands are replaced with spaces.
+    pub fn paste(mut self, value: impl Into<String>) -> Self {
+        self.paste = Some(value.into());
+        self
+    }
+
+    /// A key to press and release, such as enter or ctrl+c, written as in a key binding. It is
+    /// encoded for the program's keyboard modes and does not trigger key bindings.
+    pub fn key(mut self, value: impl Into<String>) -> Self {
+        self.key = Some(value.into());
+        self
+    }
+}
+
+/// Send text, pastes, and key presses to the terminal in one write, so no other input can land
+/// between them. A paste followed by the enter key submits the text whether or not the program has
+/// turned on bracketed paste. If any part is of a kind this server does not know, the call fails
+/// and nothing is sent.
+///
+/// Wire method: `com.superlogical.terminal.input`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+#[non_exhaustive]
+pub struct Input {
+    /// What to send, in order. Each part has exactly one of text, paste, or key. All parts are sent
+    /// in one write, so no other input can land between them.
+    #[serde(default, deserialize_with = "crate::api::nullable")]
+    pub parts: Vec<Part>,
+}
+
+impl Input {
+    /// Creates a `Input` with its required fields.
+    pub fn new(parts: impl IntoIterator<Item = Part>) -> Self {
+        Self {
+            parts: parts.into_iter().collect(),
+        }
+    }
+}
+
+impl crate::api::BlockMethod for Input {
+    const NAME: &'static str = "com.superlogical.terminal.input";
+    type Response = InputResponse;
+}
+
 /// The result of [`InputMode`].
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 pub struct InputModeResponse {
@@ -532,7 +706,8 @@ pub struct ListDirResponse {
 }
 
 /// List the subdirectories of a directory, and optionally its files. A relative path or ~ is
-/// resolved the way a program in the terminal would resolve it.
+/// resolved the way a program in the terminal would resolve it. On Windows, the path of a file URL
+/// such as /C:/x is accepted as well.
 ///
 /// Wire method: `com.superlogical.terminal.list_dir`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
@@ -540,7 +715,9 @@ pub struct ListDirResponse {
 pub struct ListDir {
     /// The directory to list: an absolute path, ~ or a path under ~/ for the home directory, or a
     /// path relative to the working directory of the terminal's foreground process. Empty lists
-    /// that working directory.
+    /// that working directory. On Windows, /C:/x names C:\x, so the path of a file:///C:/x URL can
+    /// be sent as it is, and any other path that starts with a single slash or backslash, such as
+    /// \x, is on the drive of the working directory. Percent escapes are not decoded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// Keep only entries whose names start with this text, ignoring case. Use it to narrow a
@@ -568,7 +745,9 @@ impl ListDir {
 
     /// The directory to list: an absolute path, ~ or a path under ~/ for the home directory, or a
     /// path relative to the working directory of the terminal's foreground process. Empty lists
-    /// that working directory.
+    /// that working directory. On Windows, /C:/x names C:\x, so the path of a file:///C:/x URL can
+    /// be sent as it is, and any other path that starts with a single slash or backslash, such as
+    /// \x, is on the drive of the working directory. Percent escapes are not decoded.
     pub fn path(mut self, value: impl Into<String>) -> Self {
         self.path = Some(value.into());
         self
@@ -653,21 +832,32 @@ impl crate::api::BlockMethod for Modes {
     type Response = ModesResponse;
 }
 
-/// How the terminal's program exited. Null while it is still running, and for a terminal that
-/// didn't start a program of its own.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
-pub struct LastExit {
-    /// The program's exit code, or -1 if it has none, as when a signal ended it.
-    pub exit_code: i64,
-    /// Why the program failed, such as 'exit status 1'. Left out when it exited successfully.
+pub struct Port {
+    /// The port number.
+    pub port: u64,
+    /// The address the socket is bound to, as an IP literal with no brackets, such as 127.0.0.1,
+    /// ::1, 0.0.0.0, or ::. An IPv4 address mapped into IPv6 is given as plain IPv4. An IPv6
+    /// link-local address keeps its zone, an interface index, as in fe80::1%1.
+    pub address: String,
+    /// The transport protocol, 'tcp' today. Skip an entry whose protocol you don't know.
+    pub protocol: String,
+    /// When the server first saw this address and port held by this process in this terminal, as an
+    /// RFC 3339 timestamp. The server looks in the background, every second while there is output
+    /// or input in any terminal and every 5 minutes at most while nothing happens, and also when
+    /// asked, so this can be minutes after the port opened. It changes if the port closes and opens
+    /// again or another process holds it.
+    pub first_seen_at: String,
+    /// The ID of the process that holds the socket, or the first started of several that share it.
+    /// The process is described by the entry in processes with the same pid. Left out when the
+    /// server can't tell which process holds the socket, such as a server started with sudo, and
+    /// the reply is then partial.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+    pub pid: Option<i64>,
 }
 
-/// The process the terminal started, usually a shell. On macOS a login shell runs under login, and
-/// this describes login. Left out if there is no such process or it can't be read.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
-pub struct Child {
+pub struct PortsResponseProcess {
     /// The process ID.
     pub pid: i64,
     /// The user ID the process runs as on Unix, which shows when a command runs as another user,
@@ -703,8 +893,73 @@ pub struct Child {
     pub cwd: Option<String>,
 }
 
+/// The result of [`Ports`].
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
-pub struct Ancestor {
+pub struct PortsResponse {
+    /// How complete ports is: 'ok' if every process in the terminal was looked at, 'partial' if
+    /// some could not be, so ports may be missing some, or 'unsupported' if this server cannot list
+    /// ports for this terminal. Treat any other value as 'partial'.
+    pub status: String,
+    /// The ports that programs in the terminal listen on, sorted by port and then by address, with
+    /// one entry for each protocol, address and port. An empty array when nothing is listening.
+    #[serde(default, deserialize_with = "crate::api::nullable")]
+    pub ports: Vec<Port>,
+    /// The processes that hold the ports, sorted by pid, with one entry for each, described as the
+    /// process method describes them. A pid in ports with no entry here is a process the server
+    /// couldn't describe. Each is described when its first port is found, so fields such as cwd
+    /// show their value from then.
+    #[serde(default, deserialize_with = "crate::api::nullable")]
+    pub processes: Vec<PortsResponseProcess>,
+    /// True if entries were left out from the end of ports so that the reply fits in one message.
+    /// processes then describes only the processes that the remaining entries name. Left out when
+    /// false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    /// Set only when truncated is true. Names a stored copy of the whole reply, from the same scan.
+    /// Read it with blob_read from offset 0 until eof, and decode the text as a ports reply. The
+    /// server keeps it for a few minutes. Left out if the server couldn't store the copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+}
+
+/// List the TCP ports that programs in the terminal are listening on, such as a development
+/// server's, with each port's address and the process that holds it. status is 'partial' when some
+/// processes couldn't be looked at, so a port missing from a partial reply may still be open. A
+/// truncated reply has an id, and blob_read with that id returns the whole list. It doesn't wake an
+/// idle terminal. To follow changes, call it once and then follow the ports_changed event.
+///
+/// Wire method: `com.superlogical.terminal.ports`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+#[non_exhaustive]
+pub struct Ports {}
+
+impl Ports {
+    /// Creates a `Ports` with every field left out.
+    pub fn new() -> Self {
+        Self {}
+    }
+}
+
+impl crate::api::BlockMethod for Ports {
+    const NAME: &'static str = "com.superlogical.terminal.ports";
+    type Response = PortsResponse;
+}
+
+/// How the terminal's program exited. Null while it is still running, and for a terminal that
+/// didn't start a program of its own.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct LastExit {
+    /// The program's exit code, or -1 if it has none, as when a signal ended it.
+    pub exit_code: i64,
+    /// Why the program failed, such as 'exit status 1'. Left out when it exited successfully.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// The process the terminal started, usually a shell. On macOS a login shell runs under login, and
+/// this describes login. Left out if there is no such process or it can't be read.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct Child {
     /// The process ID.
     pub pid: i64,
     /// The user ID the process runs as on Unix, which shows when a command runs as another user,
@@ -764,7 +1019,7 @@ pub struct ProcessResponse {
         deserialize_with = "crate::api::nullable",
         skip_serializing_if = "Vec::is_empty"
     )]
-    pub ancestors: Vec<Ancestor>,
+    pub ancestors: Vec<PortsResponseProcess>,
     /// The home directory that the terminal's program inherited, for showing and expanding ~ in
     /// paths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -790,7 +1045,8 @@ impl crate::api::BlockMethod for Process {
     type Response = ProcessResponse;
 }
 
-/// The terminal's foreground process when the report arrived. Left out if the server couldn't tell.
+/// The process the record belongs to. name is empty if the process exited before the server read
+/// its name.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 pub struct Owner {
     /// The process ID.
@@ -802,6 +1058,133 @@ pub struct Owner {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 pub struct Record {
+    /// The process the record belongs to. name is empty if the process exited before the server
+    /// read its name.
+    pub owner: Owner,
+    /// The last element of the command's program, such as claude. Show it to name the record.
+    pub program: String,
+    /// The directory to run the command in. Left out when it isn't known, and the program then
+    /// starts where a new shell would.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The time the report gave, as an RFC 3339 timestamp. For a detected record, the time the
+    /// terminal detected the program.
+    pub reported_at: String,
+    /// Where the record came from. Left out when the program reported the record itself.
+    /// 'detected': the program never reported, and a trust rule with detect set named it while it
+    /// ran in the terminal's foreground. Rex built the command from the command line the program
+    /// was started with. Treat a value you don't know as a record that no report set, and show it
+    /// like any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// True for the one record a restart of the terminal would resume. Left out for the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen: Option<bool>,
+    /// True if Rex would run the command without asking the user first, because a trust rule names
+    /// the start of it. Left out for a record that isn't trusted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted: Option<bool>,
+    /// The name of the rule that trusts the record, such as claude. Set only when trusted is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// Why Rex doesn't trust the record. 'wrapped': its process runs under a program, such as
+    /// bwrap, that running the command alone would leave out. 'no_rule': no trust rule names the
+    /// command. 'program_differs': its process isn't the program the command starts, or the command
+    /// starts with a path that ends in the program's name but leads to a file other than the one
+    /// its process runs. 'program_not_found': no absolute entry of the PATH its process was started
+    /// with holds the command's program, or that PATH couldn't be read and the process the shell
+    /// started isn't named after the program. 'program_in_dir': every file that PATH finds for the
+    /// program lies inside the directory the command starts in, and none of them is the running
+    /// program. 'flag_not_listed': its process was started with a flag the rule doesn't list.
+    /// 'flag_value': a flag's values don't fit the rule. 'word_excepted': its process was started
+    /// with a subcommand, such as run in crush run, that the rule lists in except because it means
+    /// there is no interactive session. 'flags_differ': the command goes on after the part the rule
+    /// names, and the rule allows nothing there. 'extra_argument': a detected program's command
+    /// line has an argument that the rule doesn't name. 'dir_not_allowed': the command would start
+    /// outside the directories the rule allows. 'launch_unreadable': the server couldn't read its
+    /// process's command line. 'config_incomplete': init.lua failed before it finished loading, so
+    /// nothing is trusted. Treat a value you don't know as not trusted, for a reason you can't
+    /// name. Left out when there is no reason to give.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untrusted_reason: Option<String>,
+    /// The command that starts the program again, as a list of arguments that begins with the
+    /// program. For a trusted record, it is the command a restart would run, which Rex builds from
+    /// the rule and the command line the process was started with. Otherwise it is the reported
+    /// command, or only the program's name for a detected record. It can hold a secret, such as a
+    /// token passed as a flag, so don't log it.
+    #[serde(default, deserialize_with = "crate::api::nullable")]
+    pub command: Vec<String>,
+    /// The command from the report, when it differs from command. Left out when they are the same.
+    /// It can hold a secret, so don't log it.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub reported_command: Vec<String>,
+    /// The environment variables a restart would set for command, as NAME=value entries sorted by
+    /// name. Set only for a trusted record, and left out when there are none. Rex reads them from
+    /// the environment the process was started with, and the trust rule decides which of them come
+    /// back. A value can hold a secret, so don't log it.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub env: Vec<String>,
+    /// The absolute path of the file a restart runs for the first element of command, such as
+    /// /opt/homebrew/bin/codex. Rex either found it in the PATH the process was started with, or
+    /// took it from the start of the reported command after checking that it leads to the running
+    /// program. Set only for a trusted record whose command starts with a bare name, and left out
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_path: Option<String>,
+}
+
+/// The result of [`ProgramResumeRecords`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct ProgramResumeRecordsResponse {
+    /// The terminal's records, newest report first. An empty array when it has none, including when
+    /// the terminal doesn't support Program Resume.
+    #[serde(default, deserialize_with = "crate::api::nullable")]
+    pub records: Vec<Record>,
+}
+
+/// List the commands that programs in the terminal reported with OSC 7577 for starting them again
+/// after a restart. The record a restart would use is marked chosen. A trusted record also lists
+/// the environment variables a restart would set. Commands and variables can hold secrets, such as
+/// a token passed as a flag. It doesn't wake an idle terminal. To follow changes, call it once and
+/// then follow the program_resume_changed event.
+///
+/// Wire method: `com.superlogical.terminal.program_resume_records`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+#[non_exhaustive]
+pub struct ProgramResumeRecords {}
+
+impl ProgramResumeRecords {
+    /// Creates a `ProgramResumeRecords` with every field left out.
+    pub fn new() -> Self {
+        Self {}
+    }
+}
+
+impl crate::api::BlockMethod for ProgramResumeRecords {
+    const NAME: &'static str = "com.superlogical.terminal.program_resume_records";
+    type Response = ProgramResumeRecordsResponse;
+}
+
+/// The terminal's foreground process when the report arrived. Left out if the server couldn't tell.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct ProgramStatusResponseRecordOwner {
+    /// The process ID.
+    pub pid: i64,
+    /// The process's name, found the same way as name in the result of process. Compare it as well
+    /// as pid, because the system reuses process IDs.
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct ProgramStatusResponseRecord {
     /// The record's ID. A slash separates a parent from a child, as in build/test. Left out for the
     /// root record, which holds the reports that give no ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -838,7 +1221,7 @@ pub struct Record {
     /// The terminal's foreground process when the report arrived. Left out if the server couldn't
     /// tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner: Option<Owner>,
+    pub owner: Option<ProgramStatusResponseRecordOwner>,
 }
 
 /// The result of [`ProgramStatus`].
@@ -847,7 +1230,7 @@ pub struct ProgramStatusResponse {
     /// Every record, sorted by id. The root record comes first, and each parent comes before its
     /// children. Empty if no program has reported a status.
     #[serde(default, deserialize_with = "crate::api::nullable")]
-    pub records: Vec<Record>,
+    pub records: Vec<ProgramStatusResponseRecord>,
 }
 
 /// List the status that programs in the terminal have reported. Programs report a status, such as
@@ -880,7 +1263,7 @@ pub struct PwdResponse {
     /// The process that reported the directory. Left out if pwd is left out or the server couldn't
     /// tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner: Option<Owner>,
+    pub owner: Option<ProgramStatusResponseRecordOwner>,
 }
 
 /// Get the working directory that a program in the terminal last reported. To find where each
@@ -1121,7 +1504,7 @@ pub struct TitleResponse {
     /// The process that set the title, as title_changed reported it. Left out if no title is set, a
     /// reset cleared it, or the server couldn't tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner: Option<Owner>,
+    pub owner: Option<ProgramStatusResponseRecordOwner>,
 }
 
 /// Get the terminal's title and the process that set it.

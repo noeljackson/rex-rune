@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use rexrs::AsyncRexClient;
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use std::{collections::HashMap, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -16,18 +18,12 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 pub type Socket = WebSocketStream<tokio_tungstenite::MaybeTlsStream<Box<dyn Io>>>;
 
 pub fn local_endpoint() -> String {
-    std::env::var("REX_SERVER").unwrap_or_else(|_| default_local_endpoint())
-}
-
-/// The personal socket on this machine, independent of a host selected with `REX_SERVER`.
-pub fn default_local_endpoint() -> String {
-    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/1000".into());
-    format!("unix://{runtime}/rex/server.sock")
+    crate::platform::local::default_endpoint()
 }
 
 async fn io(endpoint: &str, url: &url::Url) -> Result<Box<dyn Io>> {
     if let Some(path) = endpoint.strip_prefix("unix://") {
-        return Ok(Box::new(tokio::net::UnixStream::connect(path).await?));
+        return crate::platform::local::connect(std::path::Path::new(path)).await;
     }
     let host = url.host_str().context("endpoint needs a host")?;
     let port = url
@@ -51,7 +47,7 @@ fn detect_silent_peer(tcp: &tokio::net::TcpStream) -> std::io::Result<()> {
             .with_interval(Duration::from_secs(5))
             .with_retries(3),
     )?;
-    socket.set_tcp_user_timeout(Some(Duration::from_secs(30)))
+    crate::platform::net::set_unacknowledged_limit(tcp, Duration::from_secs(30))
 }
 
 pub async fn socket(endpoint: &str, path: &str, protocol: &str) -> Result<Socket> {
@@ -119,6 +115,7 @@ pub struct Transport {
     /// Requests sent past the client, whose responses go to their receiver instead.
     detached: HashMap<String, oneshot::Sender<String>>,
     next_detached: u64,
+    max_message_bytes: usize,
 }
 
 impl Transport {
@@ -136,28 +133,67 @@ impl Transport {
         let text = serde_json::to_string(&serde_json::json!({
             "type": "request", "id": id, "method": method, "payload": payload,
         }))?;
+        if text.len() > self.max_message_bytes {
+            return Err(rexrs::Error::RequestTooLarge {
+                size: text.len(),
+                limit: self.max_message_bytes,
+            });
+        }
         let (reply, receiver) = oneshot::channel();
         self.detached.retain(|_, reply| !reply.is_closed());
         self.detached.insert(id, reply);
         rexrs::AsyncTransport::send(self, text).await?;
         Ok(receiver)
     }
+}
 
-    fn detached_reply(&mut self, text: &str) -> Option<oneshot::Sender<String>> {
-        #[derive(serde::Deserialize)]
-        struct Response {
-            #[serde(rename = "type")]
-            kind: String,
-            id: Option<String>,
-        }
-        if self.detached.is_empty() {
-            return None;
-        }
-        let response: Response = serde_json::from_str(text).ok()?;
-        (response.kind == "response")
-            .then(|| self.detached.remove(response.id.as_deref()?))
-            .flatten()
+#[derive(Deserialize)]
+struct ControlFrame {
+    #[serde(rename = "type")]
+    kind: String,
+    id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DetachedEnvelope<'a, E> {
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(borrow)]
+    pub payload: Option<&'a RawValue>,
+    pub error: Option<E>,
+}
+
+/// Decode a response intercepted by `detach` with the same defaults as an SDK call.
+pub(crate) fn detached_result<T: serde::de::DeserializeOwned>(text: &str) -> rexrs::Result<T> {
+    Ok(detached_result_with_seq(text)?.value)
+}
+
+pub(crate) fn detached_result_with_seq<T: serde::de::DeserializeOwned>(
+    text: &str,
+) -> rexrs::Result<rexrs::Reply<T>> {
+    #[derive(serde::Deserialize)]
+    struct Response {
+        #[serde(default)]
+        seq: u64,
+        payload: Option<serde_json::Value>,
+        error: Option<Error>,
     }
+    #[derive(serde::Deserialize)]
+    struct Error {
+        code: String,
+        #[serde(default)]
+        status: u16,
+        #[serde(default)]
+        message: String,
+    }
+    let reply: Response = serde_json::from_str(text)?;
+    if let Some(error) = reply.error {
+        return Err(rexrs::ApiError::from_wire(&error.code, error.status, error.message).into());
+    }
+    Ok(rexrs::Reply {
+        seq: reply.seq,
+        value: serde_json::from_value(reply.payload.unwrap_or_else(|| serde_json::json!({})))?,
+    })
 }
 
 impl rexrs::AsyncTransport for Transport {
@@ -171,8 +207,16 @@ impl rexrs::AsyncTransport for Transport {
         loop {
             match self.socket.next().await {
                 Some(Ok(Message::Text(text))) => {
-                    if let Some(reply) = self.detached_reply(&text) {
-                        let _ = reply.send(text.to_string());
+                    if let Ok(frame) = serde_json::from_str::<ControlFrame>(&text)
+                        && frame.kind == "response"
+                        && let Some(id) =
+                            frame.id.as_deref().filter(|id| id.starts_with("detached:"))
+                    {
+                        // A cancelled or timed-out read still owns its response ID.
+                        // Never hand the late payload to the SDK's generic parser.
+                        if let Some(reply) = self.detached.remove(id) {
+                            let _ = reply.send(text.to_string());
+                        }
                         continue;
                     }
                     return Ok(rexrs::transport::Frame::Text(text.to_string()));
@@ -203,8 +247,8 @@ impl rexrs::AsyncTransport for Transport {
 }
 
 pub type Client = AsyncRexClient<Transport>;
-pub const MIN_API_REVISION: u32 = 10;
-pub const API_REVISION: u32 = 13;
+pub const MIN_API_REVISION: u32 = 0;
+pub const API_REVISION: u32 = rexrs::api::API_REVISION;
 pub async fn control(endpoint: &str, reconnect: Option<&str>) -> Result<Client> {
     control_with_label(endpoint, reconnect, &crate::settings::hostname()).await
 }
@@ -214,17 +258,45 @@ pub async fn control_with_label(
     reconnect: Option<&str>,
     label: &str,
 ) -> Result<Client> {
-    // Connecting only attaches. Server starts require a separate explicit action.
-    let socket = socket(endpoint, "/api/control", "rex.control.v1").await?;
-    connect(socket, reconnect, "Rex Linux", label).await
+    control_with_max_revision(endpoint, reconnect, label, API_REVISION).await
 }
 
-pub(crate) async fn control_from_socket(
-    socket: Socket,
+/// Like [`control_with_label`], but caps the client's offered maximum API revision
+/// (clamped to `MIN_API_REVISION..=API_REVISION`). Used by protocol probes to verify
+/// lower-revision negotiation behavior.
+pub async fn control_with_max_revision(
+    endpoint: &str,
     reconnect: Option<&str>,
-    name: &str,
+    label: &str,
+    max_api_revision: u32,
 ) -> Result<Client> {
-    connect(socket, reconnect, name, &crate::settings::hostname()).await
+    // This is an attachment-only client. Server lifetime and listener configuration
+    // belong to the existing upstream Rex server, including its Tailscale identity.
+    let max_rev = max_api_revision.clamp(MIN_API_REVISION, API_REVISION);
+    let socket = socket(endpoint, "/api/control", "rex.control.v1").await?;
+    connect(
+        socket,
+        reconnect,
+        "Rex Rune",
+        label,
+        rexrs::ClientKind::App,
+        max_rev,
+    )
+    .await
+}
+
+/// Connect a short-lived discovery probe as `ClientKind::Other` so rev 17+ servers never
+/// select it as a `rex.ui` prompt target.
+pub async fn discovery_from_socket(socket: Socket, name: &str) -> Result<Client> {
+    connect(
+        socket,
+        None,
+        name,
+        &crate::settings::hostname(),
+        rexrs::ClientKind::Other,
+        API_REVISION,
+    )
+    .await
 }
 
 async fn connect(
@@ -232,36 +304,40 @@ async fn connect(
     reconnect: Option<&str>,
     name: &str,
     label: &str,
+    kind: rexrs::ClientKind,
+    max_api_revision: u32,
 ) -> Result<Client> {
     let mut builder = AsyncRexClient::builder()
         .label(label)
         .name(name)
         .version(env!("CARGO_PKG_VERSION"))
-        .api_revisions(MIN_API_REVISION..=API_REVISION)
-        .platform("linux")
-        .kind(rexrs::ClientKind::App);
+        .api_revisions(MIN_API_REVISION..=max_api_revision)
+        .kind(kind);
     if let Some(token) = reconnect {
         builder = builder.reconnect_token(token);
     }
-    let client = tokio::time::timeout(
+    let mut client = tokio::time::timeout(
         std::time::Duration::from_secs(8),
         builder.connect_with(Transport {
             socket,
             detached: HashMap::new(),
             next_detached: 0,
+            max_message_bytes: 0,
         }),
     )
     .await
     .context("Rex control WELCOME timed out")??;
     anyhow::ensure!(
-        (MIN_API_REVISION..=API_REVISION).contains(&client.welcome().api_revision),
-        "Rex negotiated API revision {}; this client supports {MIN_API_REVISION}–{API_REVISION}",
+        (MIN_API_REVISION..=max_api_revision).contains(&client.welcome().api_revision),
+        "Rex negotiated API revision {}; this client supports {MIN_API_REVISION}–{max_api_revision}",
         client.welcome().api_revision
     );
+    client.transport().max_message_bytes = client.welcome().limits.max_message_bytes;
     Ok(client)
 }
 
-#[cfg(test)]
+// socket2 exposes the keepalive time and interval getters only on Unix.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -283,9 +359,12 @@ mod tests {
             Duration::from_secs(5)
         );
         assert_eq!(socket.tcp_keepalive_retries().unwrap(), 3);
-        assert_eq!(
-            socket.tcp_user_timeout().unwrap(),
-            Some(Duration::from_secs(30))
-        );
+        // Linux and macOS have an option for it; elsewhere keepalive is all there is.
+        let limit = crate::platform::net::unacknowledged_limit(&tcp).unwrap();
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert_eq!(limit, Some(Duration::from_secs(30)));
+        } else {
+            assert_eq!(limit, None);
+        }
     }
 }

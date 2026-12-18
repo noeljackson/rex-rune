@@ -33,7 +33,7 @@ fn y(rt: &Runtime<Rows>, key: &str) -> f32 {
 }
 
 fn offset_tracked(rt: &Runtime<Rows>, key: &str) -> bool {
-    rt.nodes.iter().find(|n| n.path.ends_with(&format!("/{key}"))).is_some_and(|n| rt.scene.store().has(n.id, prop::OFFSET))
+    rt.tree.nodes.iter().find(|n| n.path.ends_with(&format!("/{key}"))).is_some_and(|n| rt.scene.store().has(n.id, prop::OFFSET))
 }
 
 fn swap_last_two(rows: &mut Rows) {
@@ -145,16 +145,17 @@ fn reorder_measures_only_rows_that_changed_order() {
     let ids: Vec<NodeId> = (1..=5).map(NodeId).collect();
     let h = |id: NodeId| Some(id.0 as f32 * 10.0);
     let mut r = Reorder::default();
+    let zero = |_: NodeId| (0.0, 0.0);
     // Inserting, removing and keeping order: nothing moves.
-    r.measure(true, &ids, &[ids[0], NodeId(9), ids[1], ids[3], ids[4]], 2.0, |id| if id.0 == 9 { Some(0.0) } else { h(id) });
+    r.measure(true, &ids, &[ids[0], NodeId(9), ids[1], ids[3], ids[4]], 2.0, |id| if id.0 == 9 { Some(0.0) } else { h(id) }, zero, zero);
     assert!(r.jumps.is_empty());
     // Moving the first row last passes every other row.
-    r.measure(true, &ids, &[ids[1], ids[2], ids[3], ids[4], ids[0]], 2.0, h);
+    r.measure(true, &ids, &[ids[1], ids[2], ids[3], ids[4], ids[0]], 2.0, h, zero, zero);
     assert_eq!(r.jump(ids[0]), -(20.0 + 30.0 + 40.0 + 50.0 + 4.0 * 2.0));
     assert_eq!(r.jump(ids[1]), 12.0);
     assert_eq!(r.jump(ids[4]), 12.0);
     // A commit that lands its changes measures nothing.
-    r.measure(false, &ids, &[ids[1], ids[0], ids[2], ids[3], ids[4]], 2.0, h);
+    r.measure(false, &ids, &[ids[1], ids[0], ids[2], ids[3], ids[4]], 2.0, h, zero, zero);
     assert!(r.jumps.is_empty());
 }
 
@@ -285,4 +286,135 @@ fn contents_whose_gap_opens_as_their_row_grows_at_a_pinned_end_hold_still() {
     for (f, ys) in frames.iter().enumerate() {
         assert!((ys[1] - body0).abs() < 1.0 / 64.0 && (ys[2] - foot0).abs() < 1.0 / 64.0, "the contents move at frame {f}: {frames:?}");
     }
+}
+
+#[test]
+fn live_rect_children_in_growth_row_do_not_slide_on_commit() {
+    struct State {
+        slot: crate::Live<[f32; 4]>,
+        track: crate::Live<[f32; 4]>,
+        pad: f32,
+        tick: usize,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let track = el().key("track").absolute(0.0, 0.0).live_rect(&s.track)
+            .child(el().key("slot").absolute(0.0, 0.0).live_rect(&s.slot).fill(Color::WHITE))
+            .child(el().key("sibling").w(10.0).h(10.0).fill(Color::WHITE));
+        let box_with_pad = col().key("outer").w_full().h(200.0).pt(s.pad)
+            .child(el().key("body").w_full().h(160.0).fill(Color::WHITE))
+            .child(track);
+        let row = col().key("row").w_full()
+            .child(el().key("header").w_full().h(20.0 + (s.tick as f32) * 4.0).fill(Color::WHITE))
+            .child(box_with_pad);
+        let stack = col().key("stack").w_full().growth(GrowthSpec::default()).child(row);
+        col().w_full().h_full()
+            .child(col().key("scroll").w_full().h(400.0).scroll(ScrollSpec { stick_bottom: false }).child(stack))
+    }
+    let state = State {
+        slot: crate::Live::new([0.0, 96.0, 8.0, 40.0]),
+        track: crate::Live::new([280.0, 4.0, 12.0, 192.0]),
+        pad: 4.0,
+        tick: 0,
+    };
+    let mut rt = Runtime::new(state, view, (300.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for _ in 0..60 { rt.frame(1.0 / 120.0); }
+    let elem = |rt: &Runtime<State>, k: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(k) && !e.exiting).unwrap();
+    let slot_rel0 = elem(&rt, "slot").rect[1] - elem(&rt, "track").rect[1];
+    let sib_rel0 = elem(&rt, "sibling").rect[1] - elem(&rt, "track").rect[1];
+    assert_eq!(slot_rel0, 96.0);
+    assert_eq!(sib_rel0, 0.0);
+
+    // Repeated commits (e.g. streaming text growth) must not throw `slot` or its sibling.
+    for next in 1..=4 {
+        rt.update(|s, _| s.tick = next);
+        for f in 0..4 {
+            rt.frame(1.0 / 120.0);
+            let slot_rel = elem(&rt, "slot").rect[1] - elem(&rt, "track").rect[1];
+            let sib_rel = elem(&rt, "sibling").rect[1] - elem(&rt, "track").rect[1];
+            assert!((slot_rel - 96.0).abs() < 1e-3, "commit {next} frame {f}: slot jumped to {slot_rel}");
+            assert!(sib_rel.abs() < 1e-3, "commit {next} frame {f}: sibling jumped to {sib_rel}");
+        }
+    }
+
+    // When `outer`'s top padding grows, its in-flow `body` still slides, while the `live_rect`
+    // `track` stays anchored to its live rect without being double-slid.
+    for _ in 0..120 { rt.frame(1.0 / 120.0); }
+    let body0 = elem(&rt, "body").rect[1];
+    let track_rel0 = elem(&rt, "track").rect[1] - elem(&rt, "outer").rect[1];
+    assert_eq!(track_rel0, 4.0);
+    rt.update(|s, _| s.pad = 16.0);
+    let mut body_mid = false;
+    for f in 0..120 {
+        rt.frame(1.0 / 120.0);
+        let track_rel = elem(&rt, "track").rect[1] - elem(&rt, "outer").rect[1];
+        assert!((track_rel - 4.0).abs() < 1e-3, "frame {f}: live_rect track slid to {track_rel}");
+        let by = elem(&rt, "body").rect[1];
+        if by > body0 + 0.5 && by < body0 + 11.5 { body_mid = true; }
+    }
+    assert!(body_mid, "in-flow child still slides when its parent's top padding changes");
+    assert!((elem(&rt, "body").rect[1] - (body0 + 12.0)).abs() < 1e-2);
+}
+
+#[test]
+fn reorder_pooled_scratch_matches_fresh_across_repeated_reorders_and_rest() {
+    let ids: Vec<NodeId> = (1..=32).map(NodeId).collect();
+    let height = |id: NodeId| (id.0 % 7 != 0).then_some(18.0 + (id.0 % 5) as f32 * 9.0);
+    let old_margin = |id: NodeId| ((id.0 % 3) as f32 * 2.0, (id.0 % 4) as f32 * 1.5);
+    let new_margin = |id: NodeId| (((id.0 + 1) % 3) as f32 * 2.0, ((id.0 + 2) % 4) as f32 * 1.5);
+
+    let sequences: Vec<(bool, Vec<NodeId>, Vec<NodeId>, f32)> = vec![
+        // 1. Reverse all 32 rows
+        (true, ids.clone(), ids.iter().rev().copied().collect(), 4.0),
+        // 2. Same order fast-out (must clear previous jumps)
+        (true, ids.clone(), ids.clone(), 4.0),
+        // 3. Partial subset with inserts/removals and local swaps
+        (
+            true,
+            ids[0..24].to_vec(),
+            [ids[10], ids[2], NodeId(999), ids[18], ids[1], ids[7], ids[14], ids[0]].to_vec(),
+            6.0,
+        ),
+        // 4. Non-animated commit clears jumps
+        (false, ids[0..10].to_vec(), ids[0..10].iter().rev().copied().collect(), 2.0),
+        // 5. Monotonic kept subset with removals/inserts (no reorder)
+        (true, ids[0..16].to_vec(), [ids[1], NodeId(500), ids[5], ids[9], ids[15]].to_vec(), 4.0),
+        // 6. Another full shuffle after rest()
+        (
+            true,
+            ids[0..20].to_vec(),
+            ids[10..20].iter().chain(ids[0..10].iter()).copied().collect(),
+            3.0,
+        ),
+    ];
+
+    let mut reused = Reorder::default();
+    for (step, (animates, old, new, gap)) in sequences.iter().enumerate() {
+        if step == 5 {
+            assert!(reused.estimated_bytes() > 0, "scratch buffers counted before rest()");
+            reused.rest();
+            assert_eq!(reused.old_at.capacity(), 0);
+            assert_eq!(reused.kept.capacity(), 0);
+            assert_eq!(reused.before.capacity(), 0);
+            assert_eq!(reused.was.capacity(), 0);
+        }
+        reused.measure(*animates, old, new, *gap, height, old_margin, new_margin);
+        let mut fresh = Reorder::default();
+        fresh.measure(*animates, old, new, *gap, height, old_margin, new_margin);
+        for &id in ids.iter().chain(&[NodeId(500), NodeId(999)]) {
+            assert_eq!(
+                reused.jump(id),
+                fresh.jump(id),
+                "step {step}: jump mismatch for {id:?}"
+            );
+        }
+    }
+
+    // Final rest clears all transient scratch with zero leaked capacity.
+    reused.jumps.clear();
+    reused.rest();
+    assert_eq!(reused.old_at.capacity(), 0);
+    assert_eq!(reused.kept.capacity(), 0);
+    assert_eq!(reused.before.capacity(), 0);
+    assert_eq!(reused.was.capacity(), 0);
 }

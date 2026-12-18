@@ -2,12 +2,12 @@
 //! Clear terminal and Reset terminal, on the pane the menu names, and their `pane.*` actions.
 use super::*;
 use crate::app::actions;
-use rex_linux::{
+use rex_rune::{
     connection::{Command, Connection, TerminalSender},
     terminal::{Renderer, selection},
 };
 use serde_json::Value;
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 /// Make `block` a live terminal showing `output`, with its commands on `sender`. The returned
 /// terminal stands in for the pane's worker.
@@ -28,6 +28,8 @@ pub(super) fn framed_terminal(
         ..Default::default()
     })
     .unwrap();
+    // As the client's copy of a terminal is set up when its snapshot arrives.
+    rex_rune::terminal::read_steady_requests(&mut terminal).unwrap();
     terminal.vt_write(output);
     {
         let mut m = connection.model.lock().unwrap();
@@ -184,10 +186,10 @@ fn the_pane_menu_lists_the_verbs_in_groups_and_marks_what_cannot_run() {
             ("Split down", 1),
             ("Split up", 1),
             ("Zoom pane", 1),
-            ("Float or dock pane", 1),
-            ("Minimize floating pane", 1),
             ("Rename pane…", 2),
             ("Copy pane ID", 2),
+            ("Download file…", 2),
+            ("Listening ports…", 2),
             ("Clear terminal", 3),
             ("Reset terminal", 3),
             ("Reconnect terminal", 3),
@@ -566,7 +568,7 @@ fn the_verbs_are_actions_on_the_focused_pane_and_never_remote() {
         assert!(!spec.repeats() && !spec.global());
     }
     assert!(
-        rex_linux::keymap::defaults()
+        rex_rune::keymap::defaults()
             .bindings
             .iter()
             .all(|b| !matches!(
@@ -617,7 +619,7 @@ fn the_verbs_are_actions_on_the_focused_pane_and_never_remote() {
 fn a_rebound_verb_shows_its_keys_in_the_menu() {
     let (mut rt, _host, sent, _clipboard) = split();
     rt.update(|s, _| {
-        s.settings.shortcut_file.overrides = rex_linux::keymap::Overrides::parse(
+        s.settings.shortcut_file.overrides = rex_rune::keymap::Overrides::parse(
             &serde_json::json!([{"keys":"ctrl+shift+a","action":"pane.select_all"}]),
         );
         s.local_keymap = actions::resolve(&s.settings.shortcut_file.overrides);
@@ -635,7 +637,11 @@ fn a_rebound_verb_shows_its_keys_in_the_menu() {
     };
     assert_eq!(detail(&rt, "Select all"), "Ctrl Shift A");
     assert_eq!(detail(&rt, "Copy"), "Ctrl Shift C");
-    assert_eq!(detail(&rt, "Paste"), "Ctrl Shift V");
+    let paste = match rex_rune::platform::CONTROL_KEYMAP {
+        rex_rune::keymap::DefaultPlatform::Windows => "Ctrl V",
+        _ => "Ctrl Shift V",
+    };
+    assert_eq!(detail(&rt, "Paste"), paste);
     assert_eq!(detail(&rt, "Reset terminal"), "", "unbound by default");
     press(&mut rt, Key::Escape);
     ctrl_shift(&mut rt, 'a');
@@ -645,6 +651,23 @@ fn a_rebound_verb_shows_its_keys_in_the_menu() {
         "and the key runs it on the focused pane"
     );
     std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+/// The app's Plex Mono stack, as a launch loads it, instead of the headless system mono slot:
+/// in a picture, terminal text sits on its cell grid with its marks and cursors.
+pub(super) fn app_fonts() -> rune::text::TextSystem {
+    let fonts = crate::app::fonts::load("IBM Plex Mono", &[]);
+    rune::text::TextSystem::new(fonts.files, fonts.families)
+}
+
+/// A runtime for `ws` in the app's fonts while the camera is `on`, and in the headless
+/// tests' fonts (`fonts::test_runtime`) otherwise, so the checks are the same either way.
+pub(super) fn studio(ws: Workspace, size: (f32, f32), env: Env, on: bool) -> Runtime<Workspace> {
+    if on {
+        Runtime::with_text(ws, view, size, env, app_fonts())
+    } else {
+        crate::app::fonts::test_runtime(ws, view, size, env)
+    }
 }
 
 /// Draws the window to `REX_TEST_SNAP_DIR/<name>.png` at 2×, when that directory is named.
@@ -658,6 +681,12 @@ pub(super) struct Camera {
     painter: rune::render::Renderer,
 }
 
+pub(super) enum CaptureContent {
+    Drawn,
+    /// Only for a test whose intended result is a solid colour.
+    UniformAllowed,
+}
+
 impl Camera {
     pub(super) fn new() -> Option<Self> {
         let dir = std::path::PathBuf::from(std::env::var_os("REX_TEST_SNAP_DIR")?);
@@ -666,21 +695,99 @@ impl Camera {
         Some(Self { dir, gpu, painter })
     }
 
-    pub(super) fn snap(&mut self, rt: &mut Runtime<Workspace>, name: &str) {
-        let (w, h) = (2048, 1400);
-        let (device, queue) = (&self.gpu.device, &self.gpu.queue);
-        self.painter.upload_images(device, queue, &mut rt.images);
-        self.painter
-            .prepare(device, queue, &mut rt.text.atlas, &rt.instances, (w, h));
+    /// Writes the picture, and returns its RGBA rows for a test to measure.
+    pub(super) fn snap(&mut self, rt: &mut Runtime<Workspace>, name: &str) -> Vec<u8> {
+        let path = self.dir.join(format!("{name}.png"));
+        Self::capture(
+            &self.gpu,
+            &mut self.painter,
+            rt,
+            &path,
+            CaptureContent::Drawn,
+        )
+    }
+
+    /// Used directly by tests that need a fresh painter for each runtime's atlas.
+    pub(super) fn capture(
+        gpu: &rune::render::Gpu,
+        painter: &mut rune::render::Renderer,
+        rt: &mut Runtime<Workspace>,
+        path: &Path,
+        content: CaptureContent,
+    ) -> Vec<u8> {
+        let (width, height) = rt.viewport();
+        let scale = rt.env().scale;
+        let (w, h) = (
+            (width * scale).round() as u32,
+            (height * scale).round() as u32,
+        );
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        painter.upload_images(device, queue, &mut rt.images);
+        painter.prepare(device, queue, &mut rt.text.atlas, &rt.instances, (w, h));
         let target = rune::render::Offscreen::new(device, w, h);
         let mut encoder = device.create_command_encoder(&Default::default());
-        self.painter
-            .draw(&mut encoder, &target.view, rt.clear_color());
+        painter.draw(&mut encoder, &target.view, rt.clear_color());
         target.copy(&mut encoder);
         queue.submit([encoder.finish()]);
-        let path = self.dir.join(format!("{name}.png"));
-        rune::render::write_png(&path, w, h, &target.read(device)).unwrap();
+        let pixels = target.read(device);
+        write_capture(path, (w, h), &pixels, content, || {
+            let adapter = gpu.adapter.get_info();
+            format!("{:?}, {}", adapter.backend, adapter.name)
+        });
+        pixels
     }
+}
+
+fn write_capture(
+    path: &Path,
+    (w, h): (u32, u32),
+    pixels: &[u8],
+    content: CaptureContent,
+    adapter: impl FnOnce() -> String,
+) {
+    if matches!(content, CaptureContent::Drawn) {
+        let (rgba, _) = pixels.as_chunks::<4>();
+        assert!(
+            rgba.split_first()
+                .is_some_and(|(first, rest)| rest.iter().any(|pixel| pixel != first)),
+            "Capture {} is a single colour on {} (RUNE_GPU_BACKEND={:?}). \
+             On Linux try unsetting RUNE_GPU_BACKEND and selecting a working Vulkan ICD with VK_DRIVER_FILES.",
+            path.display(),
+            adapter(),
+            std::env::var_os("RUNE_GPU_BACKEND"),
+        );
+    }
+    rune::render::write_png(path, w, h, pixels).unwrap();
+}
+
+#[test]
+fn captures_refuse_a_uniform_image_before_writing_a_png() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("capture.png");
+    let uniform = [0, 21, 40, 255, 0, 21, 40, 255];
+    let adapter = || "fixture backend".into();
+
+    let failure = std::panic::catch_unwind(|| {
+        write_capture(&path, (2, 1), &uniform, CaptureContent::Drawn, adapter);
+    })
+    .unwrap_err();
+    let message = failure.downcast::<String>().unwrap();
+    assert!(message.contains("capture.png is a single colour on fixture backend"));
+    assert!(!path.exists());
+
+    write_capture(
+        &path,
+        (2, 1),
+        &uniform,
+        CaptureContent::UniformAllowed,
+        adapter,
+    );
+    assert!(path.is_file());
+
+    let varied = [0, 21, 40, 255, 0, 21, 41, 255];
+    let path = dir.path().join("varied.png");
+    write_capture(&path, (2, 1), &varied, CaptureContent::Drawn, adapter);
+    assert!(path.is_file());
 }
 
 /// The pane menu and Commands as drawn, for a look at the groups (see `Camera`).
@@ -695,7 +802,8 @@ fn the_pane_menu_and_commands_draw_their_groups() {
         b"$ cargo test\r\nrunning 12 tests\r\ntest result: ok",
     );
     framed_terminal(&mut ws, "block:c", &sender, b"$ tail -f server.log");
-    let mut rt = Runtime::new(ws, view, (1024., 700.), Env::new(true, 2.));
+    let mut camera = Camera::new();
+    let mut rt = studio(ws, (1024., 700.), Env::new(true, 2.), camera.is_some());
     rt.on_key = Some(crate::app::input::on_key);
     let settle = |rt: &mut Runtime<Workspace>| {
         for _ in 0..90 {
@@ -703,7 +811,6 @@ fn the_pane_menu_and_commands_draw_their_groups() {
         }
     };
     settle(&mut rt);
-    let mut camera = Camera::new();
     let mut snap = |rt: &mut Runtime<Workspace>, name: &str| {
         if let Some(camera) = &mut camera {
             camera.snap(rt, name);

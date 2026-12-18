@@ -5,38 +5,114 @@
 //! drag can only start after a frame a person has seen anyway. The steps reach the host as
 //! macOS's do (`platform::macos::drop`): with the pointer's place in window points, drained each
 //! turn by `Host::flush_files`.
+//!
+//! Each OLE step forwards to the shell's `IDropTargetHelper` (`CLSID_DragDropHelper`), created
+//! lazily on the first drag so window creation stays free, which keeps the drag image visible
+//! over Rune windows (both drags from Explorer and `DragItem::within_app`). Apps may also
+//! choose Copy/Move/Link/None and set a `CFSTR_DROPDESCRIPTION` label via `El::drop_feedback`
+//! or `Tx::set_drop_operation` / `Tx::set_drop_description`, applied in `set_feedback`.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+#![cfg_attr(target_os = "windows", allow(unsafe_code))]
+
+#[cfg_attr(not(target_os = "windows"), path = "drop_target/ole.rs")]
+mod ole;
+#[cfg(target_os = "windows")]
+mod promise;
+#[cfg(target_os = "windows")]
+mod session;
+#[cfg(target_os = "windows")]
+mod text;
+#[cfg(all(test, not(target_os = "windows")))]
+use crate::platform::win32_drop_target_session as session;
+
+#[cfg(all(test, not(target_os = "windows")))]
+pub(crate) use ole::{OleApartment, run_com_drop_guarded};
+
+#[cfg(target_os = "windows")]
+#[cfg_attr(test, path = ".")]
+mod imp {
+use std::cell::{Cell, RefCell};
+use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 
-use windows::Win32::Foundation::{HWND, POINTL};
-use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
-use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl, OleInitialize, RegisterDragDrop, ReleaseStgMedium};
+use rustc_hash::FxHashMap;
+use windows::Win32::Foundation::{HWND, POINT, POINTL};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IDataObject};
+use windows::Win32::System::Ole::{
+    DROPEFFECT, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl, OleInitialize, OleUninitialize,
+    RegisterDragDrop, RevokeDragDrop,
+};
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDropTargetHelper};
 use windows::core::{Ref, implement};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-/// One step of a drag over a window, in window points.
-pub(crate) enum Step {
-    Enter(Vec<PathBuf>, (f32, f32)),
-    Move((f32, f32)),
-    Drop(Vec<PathBuf>, (f32, f32)),
-    Leave,
+use rune_core::machine::Attempt;
+
+#[cfg(test)]
+use crate::drag_out::{DragOperation, DragOperations};
+use crate::el::{DropDescription, DropFeedback};
+use crate::window::FileStep;
+
+#[cfg(test)]
+use super::ole::{MK_ALT, build_drop_description, drop_description_format, write_wide_fixed};
+use super::ole::{
+    OleApartment, guard_com, hdrop_paths, mods_from_key_state, operation_from_effect,
+    operations_from_effect, read_allowed, resolve_effect, write_drop_description, write_effect,
+};
+use super::session::{DescriptionPost, EndedSession, EnterInput, HelperEnterPost, SessionMachine};
+#[cfg(test)]
+pub(super) use super::session::SessionState;
+
+/// What a registered window's target has seen since its host last looked.
+pub(super) struct Dest {
+    /// Identifies one registration so an older guard or COM object cannot touch a later window
+    /// that reused the same HWND.
+    pub(super) token: u64,
+    steps: Vec<FileStep>,
+    /// Lazily created shell drag-image helper (`CLSID_DragDropHelper`).
+    helper: Option<IDropTargetHelper>,
+    /// Explicit per-drag session state fenced by a monotonic `Attempt` against STA COM re-entrancy.
+    session: SessionMachine<IDataObject>,
+    ole: OleApartment,
 }
 
-/// What each window's target has seen since its host last looked, and whether it's registered.
-#[derive(Default)]
-struct Dest {
-    installed: bool,
-    steps: Vec<Step>,
-    /// The drag over it carries files, so it may drop them.
-    files: bool,
+impl Dest {
+    fn new(token: u64) -> Self {
+        Self { token, steps: Vec::new(), helper: None, session: SessionMachine::default(), ole: OleApartment::default() }
+    }
 }
 
 thread_local! {
     /// By HWND: drop targets live on the UI thread that registered them, as OLE calls them there.
-    static DESTS: RefCell<HashMap<isize, Dest>> = RefCell::new(HashMap::new());
+    pub(super) static DESTS: RefCell<FxHashMap<isize, Dest>> = RefCell::new(FxHashMap::default());
+    static NEXT_TOKEN: Cell<u64> = const { Cell::new(1) };
+    /// A drag out of this app runs that its windows don't take (`DragItem::within_app` off).
+    static MUTED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn with_dest_mut<R>(hwnd: isize, token: u64, f: impl FnOnce(&mut Dest) -> R) -> Option<R> {
+    DESTS.with(|d| d.borrow_mut().get_mut(&hwnd).filter(|dest| dest.token == token).map(f))
+}
+
+/// Revokes the window's OLE drop target and prunes its `DESTS` entry when dropped, before the
+/// window's HWND is destroyed, so a later window that reuses the same handle registers cleanly
+/// and inherits no stale drag state.
+pub(crate) struct DropTarget {
+    pub(super) hwnd: isize,
+    pub(super) token: u64,
+}
+
+impl Drop for DropTarget {
+    fn drop(&mut self) { uninstall_hwnd(self.hwnd, self.token); }
+}
+
+/// While a drag out of the app runs, its windows refuse it, as they refuse it on macOS, so a
+/// drag let go over the app ends cancelled instead of handing the app its own files.
+pub(crate) fn mute(on: bool) { MUTED.with(|m| m.set(on)); }
+
+fn unmuted_data<'a>(data: &'a Ref<IDataObject>) -> Option<&'a IDataObject> {
+    data.as_ref().filter(|_| !MUTED.with(|m| m.get()))
 }
 
 fn hwnd(window: &winit::window::Window) -> Option<HWND> {
@@ -46,47 +122,206 @@ fn hwnd(window: &winit::window::Window) -> Option<HWND> {
     }
 }
 
-/// Registers the window's drop target, once; after its first frame has shown.
-pub(crate) fn install(window: &winit::window::Window) {
-    let Some(hwnd) = hwnd(window) else { return };
-    let fresh = DESTS.with(|d| {
-        let mut d = d.borrow_mut();
-        let dest = d.entry(hwnd.0 as isize).or_default();
-        !std::mem::replace(&mut dest.installed, true)
+fn claim(hwnd: isize) -> Option<u64> {
+    let token = NEXT_TOKEN.with(|n| {
+        let next = n.get();
+        n.set(next.wrapping_add(1).max(1));
+        next
     });
-    if !fresh {
-        return;
-    }
-    // SAFETY: the UI thread, which winit leaves without COM (drag and drop off), becomes OLE's
-    // single-threaded apartment; the target lives as long as the window (OLE holds a reference
-    // until the window is destroyed and revokes it then).
-    unsafe {
-        if OleInitialize(None).is_err() {
-            return;
+    DESTS.with(|d| {
+        let mut d = d.borrow_mut();
+        match d.entry(hwnd) {
+            Entry::Occupied(_) => None,
+            Entry::Vacant(slot) => {
+                slot.insert(Dest::new(token));
+                Some(token)
+            }
         }
-        let target: IDropTarget = Target { hwnd: hwnd.0 as isize }.into();
-        let _ = RegisterDragDrop(hwnd, &target);
+    })
+}
+
+fn forget(hwnd: isize, token: u64) -> Option<Dest> {
+    DESTS.try_with(|d| {
+        let mut d = d.borrow_mut();
+        match d.entry(hwnd) {
+            Entry::Occupied(entry) if entry.get().token == token => Some(entry.remove()),
+            _ => None,
+        }
+    }).ok().flatten()
+}
+
+fn cleanup_ended_session(
+    hwnd: isize, token: u64, ended: EndedSession<IDataObject>, helper: Option<&IDropTargetHelper>, emit_leave: bool,
+) {
+    if emit_leave && ended.files { push(hwnd, token, FileStep::Leave); }
+    if ended.wrote_description && let Some(data) = ended.data.as_ref() {
+        write_drop_description(data, None);
     }
+    if ended.helper_active && let Some(helper) = helper {
+        // SAFETY: STA COM call on the UI thread; `DESTS` is not borrowed.
+        unsafe { helper.DragLeave().ok(); }
+    }
+    drop(ended.data);
+}
+
+pub(super) fn uninstall_hwnd(hwnd: isize, token: u64) {
+    let Some(mut dest) = forget(hwnd, token) else { return };
+    let uninit = dest.ole.take_uninitialize();
+    if let Some(ended) = dest.session.end_session() {
+        cleanup_ended_session(hwnd, token, ended, dest.helper.as_ref(), false);
+    }
+    dest.helper = None;
+    drop(dest);
+    // SAFETY: `hwnd` was registered on this UI thread; COM pointers in `dest` dropped before `OleUninitialize`.
+    unsafe {
+        RevokeDragDrop(HWND(hwnd as *mut _)).ok();
+        if uninit { OleUninitialize(); }
+    }
+}
+
+/// Registers the window's drop target, once; after its first frame has shown. The returned guard
+/// revokes the target and prunes `DESTS` when the window goes.
+pub(crate) fn install(window: &winit::window::Window) -> Option<DropTarget> {
+    install_hwnd(hwnd(window)?)
+}
+
+pub(super) fn install_hwnd(hwnd: HWND) -> Option<DropTarget> {
+    let key = hwnd.0 as isize;
+    let token = claim(key)?;
+    // SAFETY: the UI thread enters OLE's STA; `OleUninitialize` balances every successful `OleInitialize`.
+    unsafe {
+        if OleInitialize(None).is_err() { forget(key, token); return None; }
+        let mut ole = OleApartment::initialized();
+        with_dest_mut(key, token, |dest| dest.ole = std::mem::take(&mut ole));
+        if ole.take_uninitialize() { OleUninitialize(); return None; }
+        let target: IDropTarget = Target { hwnd: key, token }.into();
+        if RegisterDragDrop(hwnd, &target).is_err() {
+            drop(target);
+            if forget(key, token).is_some_and(|mut dest| dest.ole.take_uninitialize()) { OleUninitialize(); }
+            return None;
+        }
+    }
+    Some(DropTarget { hwnd: key, token })
 }
 
 /// What the window's target saw since the last call.
-pub(crate) fn take(window: &winit::window::Window) -> Vec<Step> {
-    let Some(hwnd) = hwnd(window) else { return Vec::new() };
-    DESTS.with(|d| d.borrow_mut().get_mut(&(hwnd.0 as isize)).map(|d| std::mem::take(&mut d.steps)).unwrap_or_default())
+pub(crate) fn take(window: &winit::window::Window) -> Vec<FileStep> {
+    hwnd(window).map_or_else(Vec::new, |h| take_hwnd(h.0 as isize))
 }
 
-fn push(hwnd: isize, step: Step) {
-    DESTS.with(|d| d.borrow_mut().entry(hwnd).or_default().steps.push(step));
-    // Turns the loop, whose `about_to_wait` drains the step (`Host::flush_files`).
-    // SAFETY: a message with no meaning to a window we own.
-    unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd as _, windows_sys::Win32::UI::WindowsAndMessaging::WM_NULL, 0, 0);
+pub(super) fn take_hwnd(hwnd: isize) -> Vec<FileStep> {
+    DESTS.with(|d| d.borrow_mut().get_mut(&hwnd).map(|d| std::mem::take(&mut d.steps)).unwrap_or_default())
+}
+
+/// Applies the latest evaluated [`DropFeedback`] from the runtime frame to the window's active
+/// OLE drag target, immediately updating `CFSTR_DROPDESCRIPTION` and `IDropTargetHelper` when
+/// a drag is in flight over `window`.
+pub(crate) fn set_feedback(window: &winit::window::Window, feedback: Option<&DropFeedback>) {
+    if let Some(hwnd) = hwnd(window) { set_feedback_hwnd(hwnd.0 as isize, feedback); }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_description_and_helper_over(
+    hwnd: isize, token: u64, attempt: Attempt, desc_changed: bool, data: Option<&IDataObject>,
+    desired: Option<&DropDescription>, helper: Option<IDropTargetHelper>, unchanged_target: Option<((i32, i32), u32)>,
+) {
+    if desc_changed && let Some(data) = data {
+        apply_description(hwnd, token, attempt, data, desired);
+    }
+    let helper_target = if desc_changed {
+        DESTS.with(|d| d.borrow().get(&hwnd).filter(|dest| dest.token == token)?.session.helper_over_target(attempt))
+    } else {
+        unchanged_target
+    };
+    if let (Some(helper), Some(((x, y), effect))) = (helper, helper_target) {
+        let pt = POINT { x, y };
+        // SAFETY: STA COM call on the UI thread; `DESTS` is not borrowed.
+        unsafe { helper.DragOver(&pt, DROPEFFECT(effect)).ok(); }
     }
 }
 
+pub(super) fn set_feedback_hwnd(hwnd: isize, feedback: Option<&DropFeedback>) {
+    let update = DESTS.with(|d| {
+        let mut d = d.borrow_mut();
+        let dest = d.get_mut(&hwnd)?;
+        Some((dest.token, dest.helper.clone(), dest.session.set_feedback(feedback.cloned())?))
+    });
+    let Some((token, helper, plan)) = update else { return };
+    sync_description_and_helper_over(
+        hwnd, token, plan.attempt, plan.desc_changed, plan.data.as_ref(),
+        plan.desired.as_ref(), helper, Some((plan.last_pt, plan.new_effect)),
+    );
+}
+
+pub(super) fn push_step(hwnd: isize, token: u64, step: FileStep) -> bool {
+    with_dest_mut(hwnd, token, |dest| {
+        if matches!(step, FileStep::Move(_) | FileStep::MoveWith { .. })
+            && matches!(dest.steps.last(), Some(FileStep::Move(_) | FileStep::MoveWith { .. }))
+        {
+            dest.steps.pop();
+        }
+        dest.steps.push(step);
+    }).is_some()
+}
+
+fn push(hwnd: isize, token: u64, step: FileStep) -> bool {
+    if !push_step(hwnd, token, step) { return false; }
+    // Turns the loop, whose `about_to_wait` drains the step (`Host::flush_files`).
+    // SAFETY: a message with no meaning to a window we own.
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+            hwnd as _, windows_sys::Win32::UI::WindowsAndMessaging::WM_NULL, 0, 0,
+        );
+    }
+    true
+}
+
+#[cfg(test)]
+pub(super) fn set_files_for(hwnd: isize, token: u64, files: bool) {
+    with_dest_mut(hwnd, token, |dest| dest.session.set_files_for_test(files));
+}
+
+#[cfg(test)]
+pub(super) fn files_for(hwnd: isize, token: u64) -> bool {
+    DESTS.with(|d| d.borrow().get(&hwnd).is_some_and(|d| {
+        d.token == token && matches!(d.session.state(), SessionState::Active(s) if s.files)
+    }))
+}
+
+#[cfg(test)]
+pub(super) fn set_helper_for(hwnd: isize, token: u64, helper: IDropTargetHelper) {
+    with_dest_mut(hwnd, token, |dest| dest.helper = Some(helper));
+}
+
+fn ensure_helper(hwnd: isize, token: u64) -> Option<IDropTargetHelper> {
+    let existing = DESTS.with(|d| Some(d.borrow().get(&hwnd).filter(|dest| dest.token == token)?.helper.clone()))?;
+    if let Some(helper) = existing { return Some(helper); }
+    // SAFETY: OLE/COM is initialized on this UI thread (by `install_hwnd`); `DESTS` is not borrowed.
+    let created = unsafe {
+        CoCreateInstance::<_, IDropTargetHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok()
+    }?;
+    with_dest_mut(hwnd, token, |dest| dest.helper.get_or_insert(created).clone())
+}
+
+fn apply_description(
+    hwnd: isize, token: u64, attempt: Attempt, data: &IDataObject, desired: Option<&DropDescription>,
+) {
+    let ok = write_drop_description(data, desired);
+    let post = with_dest_mut(hwnd, token, |dest| dest.session.finish_description(attempt, desired, ok))
+        .unwrap_or(if ok && desired.is_some() { DescriptionPost::StaleUndo } else { DescriptionPost::StaleIgnored });
+    if post == DescriptionPost::StaleUndo { write_drop_description(data, None); }
+}
+
+/// The paths `data` carries as a shell file list (`CF_HDROP`); none for any other drag, or
+/// while the app's own drag is muted.
+fn paths(data: Option<&IDataObject>) -> Vec<PathBuf> {
+    data.filter(|_| !MUTED.with(|m| m.get())).map_or_else(Vec::new, hdrop_paths)
+}
+
 #[implement(IDropTarget)]
-struct Target {
-    hwnd: isize,
+pub(super) struct Target {
+    pub(super) hwnd: isize,
+    pub(super) token: u64,
 }
 
 impl Target {
@@ -102,78 +337,193 @@ impl Target {
         let scale = if scale > 0.0 { scale } else { 1.0 };
         (p.x as f32 / scale, p.y as f32 / scale)
     }
-
-    fn set_files(&self, files: bool) {
-        DESTS.with(|d| d.borrow_mut().entry(self.hwnd).or_default().files = files);
-    }
-
-    fn files(&self) -> bool {
-        DESTS.with(|d| d.borrow().get(&self.hwnd).is_some_and(|d| d.files))
-    }
-}
-
-/// The paths `data` carries as a shell file list (`CF_HDROP`); none for any other drag.
-fn paths(data: Option<&IDataObject>) -> Vec<PathBuf> {
-    let Some(data) = data else { return Vec::new() };
-    let format = FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
-    // SAFETY: a `CF_HDROP` medium holds an HDROP in its HGLOBAL, read and released here.
-    unsafe {
-        let Ok(mut medium) = data.GetData(&format) else { return Vec::new() };
-        use windows_sys::Win32::UI::Shell::DragQueryFileW;
-        let drop = medium.u.hGlobal.0 as windows_sys::Win32::UI::Shell::HDROP;
-        let count = DragQueryFileW(drop, u32::MAX, std::ptr::null_mut(), 0);
-        let out = (0..count).filter_map(|i| {
-            let len = DragQueryFileW(drop, i, std::ptr::null_mut(), 0) as usize;
-            let mut buf = vec![0u16; len + 1];
-            (DragQueryFileW(drop, i, buf.as_mut_ptr(), buf.len() as u32) as usize == len).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len])))
-        }).collect();
-        ReleaseStgMedium(&mut medium);
-        out
-    }
-}
-
-fn effect(out: *mut DROPEFFECT, files: bool) {
-    if !out.is_null() {
-        // SAFETY: OLE's out parameter for the effect the target offers.
-        unsafe { *out = if files { DROPEFFECT_COPY } else { DROPEFFECT_NONE } };
-    }
 }
 
 impl IDropTarget_Impl for Target_Impl {
-    fn DragEnter(&self, data: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> windows::core::Result<()> {
-        let files = paths(data.as_ref());
-        self.set_files(!files.is_empty());
-        effect(out, !files.is_empty());
-        if !files.is_empty() {
-            push(self.hwnd, Step::Enter(files, self.at(pt)));
-        }
-        Ok(())
+    fn DragEnter(&self, data: Ref<IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> windows::core::Result<()> {
+        guard_com(out, || {
+            let allowed = read_allowed(out);
+            let mods = mods_from_key_state(keys);
+            let allowed_ops = operations_from_effect(allowed);
+
+            let started = with_dest_mut(self.hwnd, self.token, |dest| {
+                let (attempt, prior) = dest.session.begin_enter();
+                let prior_helper = prior.as_ref().filter(|p| p.helper_active).and_then(|_| dest.helper.clone());
+                (attempt, prior, prior_helper)
+            });
+            let Some((attempt, prior, prior_helper)) = started else {
+                write_effect(out, DROPEFFECT_NONE);
+                return Ok(());
+            };
+            if let Some(prior) = prior {
+                cleanup_ended_session(self.hwnd, self.token, prior, prior_helper.as_ref(), true);
+            }
+
+            let unmuted = unmuted_data(&data);
+            let mut files = paths(unmuted);
+            if let Some(d) = unmuted && (files.is_empty() || super::promise::is_rune_promise_object(d)) {
+                files.extend(super::promise::read_descriptors(d).hover_paths());
+            }
+            let (has_files, text_offered) = (!files.is_empty(), unmuted.is_some_and(super::text::has_text));
+            let has_payload = has_files || text_offered;
+            let chosen = resolve_effect(has_payload, allowed, None);
+            let point = POINT { x: pt.x, y: pt.y };
+            let helper = ensure_helper(self.hwnd, self.token);
+            let at = has_payload.then(|| self.at(pt));
+
+            let committed = with_dest_mut(self.hwnd, self.token, |dest| {
+                dest.session.commit_enter(EnterInput {
+                    attempt, data: data.as_ref().cloned(), files: has_payload, pt: (point.x, point.y),
+                    allowed: allowed.0, chosen: chosen.0, pushed: at.map(|p| (p, mods, allowed_ops)),
+                })
+            }).unwrap_or(false);
+            if !committed {
+                write_effect(out, DROPEFFECT_NONE);
+                return Ok(());
+            }
+            write_effect(out, chosen);
+
+            if let Some(at) = at {
+                let step = match (has_files, text_offered) {
+                    (true, true) => FileStep::EnterFilesAndTextWith { paths: files, at, mods, allowed: allowed_ops, operation: None },
+                    (true, false) => FileStep::EnterWith { paths: files, at, mods, allowed: allowed_ops, operation: None },
+                    (false, true) => FileStep::EnterTextWith { at, mods, allowed: allowed_ops, operation: None },
+                    (false, false) => unreachable!(),
+                };
+                push(self.hwnd, self.token, step);
+            }
+
+            if let (Some(helper), Some(data)) = (helper, data.as_ref()) {
+                // SAFETY: STA COM call on the UI thread with live HWND and IDataObject; `DESTS` is not borrowed.
+                let ok = unsafe { helper.DragEnter(HWND(self.hwnd as *mut _), data, &point, chosen) }.is_ok();
+                let post = with_dest_mut(self.hwnd, self.token, |dest| dest.session.finish_helper_enter(attempt, ok))
+                    .unwrap_or(if ok { HelperEnterPost::OrphanedLeaveHelper } else { HelperEnterPost::Failed });
+                if post == HelperEnterPost::OrphanedLeaveHelper {
+                    // SAFETY: STA COM call on the UI thread; `DESTS` is not borrowed.
+                    unsafe { helper.DragLeave().ok(); }
+                }
+            }
+            Ok(())
+        })
     }
 
-    fn DragOver(&self, _: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> windows::core::Result<()> {
-        let files = self.files();
-        effect(out, files);
-        if files {
-            push(self.hwnd, Step::Move(self.at(pt)));
-        }
-        Ok(())
+    fn DragOver(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> windows::core::Result<()> {
+        guard_com(out, || {
+            let allowed = read_allowed(out);
+            let (mods, allowed_ops) = (mods_from_key_state(keys), operations_from_effect(allowed));
+            let point = POINT { x: pt.x, y: pt.y };
+
+            let state = with_dest_mut(self.hwnd, self.token, |dest| {
+                let plan = dest.session.begin_over((point.x, point.y), allowed.0)?;
+                Some((plan.helper_active.then(|| dest.helper.clone()).flatten(), plan))
+            }).flatten();
+            let Some((helper, plan)) = state else {
+                write_effect(out, DROPEFFECT_NONE);
+                return Ok(());
+            };
+            write_effect(out, DROPEFFECT(plan.chosen));
+
+            sync_description_and_helper_over(
+                self.hwnd, self.token, plan.attempt, plan.desc_changed, plan.data.as_ref(),
+                plan.desired.as_ref(), helper, plan.helper_active.then_some(((point.x, point.y), plan.chosen)),
+            );
+
+            if plan.files {
+                let at = self.at(pt);
+                let changed = with_dest_mut(self.hwnd, self.token, |dest| {
+                    dest.session.commit_over_move(plan.attempt, (at, mods, allowed_ops))
+                }).unwrap_or(false);
+                if changed {
+                    push(self.hwnd, self.token, FileStep::MoveWith { at, mods, allowed: allowed_ops, operation: None });
+                }
+            }
+            Ok(())
+        })
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
-        if self.files() {
-            self.set_files(false);
-            push(self.hwnd, Step::Leave);
-        }
-        Ok(())
+        guard_com(std::ptr::null_mut(), || {
+            let state = with_dest_mut(self.hwnd, self.token, |dest| {
+                let ended = dest.session.end_session()?;
+                Some((ended.helper_active.then(|| dest.helper.clone()).flatten(), ended))
+            }).flatten();
+            if let Some((helper, ended)) = state {
+                cleanup_ended_session(self.hwnd, self.token, ended, helper.as_ref(), true);
+            }
+            Ok(())
+        })
     }
 
-    fn Drop(&self, data: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> windows::core::Result<()> {
-        let files = paths(data.as_ref());
-        self.set_files(false);
-        effect(out, !files.is_empty());
-        if !files.is_empty() {
-            push(self.hwnd, Step::Drop(files, self.at(pt)));
-        }
-        Ok(())
+    fn Drop(&self, data: Ref<IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> windows::core::Result<()> {
+        guard_com(out, || {
+            let allowed = read_allowed(out);
+            let (mods, allowed_ops) = (mods_from_key_state(keys), operations_from_effect(allowed));
+            let point = POINT { x: pt.x, y: pt.y };
+
+            let state = with_dest_mut(self.hwnd, self.token, |dest| {
+                let ended = dest.session.end_session();
+                let helper = ended.as_ref().filter(|e| e.helper_active).and_then(|_| dest.helper.clone());
+                (ended, helper)
+            });
+            let Some((ended, helper)) = state else {
+                write_effect(out, DROPEFFECT_NONE);
+                return Ok(());
+            };
+            let (was_files, feedback, saved_data, wrote) = match ended {
+                Some(e) => (e.files, e.feedback, e.data, e.wrote_description),
+                None => (false, None, None, false),
+            };
+
+            let unmuted = unmuted_data(&data);
+            let mut files = paths(unmuted);
+            let promised = unmuted
+                .filter(|&d| files.is_empty() || super::promise::is_rune_promise_object(d))
+                .map(super::promise::read_descriptors)
+                .unwrap_or_default();
+            let text = unmuted.and_then(super::text::read_text);
+            let has_offer = !files.is_empty() || !promised.is_empty() || text.is_some();
+            let would_choose = resolve_effect(has_offer, allowed, feedback.as_ref());
+            let mut staged = match unmuted {
+                Some(d) if would_choose != DROPEFFECT_NONE && !promised.is_empty() => {
+                    super::promise::materialize_contents(d, &promised)
+                }
+                _ => super::promise::StagedPromises::default(),
+            };
+            files.extend(std::mem::take(&mut staged.paths));
+            let has_payload = !files.is_empty() || text.is_some();
+            let mut chosen = resolve_effect(has_payload, allowed, feedback.as_ref());
+            if has_payload && chosen != DROPEFFECT_NONE {
+                let (at, operation) = (self.at(pt), operation_from_effect(chosen));
+                let step = match (!files.is_empty(), text) {
+                    (true, Some(text)) => FileStep::DropFilesAndTextWith { paths: files, text, at, mods, allowed: allowed_ops, operation },
+                    (true, None) => FileStep::DropWith { paths: files, at, mods, allowed: allowed_ops, operation },
+                    (false, Some(text)) => FileStep::DropTextWith { text, at, mods, allowed: allowed_ops, operation },
+                    (false, None) => unreachable!(),
+                };
+                if !push(self.hwnd, self.token, step) { staged.cleanup(); chosen = DROPEFFECT_NONE; }
+            } else {
+                staged.cleanup();
+                if was_files { push(self.hwnd, self.token, FileStep::Leave); }
+            }
+            write_effect(out, chosen);
+
+            if let (Some(helper), Some(data)) = (helper, data.as_ref()) {
+                // SAFETY: STA COM call on the UI thread; `DESTS` is not borrowed.
+                unsafe { helper.Drop(data, &point, chosen).ok(); }
+            }
+            if wrote && let Some(target_data) = data.as_ref().or(saved_data.as_ref()) {
+                write_drop_description(target_data, None);
+            }
+            drop(saved_data);
+            Ok(())
+        })
     }
 }
+
+#[cfg(test)]
+#[path = "drop_target_tests.rs"]
+mod tests;
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) use imp::{DropTarget, install, mute, set_feedback, take};

@@ -62,7 +62,7 @@ def main():
                                       "sessions": {endpoint: sid}}))
         stub = work / "bin"; stub.mkdir()
         (stub / "tailscale").write_text("#!/bin/sh\nexit 1\n"); (stub / "tailscale").chmod(0o755)
-        app_env = dict(env, PATH=f"{stub}{os.pathsep}{env['PATH']}", REX_LINUX_NO_UPDATE_CHECK="1",
+        app_env = dict(env, PATH=f"{stub}{os.pathsep}{env['PATH']}", REX_LINUX_NO_UPDATE_CHECK="1", REX_RUNE_NO_UPDATE_CHECK="1",
                        REX_TRACE_PIPE="1", REX_TEST_WEDGE_HOST="1")
         started = time.monotonic()
         spawn([app, "--endpoint", endpoint, "--session", sid, "--config", config, "--window-size", "1000x700"],
@@ -71,7 +71,7 @@ def main():
         wait(lambda: "wedge" in applog.read_text(), "the wedge", 30)
         print("worker wedged at", round(time.monotonic() - started, 1), "s")
 
-        reports = work / "XDG_STATE_HOME" / "rex-linux" / "stalls"
+        reports = next((p for p in [work / "XDG_STATE_HOME" / "rex-rune" / "stalls", work / "XDG_STATE_HOME" / "rex-linux" / "stalls"] if p.exists()), work / "XDG_STATE_HOME" / "rex-rune" / "stalls")
         wait(lambda: reports.is_dir() and any(reports.iterdir()), "a stall report", 90)
         report = sorted(reports.iterdir())[0]
         wait(lambda: "Thread" in report.read_text() and "rex-host" in report.read_text(), "the stacks in the report", 120)
@@ -82,11 +82,16 @@ def main():
         print("report names the stuck thread and shows it in sleep: ok")
 
         # The replacement worker must deliver this pane's output again.
+        import hashlib
+        def shot(tag):
+            path = work / f"{tag}.png"; call(["grim", "-o", "HEADLESS-1", path], env)
+            return hashlib.sha256(path.read_bytes()).hexdigest()
         token = f"after-stall-{int(time.time())}"
-        frames_before = applog.read_text().count(" frame ")
+        time.sleep(5)  # the replacement worker reconnects its panes
+        before = shot("before")
         rex("send", "-b", block, f"echo {token}\n")
-        wait(lambda: applog.read_text().count(" frame ") > frames_before + 1, "new frames after the replacement", 30)
-        print("frames flow again after the replacement: ok")
+        wait(lambda: shot("after") != before, "the pane's output on screen after the replacement", 30)
+        print("the pane draws again after the replacement: ok")
         print("PASS")
     finally:
         for p in reversed(procs):

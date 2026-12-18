@@ -41,7 +41,7 @@ fn block_event_request() {
   "event": {
     "type": "paste",
     "payload": {
-      "text": "echo hello\n"
+      "text": "echo hello"
     }
   }
 }"##,
@@ -436,6 +436,22 @@ fn client_set_script_response() {
 }
 
 #[test]
+fn client_undo_close_request() {
+    let value: rexrs::api::client::UndoClose = serde_json::from_str(r##"{}"##).unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::client::UndoClose = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
+fn client_undo_close_response() {
+    let value: rexrs::api::client::UndoCloseResponse = serde_json::from_str(r##"{}"##).unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::client::UndoCloseResponse = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
 fn data_connect_request() {
     let value: rexrs::api::data::Connect = serde_json::from_str(
         r##"{
@@ -620,6 +636,148 @@ fn server_config_reload_response() {
 }
 
 #[test]
+fn server_pairing_close_response() {
+    let value: rexrs::api::server::PairingCloseResponse = serde_json::from_str(
+        r##"{
+  "pairing": {
+    "state": "on",
+    "devices": [
+      {
+        "id": "nodekey:7a109845690c9307f1bd670b7e174241b8d395740237fe34abd5d20f010b9d26",
+        "name": "laptop",
+        "paired_at": "2026-11-28T09:12:40Z"
+      }
+    ]
+  }
+}"##,
+    )
+    .unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::server::PairingCloseResponse = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
+fn server_pairing_confirm_request() {
+    let value: rexrs::api::server::PairingConfirm = serde_json::from_str(r##"{"device_id": "nodekey:2de6d32549084995e0bd5c6a8c0f5b6f6c2f5a8e0d4b7a1c9e3f2a6b8d0c4e71"}"##).unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::server::PairingConfirm = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
+fn server_pairing_confirm_response() {
+    let value: rexrs::api::server::PairingConfirmResponse = serde_json::from_str(
+        r##"{
+  "pairing": {
+    "state": "on",
+    "devices": [
+      {
+        "id": "nodekey:7a109845690c9307f1bd670b7e174241b8d395740237fe34abd5d20f010b9d26",
+        "name": "laptop",
+        "paired_at": "2026-11-28T09:12:40Z"
+      },
+      {
+        "id": "nodekey:2de6d32549084995e0bd5c6a8c0f5b6f6c2f5a8e0d4b7a1c9e3f2a6b8d0c4e71",
+        "name": "Jack's iPhone",
+        "paired_at": "2026-11-29T17:04:02Z"
+      }
+    ]
+  }
+}"##,
+    )
+    .unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::server::PairingConfirmResponse = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
+fn server_pairing_open_request() {
+    let value: rexrs::api::server::PairingOpen =
+        serde_json::from_str(r##"{"name": "studio"}"##).unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::server::PairingOpen = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
+fn server_pairing_open_response() {
+    let value: rexrs::api::server::PairingOpenResponse = serde_json::from_str(r##"{
+  "link": "rex://pair?a=rxAQEgNyZXgtcmVsYXktYS5leGFtcGxlLmNvbTo0NDM&n=studio&t=Xq3vR8pL2mN0aB7cD4eF",
+  "pairing": {
+    "state": "on",
+    "open_until": "2026-11-29T17:07:31Z",
+    "devices": [
+      {
+        "id": "nodekey:7a109845690c9307f1bd670b7e174241b8d395740237fe34abd5d20f010b9d26",
+        "name": "laptop",
+        "paired_at": "2026-11-28T09:12:40Z"
+      }
+    ]
+  }
+}"##).unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::server::PairingOpenResponse = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
+fn server_pairing_reject_request() {
+    let value: rexrs::api::server::PairingReject = serde_json::from_str(r##"{"device_id": "nodekey:2de6d32549084995e0bd5c6a8c0f5b6f6c2f5a8e0d4b7a1c9e3f2a6b8d0c4e71"}"##).unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::server::PairingReject = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
+fn server_pairing_reject_response() {
+    let value: rexrs::api::server::PairingRejectResponse = serde_json::from_str(
+        r##"{
+  "pairing": {
+    "state": "on",
+    "open_until": "2026-11-29T17:07:31Z"
+  }
+}"##,
+    )
+    .unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::server::PairingRejectResponse = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
+fn server_pairing_remove_request() {
+    let value: rexrs::api::server::PairingRemove = serde_json::from_str(r##"{"device_id": "nodekey:2de6d32549084995e0bd5c6a8c0f5b6f6c2f5a8e0d4b7a1c9e3f2a6b8d0c4e71"}"##).unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::server::PairingRemove = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
+fn server_pairing_remove_response() {
+    let value: rexrs::api::server::PairingRemoveResponse = serde_json::from_str(
+        r##"{
+  "pairing": {
+    "state": "on",
+    "devices": [
+      {
+        "id": "nodekey:7a109845690c9307f1bd670b7e174241b8d395740237fe34abd5d20f010b9d26",
+        "name": "laptop",
+        "paired_at": "2026-11-28T09:12:40Z",
+        "connected": true
+      }
+    ]
+  }
+}"##,
+    )
+    .unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::server::PairingRemoveResponse = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
 fn server_status_response() {
     let value: rexrs::api::server::StatusResponse = serde_json::from_str(
         r##"{
@@ -641,6 +799,24 @@ fn server_status_response() {
       "state": "available",
       "url": "https://rex.tail1234.ts.net"
     }
+  },
+  "pairing": {
+    "state": "on",
+    "open_until": "2026-11-29T17:07:31Z",
+    "request": {
+      "device_id": "nodekey:2de6d32549084995e0bd5c6a8c0f5b6f6c2f5a8e0d4b7a1c9e3f2a6b8d0c4e71",
+      "name": "Jack's iPhone",
+      "code": "493817",
+      "requested_at": "2026-11-29T17:03:12Z"
+    },
+    "devices": [
+      {
+        "id": "nodekey:7a109845690c9307f1bd670b7e174241b8d395740237fe34abd5d20f010b9d26",
+        "name": "laptop",
+        "paired_at": "2026-11-28T09:12:40Z",
+        "connected": true
+      }
+    ]
   },
   "config": {
     "generation": 3,
@@ -789,7 +965,7 @@ fn server_tailscale_rename_response() {
 fn server_version_response() {
     let value: rexrs::api::server::VersionResponse = serde_json::from_str(
         r##"{
-  "rex_version": "0.0.1780750825-g9a754d",
+  "rex_version": "1.2.0-snapshot.214",
   "platform": "darwin_arm64",
   "commit": "9a754d1234567890",
   "built_at": "2026-06-06T13:00:25Z",
@@ -1114,6 +1290,7 @@ fn session_describe_block_response() {
     "host_id": "0e9d6c1f-4a3b-4a52-9c85-2f6d3f6f2f10",
     "placement": "placed",
     "window_id": "window:<uuid>",
+    "layer_id": "layer:<uuid>",
     "owner": "client:<uuid>"
   },
   "api": {
@@ -1488,6 +1665,7 @@ fn session_list_blocks_response() {
       "host_id": "0e9d6c1f-4a3b-4a52-9c85-2f6d3f6f2f10",
       "placement": "placed",
       "window_id": "window:<uuid>",
+      "layer_id": "layer:<uuid>",
       "owner": "client:<uuid>"
     },
     {
@@ -2032,6 +2210,30 @@ fn session_swap_blocks_response() {
 }
 
 #[test]
+fn session_transfer_window_request() {
+    let value: rexrs::api::session::TransferWindow = serde_json::from_str(
+        r##"{
+  "session_id": "session:01234567-89ab-cdef-0123-456789abcde1",
+  "window_id": "window:01234567-89ab-cdef-0123-456789abcde3",
+  "to_session_id": "session:01234567-89ab-cdef-0123-456789abcde2"
+}"##,
+    )
+    .unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::session::TransferWindow = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
+fn session_transfer_window_response() {
+    let value: rexrs::api::session::TransferWindowResponse =
+        serde_json::from_str(r##"{"revision": 42, "to_revision": 7}"##).unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::session::TransferWindowResponse = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
 fn session_view_request() {
     let value: rexrs::api::session::View = serde_json::from_str(
         r##"{
@@ -2144,7 +2346,7 @@ fn target_complete_request() {
         r##"{
   "kinds": ["block", "window"],
   "prefix": "s",
-  "context": { "session_id": "session:<uuid>" }
+  "context": { "block_id": "block:<uuid>" }
 }"##,
     )
     .unwrap();
@@ -2165,6 +2367,7 @@ fn target_complete_response() {
         "kind": "block",
         "session_id": "session:<uuid>",
         "window_id": "window:01234567-89ab-cdef-0123-456789abcde1",
+        "layer_id": "layer:<uuid>",
         "block_id": "block:<uuid>",
         "label": "shell",
         "where": "window 1"
@@ -2217,6 +2420,7 @@ fn target_resolve_response() {
         "kind": "block",
         "session_id": "session:<uuid>",
         "window_id": "window:<uuid>",
+        "layer_id": "layer:<uuid>",
         "block_id": "block:<uuid>",
         "label": "shell",
         "where": "window 1"

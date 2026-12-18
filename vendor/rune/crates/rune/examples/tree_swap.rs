@@ -25,7 +25,6 @@
 //! `rows_settled` after the frames that follow.
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::time::Instant;
 
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use rune::text::TextSystem;
@@ -245,13 +244,13 @@ fn sample(d: &mut Draw, from: Mode, case: &str, lazy_grid: bool, eager: bool, ce
     }
     rune::take_frame_phases();
     BUILT.set(0);
-    let (alloc0, cpu0, wall0) = (procwatch::alloc::thread_allocations(), rune::thread_cpu_ms(), Instant::now());
+    let (alloc0, cpu0, wall0) = (procwatch::alloc::thread_allocations(), rune::thread_cpu_ms(), rune::time::now());
     press(&mut rt, key(to));
     rt.frame(1.0 / 120.0);
     let (cpu, frame) = (rune::thread_cpu_ms() - cpu0, wall0.elapsed().as_secs_f64() * 1000.0);
     let allocations = (procwatch::alloc::thread_allocations() - alloc0) as f64;
     let phases = rune::take_frame_phases();
-    let encode0 = Instant::now();
+    let encode0 = rune::time::now();
     d.draw(&mut rt);
     let encode = encode0.elapsed().as_secs_f64() * 1000.0;
     d.wait();
@@ -283,7 +282,7 @@ fn main() {
             let rows: Vec<Vec<f64>> = (0..=samples).map(|_| sample(&mut d, from, case, lazy_grid, eager, cells)).skip(1).collect();
             for (m, name) in METRICS.iter().enumerate() {
                 let mut v: Vec<f64> = rows.iter().map(|r| r[m]).collect();
-                v.sort_by(f64::total_cmp);
+                v.sort_unstable_by(f64::total_cmp);
                 let p95 = v[((v.len() - 1) as f64 * 0.95).round() as usize];
                 println!("METRIC dir={dir} case={case} metric={name} median={:.4} p95={p95:.4} n={}", v[v.len() / 2], v.len());
             }

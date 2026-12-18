@@ -1,42 +1,25 @@
 //! Key names, modifiers and unmodified characters in headless scripts and `--keys`.
 use crate::edit::Key;
+use crate::input::key_table;
 
 pub(crate) fn key_named(name: &str) -> Option<Key> {
-    Some(match name {
-        "Enter" => Key::Enter,
-        "Backspace" => Key::Backspace,
-        "Delete" => Key::Delete,
-        "Left" => Key::Left,
-        "Right" => Key::Right,
-        "Up" => Key::Up,
-        "Down" => Key::Down,
-        "Home" => Key::Home,
-        "End" => Key::End,
-        "PageUp" => Key::PageUp,
-        "PageDown" => Key::PageDown,
-        "Escape" => Key::Escape,
-        "Tab" => Key::Tab,
-        "ContextMenu" => Key::ContextMenu,
-        "Insert" => Key::Insert,
-        "PrintScreen" => Key::PrintScreen,
-        "ScrollLock" => Key::ScrollLock,
-        "Pause" => Key::Pause,
-        f if f.len() > 1 && f.starts_with('F') && f[1..].parse::<u8>().is_ok_and(|n| (1..=24).contains(&n)) => {
-            Key::Function(f[1..].parse().unwrap())
-        }
-        c if c.chars().count() == 1 => Key::Text(c.to_owned()),
-        _ => return None,
+    key_table::named_key_from_str(name).or_else(|| {
+        // One character: stop after the second `char` instead of counting the whole name.
+        let mut chars = name.chars();
+        (chars.next().is_some() && chars.next().is_none()).then(|| Key::Text(name.to_owned()))
     })
 }
 
-/// A script step's modifier flags. `"cmd"` is the primary shortcut modifier, held as the shell
-/// reports it: with Super on macOS and with Ctrl elsewhere, so a script's "mod+k" works on every
-/// platform.
+/// Parses a script step's boolean modifier flags (`shift`, `ctrl`, `alt`, `logo`, `cmd`).
+///
+/// `"cmd": true` is the portable primary shortcut modifier (sets `Mods::cmd`, paired with
+/// Command/`logo` on macOS/iOS and Control/`ctrl` on Linux and Windows). `"ctrl": true` sets
+/// physical Control (`Mods::ctrl`, leaving `Mods::cmd` false): on non-Apple hosts it still
+/// matches `mod+...` chords via `Chord::matches`, but it does not set `Mods::cmd` and will not
+/// match `mod+...` chords on macOS/iOS.
 pub(crate) fn script_mods(e: &serde_json::Value) -> crate::Mods {
     let flag = |k: &str| e[k].as_bool().unwrap_or(false);
-    let cmd = flag("cmd");
-    let mac = cfg!(target_os = "macos");
-    crate::Mods { shift: flag("shift"), cmd, alt: flag("alt"), ctrl: flag("ctrl") || (cmd && !mac), logo: flag("logo") || (cmd && mac) }
+    key_table::mods_from_script(flag("shift"), flag("ctrl"), flag("alt"), flag("logo"), flag("cmd"))
 }
 
 /// A script key's `Tx::key_base`: its `"base"`, else a one-character name typed without Shift

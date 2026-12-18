@@ -92,6 +92,24 @@ impl Workspace {
     /// Move focus to the next (`forward`) or previous pane of the tab on screen, going round
     /// at the ends. The server orders the panes and moves the focus.
     pub(super) fn cycle_pane(&mut self, forward: bool) {
+        if self.slot_overrides_server_tab() {
+            let block = (|| {
+                let window = self.model().window()?;
+                let focused = window.focused_block_id.as_deref()?;
+                let panes = rex_rune::layout::placements(window, None).0;
+                let index = panes.iter().position(|pane| pane.block == focused)?;
+                let next = if forward {
+                    (index + 1) % panes.len()
+                } else {
+                    (index + panes.len() - 1) % panes.len()
+                };
+                (next != index).then(|| panes[next].block.clone())
+            })();
+            if let Some(block) = block {
+                self.request("session.focus_block", json!({"block_id":block}));
+            }
+            return;
+        }
         let method = if forward {
             "session.focus_next_pane"
         } else {
@@ -118,7 +136,8 @@ impl Workspace {
         ]
         .map(|(label, (action, args))| {
             let mut entry = Entry::new(label, "", "", Intent::ClientAction(action, args));
-            entry.enabled = model.connected && panes > 1;
+            entry.enabled = model.connected
+                && (panes > 1 || self.slots.has_siblings() && action == "pane.focus");
             entry
         })
     }

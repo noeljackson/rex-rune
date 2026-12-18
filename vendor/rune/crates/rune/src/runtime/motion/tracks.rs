@@ -1,250 +1,648 @@
-//! Render-side growth, scroll and streaming word-reveal tracks, plus animated paint samples.
+//! Render-side motion state and track lifecycle, coordinating loop, reveal, growth and scroll
+//! track submodules.
 use super::*;
 
-/// Scroll momentum decay (iOS normal: 0.998 per ms).
-pub(super) const SCROLL_DECAY: f32 = 2.002;
+mod growth;
+mod loops;
+mod reveals;
+mod scrolling;
 
-fn ease_out(x: f32) -> f32 {
-    let x = x.clamp(0.0, 1.0);
-    1.0 - (1.0 - x) * (1.0 - x) * (1.0 - x)
+pub(in crate::runtime) use loops::{scene_color, shadow_at_in, shadow_loop_alpha_in};
+pub(in crate::runtime) use scrolling::{
+    SCROLL_DECAY, any_virtual_extent_correction, mark_ancestors, scrolled_delta_f64,
+    virtual_layout_origin_between_in, virtual_omitted_under_in,
+};
+
+/// One `El::matched` handover recorded during a frame, before the frame's paint pass computes
+/// `to_id`'s drawn rect.
+pub(in crate::runtime) struct RecordedHandover {
+    pub(in crate::runtime) from_path: String,
+    pub(in crate::runtime) to_path: String,
+    pub(in crate::runtime) to_id: NodeId,
+    pub(in crate::runtime) from_rect: [f32; 4],
+    pub(in crate::runtime) start_rect: [f32; 4],
 }
 
-pub(super) fn word_starts(s: &str, from: usize, out: &mut Vec<u32>) {
-    let mut prev_space = true;
-    for (i, c) in s[from..].char_indices() {
-        let space = c.is_whitespace();
-        if !space && prev_space {
-            out.push((from + i) as u32);
-        }
-        prev_space = space;
-    }
+/// Retained render-side motion state: growth stacks, streaming word reveals, matched/launch/text
+/// flights, loops and rewind capture. Ordered hot-first under `#[repr(C)]` so `flying`, `flights`,
+/// frame flags and `loops` read during the paint walk sit together and first.
+/// One shadow removed from a staying element that is still fading out on `P_SHADOWS[slot]`.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::runtime) struct RetreatingShadow {
+    pub(in crate::runtime) slot: u8,
+    pub(in crate::runtime) alpha_cast: bool,
+    pub(in crate::runtime) shadow: crate::el::Shadow,
 }
 
-/// The (x, y) scroll offsets of node `i`'s scroll viewports, innermost first.
-pub(super) fn scroll_offsets<'a>(scrolls: &'a HashMap<NodeId, ScrollState>, nodes: &'a [Node], i: usize) -> impl Iterator<Item = [f32; 2]> + 'a {
-    std::iter::successors(Some(i), |&p| nodes[p].parent.filter(|_| nodes[p].above.is_none()))
-        .skip(1)
-        .filter_map(|p| scrolls.get(&nodes[p].id).map(|st| [st.x.shift() as f32, st.offset as f32]))
+#[repr(C)]
+/// Last box width and layout mode (`live = true` while springing, `false` at rest) of a
+/// `reflow_motion` text node tracked by `wrap_presented_text`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::runtime) struct ReflowState {
+    pub(in crate::runtime) width: f32,
+    pub(in crate::runtime) live: bool,
 }
 
-/// Marks every ancestor of a marked node.
-pub(super) fn mark_ancestors(nodes: &[Node], marked: &mut [bool]) {
-    for i in 0..nodes.len() {
-        if !marked[i] { continue; }
-        let mut p = nodes[i].parent;
-        while let Some(j) = p {
-            if marked[j] { break; }
-            marked[j] = true;
-            p = nodes[j].parent;
-        }
-    }
+pub(crate) struct MotionState {
+    /// Elements flying from a matched one, with their scene target. They paint last.
+    pub(in crate::runtime) flying: Vec<(NodeId, MRect)>,
+    pub(super) flights: Vec<TextFlight>,
+    caught_up: f32,
+    slack_dt: Option<f32>,
+    /// Opt-in wake-rate cap (Hz) when `El::reveal` word fades are the only active animation (`0.0` = display rate).
+    reveal_fps: f32,
+    /// Why the last frame was animating, as [`AnimSource`] bits, for traces.
+    pub(in crate::runtime) anim_sources: u16,
+    loops_active: bool,
+    /// At least one growth stack is moving, growing, or sliding this frame (`place_growth_rows`).
+    pub(in crate::runtime) has_active_growth: bool,
+    /// Some node ran on a scaled clock (`El::time_scale`) at the last commit.
+    time_scaled: bool,
+    /// Motion has a cause (`Tx::unprompted`): a commit no input in this window caused mounts and
+    /// unmounts at once. On for every window an app opens (`tooling::runtime_for`); a bare
+    /// `Runtime` keeps every commit's motion.
+    pub(in crate::runtime) motion_needs_cause: bool,
+    /// Cached from `TreeState::has_secure_nodes` in `apply_node_flags` so `record_rewind` skips
+    /// per-node security checks when the tree contains zero secure nodes.
+    pub(super) has_secure_nodes: bool,
+    /// Any animation source other than `AnimSource::TEXT_FILL` (including unflagged sources such
+    /// as `build_anim`, `drawn_rect_wrote`, edge scroll, reports, or host keyboard insets) kept
+    /// the last frame animating.
+    non_text_fill_animating: bool,
+    pub(super) loops: HashMap<NodeId, rune_motion::LoopTrack>,
+    /// Shadows removed from a staying element that are still fading out on `P_SHADOWS[slot]`.
+    pub(in crate::runtime) retreating_shadows: HashMap<NodeId, Vec<RetreatingShadow>>,
+    /// Shared host deadline for non-image loops, caret blinks, animated icons, and delayed starts:
+    /// unscaled wake time and corresponding animation time.
+    loop_wake: Option<(f64, f64)>,
+    /// Earliest host deadline armed by animated raster images (`ImageAtlas::place_at*`), tracked
+    /// separately so pausing animated images clears only image wakes without disturbing caret
+    /// blinks, ambient loops, or animated icons.
+    image_wake: Option<(f64, f64)>,
+    /// Earliest host deadline armed by scroll hover/nudge holds (`step_nudges`), tracked
+    /// separately so active `PoseOnly` wheel bursts slide the hold deadline forward without
+    /// disturbing caret blinks, ambient loops, or animated images.
+    scroll_hold_wake: Option<(f64, f64)>,
+    /// `Tx::launch` flights, waiting for their commit or in the air.
+    pub(super) launches: flights::Launches,
+    /// Source-to-destination clip transitions for lifted `El::matched` flights.
+    pub(super) flight_clips: flight_clip::FlightClips,
+    pub(in crate::runtime) grows: HashMap<NodeId, GrowTrack>,
+    pub(in crate::runtime) stacks: HashMap<NodeId, Stack>,
+    /// Reusable bottom-up traversal scratch for `step_growth` and `place_growth_rows` (zero per-frame allocs).
+    pub(in crate::runtime::motion) order_scratch: Vec<(usize, NodeId)>,
+    /// The header each lifted fold shuts under, by the fold's id, which draws where it's laid out.
+    pub(in crate::runtime) fold_headers: HashMap<NodeId, String>,
+    /// Last `El::ride_bottom` vertical shift applied per node id, frozen across exit start so
+    /// an exiting child removed mid-ride keeps its offset instead of snapping back to `0.0`.
+    pub(super) ride_dy: HashMap<NodeId, f32>,
+    /// Last wrapped width and live-layout flag of text following an active frame spring.
+    pub(in crate::runtime) reflow_widths: HashMap<NodeId, ReflowState>,
+    /// What this frame's commits held at their landing width (`El::hold_landing_width`).
+    pub(super) landing_holds: landing_hold::LandingHolds,
+    /// Intentional cuts landed on the current frame while tracing (`--trace`).
+    pub(in crate::runtime) landed: landed::Landed,
+    pub(super) reveals: HashMap<NodeId, RevealPhase>,
+    /// The reveal states `reveals` keeps for texts that have left the tree, newest first, at
+    /// most `prune::REVEALS_KEPT` of them (see `prune_exited`).
+    reveals_kept: Vec<NodeId>,
+    /// The newest streamed word of any text, which the next text's words queue behind.
+    reveal_chain: RevealChain,
+    /// The last commit's `El::matched` ids, one present element each (the last in tree order).
+    pub(super) matched: Vec<(Rc<str>, NodeId)>,
+    /// `El::matched` handovers completed during the current frame, cleared when the next frame begins.
+    handovers: Vec<RecordedHandover>,
+    pub(super) loop_clock: loop_clock::LoopClock,
+    /// `motion_elements`' per-node scratch, kept so a frame doesn't allocate.
+    pub(in crate::runtime) motion_scratch: std::cell::RefCell<Vec<(u32, u16, bool)>>,
+    /// The recorder `Tx::record_rewind` attached (`runtime/motion/rewind.rs`).
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    pub(super) rewind: Option<crate::rewind::Rewind>,
+    /// Monotonic per-window writer ID for shared `Rewind` resync tracking.
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    rewind_writer_id: u64,
+    /// Per-commit sparse `(StableKey, tape_slot)` cache for `record_rewind`.
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    pub(super) rewind_cache: std::cell::RefCell<rewind::RewindTargetCache>,
+    /// One-shot `Tx::on_anim_complete` callbacks and drained `MotionEvent::Completed` events.
+    pub(in crate::runtime) completions: completion::CompletionState,
+    #[cfg(debug_assertions)]
+    pub(super) matched_warned: HashSet<Rc<str>>,
+    /// Candidate nodes inspected by `end_unseen_exits`, for tests.
+    #[cfg(test)]
+    pub(in crate::runtime) unseen_exit_checks: u64,
 }
 
-impl<S: 'static> Runtime<S> {
-    pub(super) fn set_or_anim<T: rune_motion::Animatable>(&mut self, id: NodeId, p: Prop<T>, val: T, s: Spring, instant: bool) {
-        if instant {
-            self.scene.set(id, p, val);
-        } else {
-            self.scene.animate(id, p, val, s);
+impl MotionState {
+    // Single-caller constructor for `RuntimeCore::new`; inlined so it stays in its caller's
+    // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
+    #[inline]
+    pub(in crate::runtime) fn new() -> Self {
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+        let rewind_writer_id = {
+            static NEXT_REWIND_WRITER_ID: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            NEXT_REWIND_WRITER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        };
+        Self {
+            flying: Vec::new(),
+            flights: Vec::new(),
+            caught_up: 0.0,
+            slack_dt: None,
+            reveal_fps: 0.0,
+            anim_sources: 0,
+            loops_active: false,
+            has_active_growth: false,
+            time_scaled: false,
+            motion_needs_cause: false,
+            has_secure_nodes: false,
+            non_text_fill_animating: false,
+            loops: HashMap::default(),
+            retreating_shadows: HashMap::default(),
+            loop_wake: None,
+            image_wake: None,
+            scroll_hold_wake: None,
+            launches: Default::default(),
+            flight_clips: Default::default(),
+            grows: HashMap::default(),
+            stacks: HashMap::default(),
+            order_scratch: Vec::new(),
+            fold_headers: HashMap::default(),
+            ride_dy: HashMap::default(),
+            reflow_widths: HashMap::default(),
+            landing_holds: Default::default(),
+            landed: Default::default(),
+            reveals: HashMap::default(),
+            reveals_kept: Vec::new(),
+            reveal_chain: RevealChain::default(),
+            matched: Vec::new(),
+            handovers: Vec::new(),
+            loop_clock: Default::default(),
+            motion_scratch: Default::default(),
+            #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+            rewind: None,
+            #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+            rewind_writer_id,
+            #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+            rewind_cache: Default::default(),
+            completions: Default::default(),
+            #[cfg(debug_assertions)]
+            matched_warned: HashSet::default(),
+            #[cfg(test)]
+            unseen_exit_checks: 0,
         }
     }
 
-    pub(super) fn color(&self, id: NodeId, prop: Prop<Color>, rest: Color) -> Color {
-        if self.scene.store().is_animating(id, prop) { self.scene.get(id, prop).unwrap_or(rest) } else { rest }
+    pub(in crate::runtime) fn rest(&mut self, node_index: &NodeIndex) {
+        use crate::runtime::rest::{shrink_clear, shrink_map, shrink_vec};
+        shrink_vec(&mut self.flying, 16);
+        shrink_vec(&mut self.flights, 16);
+        shrink_map(&mut self.loops, 16);
+        self.retreating_shadows
+            .retain(|id, _| node_index.contains_key(id));
+        shrink_map(&mut self.retreating_shadows, 16);
+        self.launches.rest();
+        self.flight_clips.rest();
+        shrink_map(&mut self.grows, 32);
+        for stack in self.stacks.values_mut() {
+            shrink_vec(&mut stack.order, 16);
+            shrink_map(&mut stack.closing, 8);
+            shrink_map(&mut stack.tops, 16);
+            shrink_map(&mut stack.margins, 16);
+            shrink_map(&mut stack.nested_deficits, 8);
+            shrink_map(&mut stack.pending_heights, 8);
+            shrink_map(&mut stack.layout_slots, 16);
+            shrink_map(&mut stack.pinned_after, 16);
+            stack.reorder.rest();
+            shrink_vec(&mut stack.seams, 8);
+            shrink_vec(&mut stack.runs, 8);
+            stack.shut_exits.retain(|id| node_index.contains_key(id));
+            shrink_vec(&mut stack.shut_exits, 8);
+        }
+        shrink_map(&mut self.stacks, 16);
+        shrink_clear(&mut self.order_scratch, 16);
+        self.fold_headers
+            .retain(|id, _| node_index.contains_key(id));
+        shrink_map(&mut self.fold_headers, 16);
+        self.ride_dy.retain(|id, _| node_index.contains_key(id));
+        shrink_map(&mut self.ride_dy, 16);
+        shrink_map(&mut self.reflow_widths, 16);
+        self.landing_holds.rest();
+        self.landed.rest();
+        shrink_map(&mut self.reveals, 32);
+        shrink_vec(&mut self.reveals_kept, 16);
+        shrink_vec(&mut self.matched, 16);
+        shrink_vec(&mut self.handovers, 16);
+        self.completions.rest();
+        if let Ok(mut scratch) = self.motion_scratch.try_borrow_mut() {
+            shrink_clear(&mut scratch, 32);
+        }
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+        if let Ok(mut cache) = self.rewind_cache.try_borrow_mut() {
+            cache.rest();
+        }
+        #[cfg(debug_assertions)]
+        crate::runtime::rest::shrink_set(&mut self.matched_warned, 16);
     }
 
-    /// Shadow `k` of node `id` with its geometry where its spring has it.
-    pub(super) fn shadow_at(&self, id: NodeId, k: usize, sh: &crate::el::Shadow) -> crate::el::Shadow {
-        match P_SHADOW_GEO.get(k) {
-            Some(&prop) if self.scene.store().active_len() > 0 && self.scene.store().is_animating(id, prop) => match self.scene.get(id, prop) {
-                Some(g) => crate::el::Shadow { x: g.x, y: g.y, blur: g.w.max(0.0), spread: g.h, ..*sh },
-                None => *sh,
-            },
-            _ => *sh,
+    /// Active soft trim: O(1) 2× hysteresis slack shrink for the attached `Rewind` tape.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::runtime) fn trim_unused(&mut self) {
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+        if let Some(rewind) = &self.rewind {
+            rewind.trim_unused();
         }
     }
 
-    pub(super) fn step_growth(&mut self, dt: f32) -> bool {
-        if self.stacks.is_empty() {
-            return false;
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    #[inline]
+    pub(crate) fn rewind_writer_id(&self) -> u64 {
+        self.rewind_writer_id
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_has_secure_nodes(&mut self, on: bool) {
+        self.has_secure_nodes = on;
+    }
+
+    /// Retained per-window heap bytes of motion tracks, flights, growth stacks, reveals, and
+    /// handover buffers (measured by `.capacity()`). Deliberately excludes `rewind` because a
+    /// `Rewind` tape (`Arc<Mutex<Tape>>`) can be shared across windows.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        #[inline(always)]
+        fn vb<T>(v: &Vec<T>) -> usize {
+            v.capacity().saturating_mul(size_of::<T>())
         }
-        self.grow_acc += dt;
-        let steps = (self.grow_acc / SUBSTEP).floor() as usize;
-        self.grow_acc -= steps as f32 * SUBSTEP;
-        let now = self.t;
-        let mut moving = false;
-        let (mut restored, mut gave) = (Vec::new(), Vec::new());
-        for (cid, stack) in self.stacks.iter_mut() {
-            let Some(&ci) = self.node_index.get(cid) else { continue };
-            let Some(spec) = self.nodes[ci].growth.as_deref().copied() else { continue };
-            let n_rows = stack.order.len();
-            let mut st_growing = !stack.pending_heights.is_empty();
-            let mut st_moving = st_growing;
-            let (in_runs, run_grown) = Self::step_growth_runs(stack, &mut self.grows, steps.min(240), spec);
-            stack.grown += run_grown;
-            for (k, id) in stack.order.iter().enumerate() {
-                let Some(g) = self.grows.get_mut(id) else { continue };
-                let h0 = g.h;
-                let in_run = in_runs.contains(id);
-                if let Some(&at) = stack.closing.get(id)
-                    && now >= at
+        #[inline(always)]
+        fn mb<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize {
+            m.capacity().saturating_mul(size_of::<(K, V)>() + 1)
+        }
+        #[cfg(debug_assertions)]
+        let dbg = self
+            .matched_warned
+            .capacity()
+            .saturating_mul(size_of::<Rc<str>>() + 1);
+        #[cfg(not(debug_assertions))]
+        let dbg = 0;
+        let mut bytes = vb(&self.flying)
+            .saturating_add(vb(&self.flights))
+            .saturating_add(mb(&self.loops))
+            .saturating_add(mb(&self.retreating_shadows))
+            .saturating_add(vb(&self.launches.launches))
+            .saturating_add(vb(&self.launches.recent_sources))
+            .saturating_add(self.flight_clips.retained_bytes())
+            .saturating_add(mb(&self.grows))
+            .saturating_add(mb(&self.stacks))
+            .saturating_add(mb(&self.fold_headers))
+            .saturating_add(mb(&self.ride_dy))
+            .saturating_add(mb(&self.reflow_widths))
+            .saturating_add(mb(&self.reveals))
+            .saturating_add(vb(&self.reveals_kept))
+            .saturating_add(vb(&self.matched))
+            .saturating_add(vb(&self.handovers))
+            .saturating_add(self.motion_scratch.try_borrow().map_or(0, |v| vb(&v)))
+            .saturating_add({
+                #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
                 {
-                    if self.reduced_motion {
-                        *g = GrowTrack::settled(0.0);
-                    } else {
-                        g.retarget(0.0);
-                    }
+                    self.rewind_cache
+                        .try_borrow()
+                        .map_or(0, |c| c.retained_bytes())
                 }
-                // A row above the tail (the last row) carries it.
-                let carrying = k + 2 == n_rows;
-                for substep in 0..if in_run { 0 } else { steps.min(240) } {
-                    if !stack.pending_heights.is_empty() {
-                        let at = now - f64::from(self.grow_acc) - f64::from((steps.min(240) - substep) as f32 * SUBSTEP);
-                        if !stack.width_hold.defers(at) && let Some(height) = stack.pending_heights.remove(id) {
-                            g.retarget(height);
-                        }
-                    }
-                    g.step(spec.spring, &spec.edge, carrying);
-                }
-                // A row nobody saw last frame draws no feather: it has none to ease, and grows one
-                // again as it comes into view.
-                if g.mask > 0.0 && self.built
-                    && self.node_index.get(id).is_some_and(|&i| !self.seen.get(i).copied().unwrap_or(true))
+                #[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
                 {
-                    g.mask = 0.0;
+                    0
                 }
-                let r = std::mem::take(&mut g.restore);
-                if r > 0.0 { restored.push((ci, *id, r)); }
-                if let Some(share) = g.give { gave.push((*id, (h0 - g.h) * share)); }
-                if !g.moving() { g.give = None; }
-                stack.grown += (g.h - h0).max(0.0);
-                st_growing |= g.target > g.h + 1.0 / 128.0;
-                st_moving |= g.moving() || (g.h - h0).abs() > 1e-5;
-                st_moving |= stack.slides.step(*id, g, spec.spring, steps.min(240));
+            })
+            .saturating_add(dbg);
+        for list in self.retreating_shadows.values() {
+            bytes = bytes.saturating_add(vb(list));
+        }
+        for header in self.fold_headers.values() {
+            bytes = bytes.saturating_add(header.capacity());
+        }
+        for rev in self.reveals.values() {
+            if let RevealPhase::Fading { words, .. } = rev {
+                bytes = bytes.saturating_add(vb(words));
             }
-            stack.order.retain(|id| {
-                let keep = !stack.closing.contains_key(id) || self.grows.get(id).is_some_and(|g| g.h > 0.01 || g.target > 0.0);
+        }
+        for h in &self.handovers {
+            bytes = bytes
+                .saturating_add(h.from_path.capacity())
+                .saturating_add(h.to_path.capacity());
+        }
+        for stack in self.stacks.values() {
+            bytes = bytes
+                .saturating_add(vb(&stack.order))
+                .saturating_add(mb(&stack.closing))
+                .saturating_add(mb(&stack.tops))
+                .saturating_add(mb(&stack.margins))
+                .saturating_add(mb(&stack.pending_heights))
+                .saturating_add(mb(&stack.layout_slots))
+                .saturating_add(mb(&stack.pinned_after))
+                .saturating_add(stack.reorder.estimated_bytes())
+                .saturating_add(vb(&stack.seams))
+                .saturating_add(vb(&stack.runs))
+                .saturating_add(vb(&stack.shut_exits));
+        }
+        bytes
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn bloat_for_rest_test(
+        &mut self,
+        live: NodeId,
+        live_path: String,
+        dead: NodeId,
+    ) {
+        self.flying.reserve(512);
+        self.grows.reserve(512);
+        self.reveals.reserve(512);
+        self.matched.reserve(512);
+        self.fold_headers.reserve(512);
+        self.fold_headers.insert(live, live_path);
+        self.fold_headers.insert(dead, "dead/header".to_owned());
+        self.motion_scratch.borrow_mut().reserve(512);
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn rest_test_state(
+        &self,
+        id: NodeId,
+    ) -> (usize, usize, usize, usize, usize, bool) {
+        (
+            self.flying.capacity(),
+            self.grows.capacity(),
+            self.reveals.capacity(),
+            self.matched.capacity(),
+            self.motion_scratch.borrow().capacity(),
+            self.fold_headers.contains_key(&id),
+        )
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn retreating_shadows_of(&self, id: NodeId) -> &[RetreatingShadow] {
+        if self.retreating_shadows.is_empty() {
+            &[]
+        } else {
+            self.retreating_shadows.get(&id).map_or(&[], Vec::as_slice)
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn has_retreating_shadows(&self, id: NodeId) -> bool {
+        !self.retreating_shadows.is_empty() && self.retreating_shadows.contains_key(&id)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn flights(&self) -> &[TextFlight] {
+        &self.flights
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn text_flight_count(&self) -> usize {
+        self.flights.len()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn flights_mut(&mut self) -> &mut Vec<TextFlight> {
+        &mut self.flights
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_flights(&mut self) {
+        self.flights.clear();
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn add_caught_up(&mut self, step: f32) {
+        self.caught_up += step;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn begin_slack_step(&mut self, step: f32) {
+        self.slack_dt = Some(std::mem::take(&mut self.caught_up) + step);
+    }
+
+    #[inline]
+    pub(crate) fn anim_sources(&self) -> u16 {
+        self.anim_sources
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_anim_sources(&mut self, sources: u16) {
+        self.anim_sources = sources;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn add_anim_sources(&mut self, bits: u16) {
+        self.anim_sources |= bits;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn non_text_fill_animating(&self) -> bool {
+        self.non_text_fill_animating
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_non_text_fill_animating(&mut self, animating: bool) {
+        self.non_text_fill_animating = animating;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn or_non_text_fill_animating(&mut self, animating: bool) {
+        self.non_text_fill_animating |= animating;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn time_scaled(&self) -> bool {
+        self.time_scaled
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_time_scaled(&mut self, scaled: bool) {
+        self.time_scaled = scaled;
+    }
+
+    #[inline]
+    pub(crate) fn enable_motion_needs_cause(&mut self) {
+        self.motion_needs_cause = true;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn motion_needs_cause(&self) -> bool {
+        self.motion_needs_cause
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn launches(&self) -> &flights::Launches {
+        &self.launches
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn launches_mut(&mut self) -> &mut flights::Launches {
+        &mut self.launches
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn flight_clips(&self) -> &flight_clip::FlightClips {
+        &self.flight_clips
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn flight_clips_mut(&mut self) -> &mut flight_clip::FlightClips {
+        &mut self.flight_clips
+    }
+
+    pub(crate) fn take_launch_trace_events(&mut self) -> Vec<flights::LaunchTraceEvent> {
+        self.launches.take_trace_events()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn insert_fold_header(&mut self, id: NodeId, header: String) {
+        self.fold_headers.insert(id, header);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_landing_holds(&mut self) {
+        self.landing_holds.clear();
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn holds_landing(&self, id: NodeId) -> bool {
+        self.landing_holds.holds(id)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn has_matched(&self) -> bool {
+        !self.matched.is_empty()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_handovers(&mut self) {
+        self.handovers.clear();
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn handovers(&self) -> &[RecordedHandover] {
+        &self.handovers
+    }
+
+    /// Records a matched handover for the current frame, collapsing chained commits (`A -> B -> C`
+    /// into `A -> C`, or dropping `A -> B -> A`) within the same frame.
+    pub(in crate::runtime) fn record_handover(&mut self, h: RecordedHandover) {
+        if let Some(pos) = self
+            .handovers
+            .iter()
+            .position(|prev| prev.to_path == h.from_path)
+        {
+            if self.handovers[pos].from_path == h.to_path {
+                self.handovers.remove(pos);
+            } else {
+                self.handovers[pos].to_path = h.to_path;
+                self.handovers[pos].to_id = h.to_id;
+                self.handovers[pos].start_rect = h.start_rect;
+            }
+            return;
+        }
+        self.handovers.push(h);
+    }
+
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    #[inline]
+    pub(in crate::runtime) fn set_rewind(&mut self, rewind: Option<crate::rewind::Rewind>) {
+        let changed = match (&self.rewind, &rewind) {
+            (Some(prev), Some(next)) => !prev.same_tape(next),
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
+            if let Some(next) = &rewind {
+                next.mark_needs_resync();
+            }
+            if let Ok(mut cache) = self.rewind_cache.try_borrow_mut() {
+                cache.invalidate();
+            }
+        }
+        self.rewind = rewind;
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn matched_ids(&self) -> Vec<NodeId> {
+        self.matched.iter().map(|m| m.1).collect()
+    }
+
+    /// Drops landed matched/launch flights from `flying` and `launches`; returns
+    /// `(any_pruned, any_gate_flipped)`.
+    pub(in crate::runtime) fn prune_landed_flights(
+        &mut self,
+        scene: &Scene,
+        tracing: bool,
+    ) -> (bool, bool) {
+        if self.flying.is_empty() {
+            return (false, false);
+        }
+        let before = self.flying.len();
+        // Screen travel ends once it lands and no ancestor still moves. An exiting flight
+        // stays lifted until it's gone.
+        self.flying.retain(|(id, _)| {
+            scene.store().has(*id, prop::TRAVEL)
+                || matches!(scene.phase(*id), Some(PresencePhase::Exiting { .. }))
+        });
+        if self.flying.len() != before {
+            let flipped = self.launches.keep(&self.flying, tracing);
+            self.flight_clips.keep(&self.flying);
+            (true, flipped)
+        } else {
+            (false, false)
+        }
+    }
+
+    /// Prunes loop, reveal, growth-stack, flying and launch entries for detached nodes.
+    pub(in crate::runtime) fn prune_detached(
+        &mut self,
+        scene: &Scene,
+        node_index: &NodeIndex,
+        reveals_limit: usize,
+        tracing: bool,
+    ) {
+        if !self.loops.is_empty() {
+            self.loops.retain(|id, _| scene.contains(*id));
+        }
+        if !self.retreating_shadows.is_empty() {
+            self.retreating_shadows
+                .retain(|id, _| scene.contains(*id) && node_index.contains_key(id));
+        }
+        self.cap_reveals(node_index, reveals_limit);
+        // A growth stack whose container left the window (a closed tab) goes, and its rows'
+        // tracks with it, so neither holds their paths' ids. One still drawing its exit stays.
+        if !self.stacks.is_empty() {
+            let grows = &mut self.grows;
+            self.stacks.retain(|id, stack| {
+                let keep = node_index.contains_key(id) || scene.contains(*id);
                 if !keep {
-                    self.grows.remove(id);
+                    for row in stack
+                        .order
+                        .iter()
+                        .filter(|row| !node_index.contains_key(row))
+                    {
+                        grows.remove(row);
+                    }
                 }
                 keep
             });
-            stack.closing.retain(|id, _| stack.order.contains(id));
-            stack.slides.keep(&stack.order);
-            stack.growing = st_growing;
-            stack.moving = st_moving;
-            // Keep the shared clock awake through the hold. No timer thread or remeasurement.
-            moving |= st_moving;
         }
-        for (ci, id, r) in restored { self.restore_above(ci, id, r); }
-        for (id, d) in gave { self.lower_hold(id, d); }
-        moving
-    }
-
-    /// Presented content extent of node `c` if it is a growth stack (points).
-    pub(super) fn stack_extent(&self, c: usize) -> Option<f64> {
-        let n = &self.nodes[c];
-        n.growth.as_ref()?;
-        let stack = self.stacks.get(&n.id)?;
-        let mut count = 0usize;
-        let rows: f64 = stack.order.iter().filter_map(|id| self.grows.get(id)).map(|g| { count += 1; f64::from(g.h) }).sum();
-        let gaps = f64::from(stack.gap) * count.saturating_sub(1) as f64;
-        Some(f64::from(stack.pad_top) + rows + gaps + f64::from(stack.pad_bottom))
-    }
-
-    /// How far scroll viewport `i`'s content reaches past its bottom, negative while it fits.
-    pub(super) fn scroll_overflow(&self, i: usize) -> f64 {
-        let view = self.nodes[i].target;
-        let content_h = self.scroll_children(i).map(|c| {
-            let n = &self.nodes[c];
-            f64::from(n.target[1] - view[1]) + self.stack_extent(c).unwrap_or(f64::from(n.target[3] - n.target[1]))
-        }).reduce(f64::max).unwrap_or(0.0);
-        content_h - f64::from(view[3] - view[1])
-    }
-
-    pub(super) fn step_scroll(&mut self, dt: f32) -> bool {
-        let slack_dt = std::mem::take(&mut self.slack_dt);
-        let mut moving = false;
-        for i in 0..self.nodes.len() {
-            let Some(sp) = self.nodes[i].scroll else { continue };
-            if self.subtree_exiting(i) { continue; }
-            let id = self.nodes[i].id;
-            let axes = self.nodes[i].scroll_axes;
-            if axes.x() { moving |= self.step_scroll_x(i, dt); }
-            // A horizontal viewport doesn't move vertically, even with content taller than it.
-            let overflow = if axes.y() { self.scroll_overflow(i) } else { 0.0 };
-            if let Some(active) = self.step_touch_scroll(id, overflow, dt, false) {
-                moving |= active;
-                continue;
-            }
-            let held = !self.requests.is_empty() && {
-                let path = &self.nodes[i].path;
-                self.requests.owns(path)
-                    && self.scroll_stack(i).and_then(|c| self.stacks.get(&self.nodes[c].id)).is_some_and(|s| s.growing)
-            };
-            let laid = if axes.y() { self.ease_to_shrunk_end(i, overflow) } else { None };
-            let Some(st) = self.scrolls.get_mut(&id) else { continue };
-            st.scrolling = st.direct || st.coast().abs() > 1.0 || st.x.v.abs() > 1.0;
-            st.by_hand |= st.scrolling;
-            st.direct = false;
-            st.max = overflow.max(0.0);
-            match st.mode {
-                ScrollMode::Pinned if sp.stick_bottom => {
-                    // A reader stuck on a shrinking stack's end doesn't rise with its rows' last fraction.
-                    st.offset = laid.filter(|&end| st.offset <= end + 1e-6).map_or(st.max, |end| st.max.min(end));
-                }
-                ScrollMode::Glide { .. } => moving |= scroll_bottom::glide(st, dt),
-                ScrollMode::Momentum { v } if v.abs() > 1.0 => {
-                    // Exact for exponential decay, so a long frame carries the same distance as
-                    // the short frames it stands for.
-                    let decay = (-SCROLL_DECAY * dt).exp();
-                    st.offset += f64::from(v * (1.0 - decay) / SCROLL_DECAY);
-                    let edge = st.offset <= 0.0 || st.offset >= st.max;
-                    st.mode = if edge { ScrollMode::Rest } else { ScrollMode::Momentum { v: v * decay } };
-                    moving = true;
-                }
-                ScrollMode::Momentum { .. } => st.mode = ScrollMode::Rest,
-                ScrollMode::Pinned | ScrollMode::Rest => {}
-            }
-            st.offset = st.offset.clamp(0.0, st.max);
-            // Landed on a shrinking stack's new end: stick once its rows are within half a point
-            // of it, not while they're still short of it. A glide that reaches the end hands it
-            // to the pin.
-            let shrinking = laid.is_some_and(|end| end < st.max - 0.5 && st.offset < st.max - 1e-3);
-            if sp.stick_bottom && !held && !shrinking && st.glide().is_none() && st.offset >= st.max - 0.5 && st.coast().abs() <= 1.0 {
-                st.pin();
-            }
-            st.laid = laid;
-            if sp.stick_bottom && axes.y() && slack_dt > 0.0 { moving |= self.step_slack(i, slack_dt); }
+        if !self.ride_dy.is_empty() {
+            self.ride_dy.retain(|id, _| node_index.contains_key(id));
         }
-        moving
-    }
-
-    pub(super) fn reveals_active(&mut self) -> bool {
-        let store = self.scene.store();
-        let mut any = false;
-        for (id, st) in self.reveals.iter_mut() {
-            let now = store.node_time(*id);
-            let fade = st.fade as f64;
-            // Words fully shown leave the list (only from the front, which keeps lookups valid).
-            let done = st.words.iter().take_while(|w| now - w.1 >= fade).count();
-            if done > 0 && done == st.words.len() {
-                st.words.clear();
-            }
-            any |= !st.words.is_empty() && store.node_time_scale(*id) > 0.0;
-        }
-        any
-    }
-
-    pub(super) fn reveal_alpha(st: &RevealState, byte: u32, now: f64) -> f32 {
-        let i = st.words.partition_point(|w| w.0 <= byte);
-        if i == 0 {
-            return 1.0;
-        }
-        let t0 = st.words[i - 1].1;
-        if st.fade <= 0.0 {
-            return if now >= t0 { 1.0 } else { 0.0 };
-        }
-        ease_out(((now - t0) / st.fade as f64) as f32)
+        // A flight that left the tree stays lifted and covered while it exits, so it doesn't pop.
+        self.flying.retain(|(id, _)| node_index.contains_key(id));
+        self.launches.keep(&self.flying, tracing);
+        self.flight_clips.keep(&self.flying);
     }
 }
+
+#[cfg(test)]
+#[path = "tracks_tests.rs"]
+mod tests;

@@ -27,13 +27,14 @@ use crate::event::WindowEvent;
 use crate::platform_impl::wayland::event_loop::sink::EventSink;
 use crate::platform_impl::wayland::output::MonitorHandle;
 use crate::platform_impl::wayland::seat::{
-    PointerConstraintsState, RelativePointerState, TextInputState, WinitPointerData,
-    WinitPointerDataExt, WinitSeatState,
+    HighResAxisState, PointerConstraintsState, PointerGesturesState, PointerWarpState,
+    RelativePointerState, TextInputState, WinitPointerData, WinitPointerDataExt, WinitSeatState,
 };
 use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
 use crate::platform_impl::wayland::types::wp_fractional_scaling::FractionalScalingManager;
 use crate::platform_impl::wayland::types::wp_viewporter::ViewporterState;
 use crate::platform_impl::wayland::types::xdg_activation::XdgActivationState;
+use crate::platform_impl::wayland::types::xdg_toplevel_icon::XdgToplevelIconManagerState;
 use crate::platform_impl::wayland::window::{WindowRequests, WindowState};
 use crate::platform_impl::wayland::{WaylandError, WindowId};
 use crate::platform_impl::OsError;
@@ -54,6 +55,9 @@ pub struct WinitState {
 
     /// The seat state responsible for all sorts of input.
     pub seat_state: SeatState,
+
+    /// Companion `wl_seat` v8+ pointer axis handler (`wl_pointer::Event::AxisValue120`).
+    pub high_res_axis: HighResAxisState,
 
     /// The shm for software buffers, such as cursors.
     pub shm: Shm,
@@ -95,11 +99,20 @@ pub struct WinitState {
     /// Xdg activation.
     pub xdg_activation: Option<XdgActivationState>,
 
+    /// Xdg toplevel icon manager, for window icons.
+    pub xdg_toplevel_icon_manager: Option<XdgToplevelIconManagerState>,
+
     /// Relative pointer.
     pub relative_pointer: Option<RelativePointerState>,
 
+    /// Touchpad pointer gestures (`zwp_pointer_gestures_v1`).
+    pub pointer_gestures: Option<PointerGesturesState>,
+
     /// Pointer constraints to handle pointer locking and confining.
     pub pointer_constraints: Option<Arc<PointerConstraintsState>>,
+
+    /// Pointer warp manager (`wp_pointer_warp_v1`).
+    pub pointer_warp: Option<Arc<PointerWarpState>>,
 
     /// Viewporter state on the given window.
     pub viewporter_state: Option<ViewporterState>,
@@ -116,6 +129,11 @@ pub struct WinitState {
     /// Whether we have dispatched events to the user thus we want to
     /// send `AboutToWait` and normally wakeup the user.
     pub dispatched_events: bool,
+
+    /// Rune: when true, any successful Wayland display read marks `dispatched_events = true`
+    /// even when winit's own event sinks are empty, so foreign queues sharing the display
+    /// dispatch on that turn without background reader threads.
+    pub wake_on_wayland_read: bool,
 }
 
 impl WinitState {
@@ -124,6 +142,19 @@ impl WinitState {
         queue_handle: &QueueHandle<Self>,
         loop_handle: LoopHandle<'static, WinitState>,
     ) -> Result<Self, OsError> {
+        // A compositor without the decoration protocol answers a decorated window's first
+        // configure with a client-side frame, and that frame reads the system's colour scheme and
+        // button layout through two `dbus-send` processes, 100 ms of reply timeout each. Started
+        // here, on threads of their own, they are done (or well on their way) when the configure
+        // asks, instead of running one after the other on this thread before the first frame.
+        #[cfg(feature = "sctk-adwaita")]
+        if !globals
+            .contents()
+            .with_list(|list| list.iter().any(|global| global.interface == "zxdg_decoration_manager_v1"))
+        {
+            sctk_adwaita::read_system_config_early();
+        }
+
         let registry_state = RegistryState::new(globals);
         let compositor_state =
             CompositorState::bind(globals, queue_handle).map_err(WaylandError::Bind)?;
@@ -134,20 +165,26 @@ impl WinitState {
         ) {
             Ok(c) => Some(c),
             Err(e) => {
-                tracing::warn!("Subcompositor protocol not available, ignoring CSD: {e:?}");
+                crate::tracing::warn!("Subcompositor protocol not available, ignoring CSD: {e:?}");
                 None
             },
         };
 
         let output_state = OutputState::new(globals, queue_handle);
-        let monitors = output_state.outputs().map(MonitorHandle::new).collect();
+        let mut monitors = Vec::new();
+        for output in output_state.outputs() {
+            upsert_monitor(&mut monitors, MonitorHandle::new(output), same_monitor);
+        }
 
         let seat_state = SeatState::new(globals, queue_handle);
+        let v7_seats: Vec<_> = seat_state.seats().collect();
 
         let mut seats = AHashMap::default();
-        for seat in seat_state.seats() {
+        for seat in &v7_seats {
             seats.insert(seat.id(), WinitSeatState::new());
         }
+
+        let high_res_axis = HighResAxisState::new(globals, queue_handle, &v7_seats);
 
         let (viewporter_state, fractional_scaling_manager) =
             if let Ok(fsm) = FractionalScalingManager::new(globals, queue_handle) {
@@ -165,11 +202,14 @@ impl WinitState {
             subcompositor_state: subcompositor_state.map(Arc::new),
             output_state,
             seat_state,
+            high_res_axis,
             shm,
             custom_cursor_pool,
 
             xdg_shell: XdgShell::bind(globals, queue_handle).map_err(WaylandError::Bind)?,
             xdg_activation: XdgActivationState::bind(globals, queue_handle).ok(),
+            xdg_toplevel_icon_manager: XdgToplevelIconManagerState::bind(globals, queue_handle)
+                .ok(),
 
             windows: Default::default(),
             window_requests: Default::default(),
@@ -183,9 +223,11 @@ impl WinitState {
             text_input_state: TextInputState::new(globals, queue_handle).ok(),
 
             relative_pointer: RelativePointerState::new(globals, queue_handle).ok(),
+            pointer_gestures: PointerGesturesState::new(globals, queue_handle).ok(),
             pointer_constraints: PointerConstraintsState::new(globals, queue_handle)
                 .map(Arc::new)
                 .ok(),
+            pointer_warp: PointerWarpState::new(globals, queue_handle).map(Arc::new).ok(),
             pointer_surfaces: Default::default(),
 
             monitors: Arc::new(Mutex::new(monitors)),
@@ -193,6 +235,7 @@ impl WinitState {
             loop_handle,
             // Make it true by default.
             dispatched_events: true,
+            wake_on_wayland_read: false,
         })
     }
 
@@ -315,24 +358,29 @@ impl OutputHandler for WinitState {
     }
 
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
-        self.monitors.lock().unwrap().push(MonitorHandle::new(output));
+        let mut monitors = self.monitors.lock().unwrap();
+        let output = MonitorHandle::new(output);
+        // Rune: `WinitState::new` seeds `monitors` from `output_state.outputs()`, and sctk's
+        // initial `wl_output.done` invokes `new_output` for that same output. Deduplicate so
+        // `monitors` never holds duplicate entries for one `wl_output`.
+        upsert_monitor(&mut monitors, output, same_monitor);
+        // Rune: wake `AboutToWait` in case `wl_surface.enter` arrived before `wl_output.done`.
+        self.dispatched_events = true;
     }
 
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, updated: WlOutput) {
         let mut monitors = self.monitors.lock().unwrap();
         let updated = MonitorHandle::new(updated);
-        if let Some(pos) = monitors.iter().position(|output| output == &updated) {
-            monitors[pos] = updated
-        } else {
-            monitors.push(updated)
-        }
+        upsert_monitor(&mut monitors, updated, same_monitor);
     }
 
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, removed: WlOutput) {
         let mut monitors = self.monitors.lock().unwrap();
         let removed = MonitorHandle::new(removed);
-        if let Some(pos) = monitors.iter().position(|output| output == &removed) {
-            monitors.remove(pos);
+        // Rune: remove every matching entry with `retain` so a duplicate can never leave a stale
+        // monitor behind, and wake `AboutToWait` even without `wl_surface.leave`.
+        if remove_monitor(&mut monitors, &removed, same_monitor) {
+            self.dispatched_events = true;
         }
     }
 }
@@ -355,6 +403,8 @@ impl CompositorHandler for WinitState {
         _: &WlSurface,
         _: &WlOutput,
     ) {
+        // Rune: wake `AboutToWait` so output-presence hooks see entry at scale 1 without resize.
+        self.dispatched_events = true;
     }
 
     fn surface_leave(
@@ -364,6 +414,8 @@ impl CompositorHandler for WinitState {
         _: &WlSurface,
         _: &WlOutput,
     ) {
+        // Rune: wake `AboutToWait` so output-presence hooks see leave without resize.
+        self.dispatched_events = true;
     }
 
     fn scale_factor_changed(
@@ -407,7 +459,7 @@ impl CompositorHandler for WinitState {
 }
 
 impl ProvidesRegistryState for WinitState {
-    sctk::registry_handlers![OutputState, SeatState];
+    sctk::registry_handlers![OutputState, SeatState, HighResAxisState];
 
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry_state
@@ -444,7 +496,7 @@ sctk::delegate_shm!(WinitState);
 sctk::delegate_xdg_shell!(WinitState);
 sctk::delegate_xdg_window!(WinitState);
 
-/// Rex: appends an ordered `WindowEvent::Occluded` event to `events_sink` when a Wayland
+/// Rune: appends an ordered `WindowEvent::Occluded` event to `events_sink` when a Wayland
 /// `xdg_toplevel::configure` toggles `XdgWindowState::SUSPENDED`.
 fn push_configure_occlusion(
     events_sink: &mut EventSink,
@@ -456,13 +508,84 @@ fn push_configure_occlusion(
     }
 }
 
+/// Rune: compares two Wayland monitor handles by proxy identity first and global `wl_output`
+/// identifier second, so duplicate entries for one output always match.
+fn same_monitor(a: &MonitorHandle, b: &MonitorHandle) -> bool {
+    a.proxy == b.proxy || a == b
+}
+
+/// Rune: inserts `item` into `monitors` or replaces its first match in place, removing any extra
+/// duplicates so `WinitState.monitors` never holds duplicate entries for one `wl_output`.
+fn upsert_monitor<T>(monitors: &mut Vec<T>, item: T, mut same: impl FnMut(&T, &T) -> bool) {
+    if let Some(pos) = monitors.iter().position(|existing| same(existing, &item)) {
+        monitors[pos] = item;
+        let mut idx = pos + 1;
+        while idx < monitors.len() {
+            if same(&monitors[idx], &monitors[pos]) {
+                monitors.remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+    } else {
+        monitors.push(item);
+    }
+}
+
+/// Rune: removes every entry in `monitors` matching `removed`, returning whether any entry was
+/// removed.
+fn remove_monitor<T>(
+    monitors: &mut Vec<T>,
+    removed: &T,
+    mut same: impl FnMut(&T, &T) -> bool,
+) -> bool {
+    let before = monitors.len();
+    monitors.retain(|existing| !same(existing, removed));
+    monitors.len() != before
+}
+
 #[cfg(test)]
-mod configure_occlusion_tests {
-    use super::{push_configure_occlusion, EventSink, WindowEvent, WindowId};
-    use crate::event::Event;
+mod rune_monitor_tests {
+    use super::{remove_monitor, upsert_monitor};
+
+    #[test]
+    fn new_output_deduplicates_seeded_monitor_and_destroy_empties_list() {
+        // Mirrors startup on Sway 1.12: WinitState::new seeds [58], then sctk calls new_output(58).
+        let mut monitors = vec![58u32];
+        upsert_monitor(&mut monitors, 58, |a, b| a == b);
+        assert_eq!(monitors, vec![58]);
+
+        assert!(remove_monitor(&mut monitors, &58, |a, b| a == b));
+        assert!(monitors.is_empty());
+        assert!(!remove_monitor(&mut monitors, &58, |a, b| a == b));
+    }
+
+    #[test]
+    fn destroy_retains_only_other_monitors_even_with_duplicates() {
+        let mut monitors = vec![58u32, 59, 58];
+        assert!(remove_monitor(&mut monitors, &58, |a, b| a == b));
+        assert_eq!(monitors, vec![59]);
+
+        let mut dup_only = vec![58u32, 58];
+        assert!(remove_monitor(&mut dup_only, &58, |a, b| a == b));
+        assert!(dup_only.is_empty());
+    }
+
+    #[test]
+    fn upsert_strips_any_extra_duplicates_in_place() {
+        let mut monitors = vec![58u32, 59, 58];
+        upsert_monitor(&mut monitors, 58, |a, b| a == b);
+        assert_eq!(monitors, vec![58, 59]);
+
+        upsert_monitor(&mut monitors, 60, |a, b| a == b);
+        assert_eq!(monitors, vec![58, 59, 60]);
+    }
 
     #[test]
     fn push_configure_occlusion_preserves_wire_order_and_skips_none() {
+        use super::{push_configure_occlusion, EventSink, WindowEvent, WindowId};
+        use crate::event::Event;
+
         let mut sink = EventSink::new();
         let wid = WindowId::from(7u64);
         sink.push_window_event(WindowEvent::Focused(false), wid);

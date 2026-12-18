@@ -1,25 +1,36 @@
 #!/usr/bin/env python3
 """Real X11 event/clipboard regression, isolated from the user's desktop.
 
-Requires Xvfb, xdotool, rex and a built native binary (REX_BIN selects it, default
-target/debug/rex-linux). REX_SERVER must explicitly name a disposable server; autostart is disabled
+Requires Xvfb, xdotool, xclip, rex and a built native binary (REX_BIN selects it, default
+target/debug/rex-rune). REX_SERVER must explicitly name a disposable server; autostart is disabled
 and the script exits without it. Creates/destroys only its own Rex session. The client runs with
 its own HOME and XDG directories, no update check and a `tailscale` that finds no tailnet.
 This validates XKB dead-key composition, not Wayland or a full input method editor.
+Pastes wait until the private display's CLIPBOARD holds what was copied (read with xclip), so a
+copy still on its way to the clipboard worker is never pasted early.
 """
 import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
-ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+from private_xvfb import start_xvfb
+
+ROOT = SCRIPTS.parent
 # Layout the pointer steps assume, pinned into the client's private workspace.json rather than
-# inherited from its defaults: the toolbar is 52 pt, a single pane is full-bleed, and the grid
-# starts PANE_PADDING in from the left and below the toolbar. Cells are 9 x 20 px at font size 15.
-PANE_PADDING, TOOLBAR, FONT_SIZE, CELL = 8, 52, 15, (9, 21)
+# inherited from its defaults: a single pane is full-bleed with no header
+# row (pinned; by default it has one), and the grid
+# starts PANE_PADDING in from the left and below the toolbar.
+# At scale 1, 11.25 pt renders at 15 px and gives 9 x 21 px cells.
+PANE_PADDING, TOOLBAR, FONT_SIZE, CELL = 8, 40, 11.25, (9, 21)
 
 
 def cell_point(column, row, fx=0.5, fy=0.5):
@@ -43,9 +54,18 @@ def wait_for(predicate, message, timeout=5):
     raise AssertionError(message)
 
 
+def screen(sid):
+    block = api("session.view", session_id=sid)["windows"][0]["focused_block_id"]
+    return api("com.superlogical.terminal.format", session_id=sid, block_id=block,
+               args={"format": "text", "trim": True, "unwrap": True})["content"]
+
+
 def run():
     if not os.environ.get("REX_SERVER"):
         raise SystemExit("Set REX_SERVER explicitly to a disposable Rex server")
+    for tool in ("Xvfb", "xdotool", "xclip"):
+        if not shutil.which(tool):
+            raise SystemExit(f"{tool} required")
     label = f"rex-x11-smoke-{os.getpid()}"
     sid = api("session.create", label=label, initial_windows=[{
         "layout": {"block": {"flavor": "com.superlogical.terminal.shell"}}
@@ -53,15 +73,8 @@ def run():
     server = app = None
     try:
         with tempfile.TemporaryDirectory(prefix="rex-x11-") as directory:
-            read_fd, write_fd = os.pipe()
-            server = subprocess.Popen([
-                "Xvfb", "-displayfd", str(write_fd), "-screen", "0", "1440x900x24",
-                "-nolisten", "tcp"], pass_fds=(write_fd,))
-            os.close(write_fd)
-            with os.fdopen(read_fd) as display:
-                number = display.readline().strip()
-            assert number, "Xvfb failed to start"
-            env = dict(os.environ, DISPLAY=f":{number}", REX_LINUX_NO_UPDATE_CHECK="1")
+            server, display = start_xvfb("1440x900x24", failure="Xvfb failed to start")
+            env = dict(os.environ, DISPLAY=display, REX_RUNE_NO_UPDATE_CHECK="1")
             env.pop("WAYLAND_DISPLAY", None)
             for name in ("config", "state", "cache", "data"):
                 env.pop(f"XDG_{name.upper()}_HOME", None)
@@ -74,9 +87,10 @@ def run():
             (stub / "tailscale").chmod(0o755)
             env["PATH"] = f"{stub}{os.pathsep}{env['PATH']}"
             config = Path(directory) / "workspace.json"
-            config.write_text(json.dumps({"pane_padding": PANE_PADDING, "font_size": FONT_SIZE}))
+            config.write_text(json.dumps({"pane_padding": PANE_PADDING, "font_size": FONT_SIZE, "font_size_unit": "pt",
+                                          "pane_header": "hidden"}))
             app = subprocess.Popen([
-                os.environ.get("REX_BIN", str(ROOT / "target/debug/rex-linux")), "--session", sid,
+                os.environ.get("REX_BIN", str(ROOT / "target/debug/rex-rune")), "--session", sid,
                 "--config", str(config), "--window-size", "1200x800"], env=env)
 
             def x(*args):
@@ -114,6 +128,19 @@ def run():
                 text(name)
                 key("Return")
 
+            def clipboard():
+                # The private Xvfb's CLIPBOARD, never the desktop's. No owner yet reads as None.
+                try:
+                    result = subprocess.run(["xclip", "-selection", "clipboard", "-o"], env=env,
+                                            capture_output=True, timeout=3)
+                except subprocess.TimeoutExpired:
+                    return None
+                return result.stdout.decode(errors="replace") if result.returncode == 0 else None
+
+            def copied(expected, message):
+                # The app hands a copy to its clipboard worker; paste only once X11 has it.
+                wait_for(lambda: clipboard() == expected, f"{message} (expected {expected!r})")
+
             text("echo X11_NATIVE_INPUT_OK")
             key("Return")
             text("echo X11_DEAD_KEY_")
@@ -128,26 +155,29 @@ def run():
             text("echo X11_CLIPBOARD_OK")
             key("ctrl+a")
             key("ctrl+c")
+            copied("echo X11_CLIPBOARD_OK", "The rename field's copy never reached the clipboard")
             key("Escape")
             key("ctrl+shift+v")
+            # The paste reads the clipboard on its own time: run the line only once it is whole.
+            wait_for(lambda: any(line.endswith("echo X11_CLIPBOARD_OK") for line in screen(sid).splitlines()),
+                     "The paste never reached the prompt")
             key("Return")
-            block = api("session.view", session_id=sid)["windows"][0]["focused_block_id"]
-            before_clear = api("com.superlogical.terminal.format", session_id=sid,
-                               block_id=block, args={"format": "text", "trim": True, "unwrap": True})["content"]
+            wait_for(lambda: "X11_CLIPBOARD_OK" in screen(sid).splitlines(),
+                     "The pasted command did not run")
+            before_clear = screen(sid)
             assert "X11_NATIVE_INPUT_OK" in before_clear.splitlines(), before_clear
             assert "X11_DEAD_KEY_~_OK" in before_clear.splitlines(), before_clear
             assert "X11_CLIPBOARD_OK" in before_clear.splitlines(), before_clear
-            key("ctrl+comma")  # Settings, focused on Search Settings
+            key("ctrl+comma")  # Settings, focused on its section list
             original_size = json.loads(config.read_text())["font_size"]
-            text("typography")
-            key("Return")  # Terminal search result
+            key("Down")
+            key("Return")  # Terminal
             key("Tab")
             key("Tab")
             key("Tab")
             key("Tab")
             key("Tab")
-            key("Tab")
-            key("Tab")  # Search, section list, Back, Close, family, smaller, larger
+            key("Tab")  # Back, Close, family picker, font style, font smaller, font larger
             key("Return")
             assert json.loads(config.read_text())["font_size"] == original_size + 1
             key("shift+Tab")
@@ -160,7 +190,7 @@ def run():
             text("printf '\\033[2J\\033[HPOINTER_COPY_OK!\\n'")
             key("Return")
             time.sleep(0.3)
-            # A single pane is full-bleed, with 9 px cells at font size 15. Ghostty starts a
+            # A single pane is full-bleed, with 9 px cells at 11.25 pt (15 logical px). Ghostty starts a
             # selection in the cell under the pointer only before 60% of its width, and includes
             # a dragged-over cell only past that same threshold (5 px). Start 2 px into the
             # first column (P). End 3 px into the following ! (column 15), below its threshold,
@@ -172,8 +202,11 @@ def run():
             time.sleep(0.1)
             x("mouseup", "1")
             key("ctrl+shift+c")
+            copied("POINTER_COPY_OK", "The pointer selection's copy never reached the clipboard")
             text("echo ")
             key("ctrl+shift+v")
+            wait_for(lambda: any(line.endswith("echo POINTER_COPY_OK") for line in screen(sid).splitlines()),
+                     "The pointer copy's paste never reached the prompt")
             key("Return")
             # With no tailnet to list, the only row is the endpoint form.
             command("Add host")

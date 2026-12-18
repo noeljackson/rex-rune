@@ -189,6 +189,72 @@ pub struct Tailscale {
     /// own, while built-in Tailscale is off, and by older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_url: Option<String>,
+    /// True if commands and apps on the server's machine may connect to tailnet devices through the
+    /// device. Left out when that's off, while built-in Tailscale is off, and by older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<bool>,
+}
+
+/// The device that has asked to pair and is waiting for an answer. Left out when no device is
+/// waiting. Answer it with server.pairing.confirm or server.pairing.reject.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct Request {
+    /// Identifies the device that asked, such as nodekey:2de6…. Pass it to server.pairing.confirm
+    /// or server.pairing.reject.
+    pub device_id: String,
+    /// What the device calls itself, such as Jack's iPhone. The device chose it, so it proves
+    /// nothing. Left out when the device gave none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Six digits that the device also shows. Confirm only if the device in hand shows the same
+    /// code.
+    pub code: String,
+    /// When the device asked, as an RFC 3339 timestamp.
+    pub requested_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct Device {
+    /// Identifies the device, such as nodekey:7a10…. Pass it to server.pairing.remove.
+    pub id: String,
+    /// What the device called itself when it paired, such as Jack's iPhone. Left out when the
+    /// device gave none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// When the device paired, as an RFC 3339 timestamp. Left out when the server didn't record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_at: Option<String>,
+    /// True while the device has a connection to the server open. Left out when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected: Option<bool>,
+}
+
+/// The status of pairing: whether paired devices can reach the server, a device that is asking to
+/// pair, and the paired devices. Present only when the server can pair and the caller connected
+/// through the server's Unix socket or named pipe, where pairing is managed.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct Pairing {
+    /// 'off' (no device is paired and no pairing window is open), 'starting' (coming online), or
+    /// 'on' (paired devices can connect). Treat a value you don't know as 'starting'.
+    pub state: String,
+    /// Why pairing couldn't come online, such as no network. Left out when there is no problem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Until when a new device can ask to pair, as an RFC 3339 timestamp. Left out when no new
+    /// device can. Allowing a device closes the window early.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_until: Option<String>,
+    /// The device that has asked to pair and is waiting for an answer. Left out when no device is
+    /// waiting. Answer it with server.pairing.confirm or server.pairing.reject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Request>,
+    /// The paired devices, oldest first. Left out when there are none.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub devices: Vec<Device>,
 }
 
 /// The configuration file the server loaded most recently. Always present, even when there is no
@@ -230,6 +296,168 @@ pub struct Listener {
     pub primary: Option<bool>,
 }
 
+/// Whether the policy allows remote access at all. When it doesn't, tailscale, anonymous, and
+/// pairing are off too.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct RemoteAccess {
+    /// True if the user may turn the feature on.
+    pub allowed: bool,
+    /// Why the feature is off: 'key' (a policy key turns it off), 'untrusted' (a policy can't be
+    /// trusted), or 'minimum_version' (this Rex is older than the policy allows). Left out when
+    /// allowed. Show a value you don't know as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    /// The policy key that turned the feature off, such as allow_pairing or allow_remote_access.
+    /// Present when cause is 'key'.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Where the policy that turned the feature off is stored, such as a file path. Sent only to
+    /// callers on the server's Unix socket or named pipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
+    /// A sentence that says why the feature is off, to show to a person. Left out when allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Which browser origin patterns the server may allow.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct WebsocketOrigin {
+    /// True if the policy allows every browser origin pattern.
+    pub any: bool,
+    /// The only origin patterns the server may allow. Present, possibly empty, when any is false.
+    /// An empty list allows none.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub patterns: Vec<String>,
+    /// Why origins are limited, as in a rule. Left out when any is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    /// Where the policy that limits origins is stored. Sent only to callers on the server's Unix
+    /// socket or named pipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
+    /// A sentence that says why origins are limited. Left out when any is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct Store {
+    /// The kind of store: 'file', 'profile' (a macOS configuration profile), or 'registry' (the
+    /// Windows registry). Show a value you don't know as it is.
+    pub kind: String,
+    /// Where the store is, such as a file path. Sent only to callers on the server's Unix socket or
+    /// named pipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// What the store holds: 'absent' (no policy), 'valid', or 'untrusted'. Treat a value you don't
+    /// know as 'untrusted'.
+    pub state: String,
+    /// Whom a configuration profile applies to: 'system' (the whole Mac) or 'user' (the account the
+    /// server runs as). Left out when the store has no scope or the server can't tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// What is wrong with an untrusted store and how to fix it. Sent only to callers on the
+    /// server's Unix socket or named pipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct Disabled {
+    /// The policy key that governs the item, such as allow_anonymous or websocket_origins.
+    pub setting: String,
+    /// What the item is, such as an endpoint, a flag like --tailscale, or an origin pattern.
+    pub name: String,
+    /// Where the request for the item came from, such as --extra-listen or
+    /// --websocket-origin-pattern.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Why the item is off, as in a rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    /// The policy key that turned the item off. Present when cause is 'key'.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Where the policy that turned the item off is stored. Sent only to callers on the server's
+    /// Unix socket or named pipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
+    /// A sentence that says why the item is off, to show to a person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The device policy of the server's machine: who manages it, which remote features it turns off
+/// and why, and whether the server must restart to apply it. Left out when there is no policy. A
+/// server that leaves it out for that reason lists the device_policy feature in its welcome.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct DevicePolicy {
+    /// True if the machine has a device policy. False only when the policy was removed after the
+    /// server started and disabled still lists what it turned off then.
+    pub managed: bool,
+    /// The organization that manages the machine, such as Example Corp. For display only. Left out
+    /// when the policy doesn't name one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_by: Option<String>,
+    /// The oldest Rex version that may use remote features. An older Rex has all of them turned
+    /// off. Left out when the policy sets none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_version: Option<String>,
+    /// True if a policy exists that the server can't trust, such as one that other users can write
+    /// or that isn't valid. Every remote feature is then off. Left out when false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untrusted: Option<bool>,
+    /// Whether the policy allows remote access at all. When it doesn't, tailscale, anonymous, and
+    /// pairing are off too.
+    pub remote_access: RemoteAccess,
+    /// Whether the policy allows built-in Tailscale and tailnet listeners.
+    pub tailscale: RemoteAccess,
+    /// Whether the policy allows listeners that let in anyone who can connect, such as TCP
+    /// listeners started with --allow-anonymous.
+    pub anonymous: RemoteAccess,
+    /// Whether the policy allows pairing devices with the server.
+    pub pairing: RemoteAccess,
+    /// Which browser origin patterns the server may allow.
+    pub websocket_origins: WebsocketOrigin,
+    /// Each place the server looked for a policy, in the order it read them.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub stores: Vec<Store>,
+    /// Problems that don't change what the policy allows, such as a key this version of Rex doesn't
+    /// know. Show them as they are. Left out when there are none.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub warnings: Vec<String>,
+    /// What the server was asked to serve when it started but didn't, because of the policy, such
+    /// as a listener or an origin pattern. It doesn't change while the server runs. Left out when
+    /// there is nothing.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub disabled: Vec<Disabled>,
+    /// What the server still serves that the policy now turns off. The server turns these off only
+    /// when it restarts. Left out when no restart is needed.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub restart_required: Vec<Disabled>,
+}
+
 /// The server's status, as server.status returns it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 pub struct ServerStatus {
@@ -251,6 +479,11 @@ pub struct ServerStatus {
     /// The status of built-in Tailscale. Present only when the server can run it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale: Option<Tailscale>,
+    /// The status of pairing: whether paired devices can reach the server, a device that is asking
+    /// to pair, and the paired devices. Present only when the server can pair and the caller
+    /// connected through the server's Unix socket or named pipe, where pairing is managed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing: Option<Pairing>,
     /// The newest revision of the API the server supports. Left out when it is 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_revision: Option<u64>,
@@ -269,10 +502,16 @@ pub struct ServerStatus {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub listeners: Vec<Listener>,
+    /// The device policy of the server's machine: who manages it, which remote features it turns
+    /// off and why, and whether the server must restart to apply it. Left out when there is no
+    /// policy. A server that leaves it out for that reason lists the device_policy feature in its
+    /// welcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_policy: Option<DevicePolicy>,
 }
 
-/// The session the server chose and attached. Null if you sent attach_session_ids or there are no
-/// sessions.
+/// The session the server chose and attached. Null if you sent attach_session_ids, or if no session
+/// could be attached.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 pub struct SelectedSession {
     /// The session's entry from attach_all.
@@ -320,12 +559,12 @@ pub struct BootstrapResponse {
     /// What session.attach_all returns: every session on the server when this connection started
     /// receiving events.
     pub attach_all: AttachAllResponse,
-    /// The session the server chose and attached. Null if you sent attach_session_ids or there are
-    /// no sessions.
+    /// The session the server chose and attached. Null if you sent attach_session_ids, or if no
+    /// session could be attached.
     #[serde(default)]
     pub selected_session: Option<SelectedSession>,
     /// The sessions attached from attach_session_ids, in the order requested. Sessions that don't
-    /// exist are left out.
+    /// exist are left out, and so may be sessions that are being destroyed.
     #[serde(
         default,
         deserialize_with = "crate::api::nullable",
@@ -410,8 +649,8 @@ pub struct Bootstrap {
     /// session_created, session_destroyed, session_moved, and tailscale_status_changed. 'all' also
     /// sends block_event and the client events, such as client_joined.
     pub event_scope: String,
-    /// The session to attach to, if it exists. Otherwise the server attaches the first session.
-    /// Ignored when attach_session_ids is set.
+    /// The session to attach to, if it exists. Otherwise the server attaches the first session it
+    /// can. Ignored when attach_session_ids is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_session_id: Option<String>,
     /// The sessions to attach to, in order. Unknown and repeated IDs are skipped, and an empty list
@@ -439,8 +678,8 @@ impl Bootstrap {
         }
     }
 
-    /// The session to attach to, if it exists. Otherwise the server attaches the first session.
-    /// Ignored when attach_session_ids is set.
+    /// The session to attach to, if it exists. Otherwise the server attaches the first session it
+    /// can. Ignored when attach_session_ids is set.
     pub fn preferred_session_id(mut self, value: impl Into<String>) -> Self {
         self.preferred_session_id = Some(value.into());
         self
@@ -537,6 +776,10 @@ pub struct CloseWindowResponse {
 ///
 /// - The server closes every block in the window, which ends the programs running in them. The
 ///   call returns once the blocks have closed.
+/// - If `undoable_for_secs` is above zero and the caller is a client attached to the session, the
+///   server instead keeps the window's blocks running, out of every window, for that many
+///   seconds, 600 at most, so that `client.undo_close` can put the window back. `block_closed`
+///   arrives for each block only once it is freed.
 /// - If the window was active, the window after it becomes active, or the one before it if it was
 ///   last.
 /// - If the session doesn't exist, the call fails with `session_not_found`. If `window_id` names
@@ -562,6 +805,12 @@ pub struct CloseWindow {
     /// The window to close. Leave it out to close the active window. Every block in it closes too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_id: Option<String>,
+    /// How many seconds to hold the window's blocks so that the calling client can bring the window
+    /// back with client.undo_close. Send it when a person closed the window. Zero, or leaving it
+    /// out, closes at once. The server holds for at most 600 seconds, however many are asked for.
+    /// It only has an effect for a client attached to the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undoable_for_secs: Option<i64>,
 }
 
 impl CloseWindow {
@@ -570,12 +819,22 @@ impl CloseWindow {
         Self {
             session_id: session_id.into(),
             window_id: Default::default(),
+            undoable_for_secs: Default::default(),
         }
     }
 
     /// The window to close. Leave it out to close the active window. Every block in it closes too.
     pub fn window_id(mut self, value: impl Into<String>) -> Self {
         self.window_id = Some(value.into());
+        self
+    }
+
+    /// How many seconds to hold the window's blocks so that the calling client can bring the window
+    /// back with client.undo_close. Send it when a person closed the window. Zero, or leaving it
+    /// out, closes at once. The server holds for at most 600 seconds, however many are asked for.
+    /// It only has an effect for a client attached to the session.
+    pub fn undoable_for_secs(mut self, value: i64) -> Self {
+        self.undoable_for_secs = Some(value);
         self
     }
 }
@@ -658,7 +917,9 @@ impl CreateInitialWindow {
 /// - The server sends `session_created` only once every window in `initial_windows` is ready, so
 ///   no client sees a half-built session. If any window fails, the server closes the session and
 ///   its blocks, and the call fails.
-/// - The calling client becomes the owner of every block in the initial windows.
+/// - The blocks in the initial windows start with no owner, because the calling client can't be
+///   attached to a session that doesn't exist yet. To own them, call `session.attach` and then
+///   `session.own_block`.
 /// - The call doesn't attach the connection to the new session. Call `session.attach` to receive
 ///   its events.
 /// - If a layout is malformed, the call fails with `bad_request` before any block is created. A
@@ -699,6 +960,11 @@ pub struct Create {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub initial_windows: Vec<CreateInitialWindow>,
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 impl Create {
@@ -707,6 +973,7 @@ impl Create {
         Self {
             label: Default::default(),
             initial_windows: Default::default(),
+            idempotency_key: Default::default(),
         }
     }
 
@@ -721,6 +988,14 @@ impl Create {
     /// of them fails, the server creates no session.
     pub fn initial_windows(mut self, value: impl IntoIterator<Item = CreateInitialWindow>) -> Self {
         self.initial_windows = value.into_iter().collect();
+        self
+    }
+
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    pub fn idempotency_key(mut self, value: impl Into<String>) -> Self {
+        self.idempotency_key = Some(value.into());
         self
     }
 }
@@ -754,6 +1029,10 @@ pub struct Block {
     /// The window the block is in. Left out when the block is detached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_id: Option<String>,
+    /// The layer the block is in, as session.view and session.set_layer_state name it. Left out
+    /// when the block is detached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<String>,
     /// The client that owns the block. Left out when the block has no owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
@@ -878,6 +1157,19 @@ impl crate::api::Method for DescribeBlock {
 ///   program running in it, as closing a terminal window does.
 /// - The call returns once the session has closed. `session_destroyed` is the last event about
 ///   the session, though a `client_script_events_dropped` event for it can still follow.
+/// - If `undoable_for_secs` is above zero, the caller is attached to the session with
+///   `session.attach` or `session.bootstrap`, and the session has a window, the server instead
+///   keeps the session for that many seconds, 600 at most, hidden, with its blocks running, so
+///   that `client.undo_close` can bring it back. To every client it is destroyed all the same:
+///   every client is detached, `session_destroyed` goes out, and requests that name it fail with
+///   `session_not_found`.
+/// - A session kept for undo sends no `block_closed` events, either when it is destroyed or later
+///   when the server closes it for good. `session_destroyed` is always the last event about a
+///   session, so a client that tracks blocks should treat it as the close of every block in the
+///   session.
+/// - If `client.undo_close` brings the session back, the server sends `session_created` for it
+///   but no `block_created` events. Call `session.list_blocks` or `session.attach` to learn its
+///   blocks.
 /// - The connection must be attached to the session, with `session.attach`, `session.bootstrap`,
 ///   or `session.attach_all`, or the call fails with `conflict`.
 /// - If `session_id` names no session, the call fails with `session_not_found`.
@@ -896,6 +1188,13 @@ impl crate::api::Method for DescribeBlock {
 pub struct Destroy {
     /// The session to destroy. Every block in it closes.
     pub session_id: String,
+    /// How many seconds to hold the session, hidden, so that the calling client can bring it back
+    /// with client.undo_close. Send it when a person destroyed the session. Zero, or leaving it
+    /// out, closes at once. The server holds for at most 600 seconds, however many are asked for.
+    /// It only has an effect for a client attached to the session, and for a session that has a
+    /// window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undoable_for_secs: Option<i64>,
 }
 
 impl Destroy {
@@ -903,7 +1202,18 @@ impl Destroy {
     pub fn new(session_id: impl Into<String>) -> Self {
         Self {
             session_id: session_id.into(),
+            undoable_for_secs: Default::default(),
         }
+    }
+
+    /// How many seconds to hold the session, hidden, so that the calling client can bring it back
+    /// with client.undo_close. Send it when a person destroyed the session. Zero, or leaving it
+    /// out, closes at once. The server holds for at most 600 seconds, however many are asked for.
+    /// It only has an effect for a client attached to the session, and for a session that has a
+    /// window.
+    pub fn undoable_for_secs(mut self, value: i64) -> Self {
+        self.undoable_for_secs = Some(value);
+        self
     }
 }
 
@@ -1122,7 +1432,8 @@ impl Bounds {
 /// - `bounds` is measured from the window's top-left corner. Its width and height must be greater
 ///   than 0.
 /// - The new layer is in the block's own window, in front of every other floating layer there.
-/// - Focus and the active window don't change. If the window was zoomed, the zoom ends.
+/// - Focus and the active window don't change. If the block was the zoomed block of the window's
+///   layout, that zoom ends, because the block has left the layout. Any other zoom stays.
 /// - Floating the last block of a window's layout leaves the layout empty. The window stays open,
 ///   and its layer of kind `tiled` in `session.view` keeps the same `layer_id`.
 /// - If the session doesn't exist, the call fails with `session_not_found`. If `block_id` names a
@@ -1180,8 +1491,10 @@ pub struct FocusBlockResponse {
 
 /// Focus a block, and make its window the active window if it isn't.
 ///
-/// - The block can be in the window's layout or in a floating layer. If it isn't already its
-///   window's focused block, any zoom in that window ends.
+/// - The block can be in the window's layout or in a floating layer.
+/// - A zoomed block of a floating layer loses its zoom when focus moves to any other block. A
+///   zoomed block of the window's layout loses it only when focus moves to a different block of
+///   that layout, and stays zoomed behind a floating layer that takes focus.
 /// - If the block already has focus in the active window, the call changes nothing.
 /// - If the session doesn't exist, the call fails with `session_not_found`. If `block_id` names a
 ///   block that isn't in any window, including a detached block, it fails with `not_found`.
@@ -1252,7 +1565,7 @@ pub enum Direction {
 ///   window, floating layers included, by where each appears on screen. When two blocks are
 ///   equally close, the one in front wins.
 /// - If no block lies in `direction`, focus doesn't change and the call still succeeds. Moving
-///   focus ends any zoom in the window.
+///   focus ends a zoom as `session.focus_block` describes.
 /// - If the session doesn't exist, the call fails with `session_not_found`. If the session has no
 ///   windows, it fails with `conflict`.
 ///
@@ -1316,7 +1629,7 @@ pub struct FocusNextPaneResponse {
 /// - Blocks are in layout order: the window's layout first, reading each split's `before` side
 ///   ahead of its `after` side, then each floating layer from back to front.
 /// - If there's no next block, focus doesn't change and the call still succeeds. Moving focus
-///   ends any zoom in the window.
+///   ends a zoom as `session.focus_block` describes.
 /// - If the session doesn't exist, the call fails with `session_not_found`. If the session has no
 ///   windows, it fails with `conflict`.
 ///
@@ -1431,7 +1744,7 @@ pub struct FocusPreviousPaneResponse {
 /// - Blocks are in layout order: the window's layout first, reading each split's `before` side
 ///   ahead of its `after` side, then each floating layer from back to front.
 /// - If there's no previous block, focus doesn't change and the call still succeeds. Moving focus
-///   ends any zoom in the window.
+///   ends a zoom as `session.focus_block` describes.
 /// - If the session doesn't exist, the call fails with `session_not_found`. If the session has no
 ///   windows, it fails with `conflict`.
 ///
@@ -1662,6 +1975,10 @@ pub struct ListBlocksResponse {
 /// - Treat a `placement` you don't recognize like `detached`. The block exists and you can call
 ///   its methods, but don't assume where it is shown.
 /// - Blocks are sorted by `block_id`.
+/// - A placed block has a `window_id`, the window it is in, and a `layer_id`, the layer that
+///   holds it. A pane of the window's own layout is in the window's tiled layer. Pass `layer_id`
+///   to `session.set_layer_state` to hide or show a floating pane. A detached block has neither.
+///   Older servers leave `layer_id` out.
 /// - To see where each block sits in its window and which one has focus, call `session.view`.
 ///
 /// Wire method: `session.list_blocks`.
@@ -1698,11 +2015,11 @@ impl crate::api::Method for ListBlocks {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 pub struct Principal {
     /// How the server identified the client: 'peer' (Unix socket credentials), 'windows_peer'
-    /// (named pipe credentials), 'tailscale' (a Tailscale login), or 'anonymous' (not identified).
-    /// Show a kind you don't know by its name.
+    /// (named pipe credentials), 'tailscale' (a Tailscale login), 'paired_device' (a paired
+    /// device), or 'anonymous' (not identified). Show a kind you don't know by its name.
     pub kind: String,
-    /// How the client first reached Rex: 'unix', 'named_pipe', 'tcp', or 'tailscale'. A login
-    /// server passes it on unchanged.
+    /// How the client first reached Rex: 'unix', 'named_pipe', 'tcp', 'tailscale', or 'pairing'. A
+    /// login server passes it on unchanged. Show a transport you don't know by its name.
     pub transport: String,
     /// A readable name for the client, such as uid 501 or alice@example.com. It can be out of date
     /// or shared, so compare uid, sid, or user_id instead.
@@ -1765,10 +2082,12 @@ pub struct Info {
     /// client didn't say. Treat a platform you don't know as other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
-    /// The program's name, such as Rex.app or rex.
+    /// The program's name, such as Rex.app or rex. If it is longer than 256 bytes, the server keeps
+    /// only the first 256.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// The program's version, as the program prints it, such as 1.6.0.
+    /// The program's version, as the program prints it, such as 1.6.0. If it is longer than 256
+    /// bytes, the server keeps only the first 256.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     /// The client's label, such as studio. Two clients can share a label.
@@ -1984,7 +2303,9 @@ pub struct MoveBlockResponse {
 /// - The block and the anchor can be in different windows or layers.
 /// - If the block had focus in its window, focus moves with it and its new window becomes active.
 ///   A detached block doesn't take focus.
-/// - Zoom ends in every window the move changes.
+/// - A zoom follows its block. Moving another block doesn't end it. Moving the zoomed block of
+///   the window's layout to a floating layer or another window ends its zoom. A zoomed block that
+///   keeps focus in a floating layer stays zoomed.
 /// - If the move empties a floating layer, the server removes it. If it empties a whole window,
 ///   the server closes the window. A window's layout that empties while the window still has
 ///   floating layers stays, with the same `layer_id`.
@@ -2156,7 +2477,8 @@ pub struct NewBlockResponse {
 /// - The server passes `options` to the flavor's creator unchanged.
 /// - The block starts detached: it runs, sends events, and answers method calls, but no window
 ///   shows it. `session.move_block` can place it beside a block that is in a window.
-/// - The calling client becomes the block's owner.
+/// - If the calling client is attached to the session, it becomes the block's owner. Otherwise
+///   the block has no owner until an attached client claims it with `session.own_block`.
 /// - A malformed `flavor` or `label` fails with `bad_request`. A flavor that no creator provides
 ///   fails with `not_found`.
 /// - If the server already has as many blocks as it allows, the call fails with `conflict`.
@@ -2187,6 +2509,11 @@ pub struct NewBlock {
     /// The block's label, up to 128 characters. Defaults to the flavor's short name, such as shell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 impl NewBlock {
@@ -2197,6 +2524,7 @@ impl NewBlock {
             flavor: flavor.into(),
             options: Default::default(),
             label: Default::default(),
+            idempotency_key: Default::default(),
         }
     }
 
@@ -2210,6 +2538,14 @@ impl NewBlock {
     /// The block's label, up to 128 characters. Defaults to the flavor's short name, such as shell.
     pub fn label(mut self, value: impl Into<String>) -> Self {
         self.label = Some(value.into());
+        self
+    }
+
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    pub fn idempotency_key(mut self, value: impl Into<String>) -> Self {
+        self.idempotency_key = Some(value.into());
         self
     }
 }
@@ -2246,6 +2582,9 @@ pub struct NewLayerResponse {
 /// - `layout` always starts new blocks. To move a block that is already in a window's layout into
 ///   a floating layer, use `session.float_block`.
 /// - The new layer starts in front of every other floating layer in the window.
+/// - A zoomed block of the window's layout stays zoomed behind the new layer, whether or not
+///   `focus` is set. A zoomed block of another floating layer loses its zoom only if `focus`
+///   takes focus from it.
 /// - Either the whole layout is created or none of it is. If a block fails to start, the server
 ///   closes the blocks it already started, and the call fails.
 /// - If the session doesn't exist, the call fails with `session_not_found`. If `window_id` names
@@ -2291,6 +2630,11 @@ pub struct NewLayer {
     /// Whether to make the window active and focus the first new block. Defaults to false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<bool>,
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 impl NewLayer {
@@ -2302,6 +2646,7 @@ impl NewLayer {
             bounds,
             layout: Some(layout),
             focus: Default::default(),
+            idempotency_key: Default::default(),
         }
     }
 
@@ -2314,6 +2659,14 @@ impl NewLayer {
     /// Whether to make the window active and focus the first new block. Defaults to false.
     pub fn focus(mut self, value: bool) -> Self {
         self.focus = Some(value);
+        self
+    }
+
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    pub fn idempotency_key(mut self, value: impl Into<String>) -> Self {
+        self.idempotency_key = Some(value.into());
         self
     }
 }
@@ -2352,7 +2705,9 @@ pub struct NewSplitResponse {
 /// - In a `split` node, `direction` is `horizontal` to put `before` on the left of `after`, or
 ///   `vertical` to put it on top. `ratio` is the fraction of the space that `before` gets,
 ///   greater than 0 and less than 1. It defaults to 0.5.
-/// - Any zoom in the window ends, whether or not `focus` is set.
+/// - A new split doesn't end a zoom by itself. If `focus` is set, focus moves to the new block,
+///   and that ends a zoom as `session.focus_block` describes. Without `focus`, a zoomed block
+///   stays zoomed and the new blocks are hidden behind it.
 /// - If `anchor_id` is a split ID, the new split takes that split's place. The old split, with
 ///   everything under it, goes on one side and `layout` on the other. Anchoring a layer's top
 ///   split makes the new blocks span the whole layer. A layer with one block has no split, so
@@ -2420,6 +2775,11 @@ pub struct NewSplit {
     /// Whether to make the anchor's window active and focus the first new block. Defaults to false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<bool>,
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 impl NewSplit {
@@ -2439,6 +2799,7 @@ impl NewSplit {
             ratio: Default::default(),
             layout: Some(layout),
             focus: Default::default(),
+            idempotency_key: Default::default(),
         }
     }
 
@@ -2466,6 +2827,14 @@ impl NewSplit {
     /// Whether to make the anchor's window active and focus the first new block. Defaults to false.
     pub fn focus(mut self, value: bool) -> Self {
         self.focus = Some(value);
+        self
+    }
+
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    pub fn idempotency_key(mut self, value: impl Into<String>) -> Self {
+        self.idempotency_key = Some(value.into());
         self
     }
 }
@@ -2553,6 +2922,11 @@ pub struct NewWindow {
     /// window always makes the new one active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<bool>,
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 impl NewWindow {
@@ -2563,6 +2937,7 @@ impl NewWindow {
             window_label: Default::default(),
             layout: Default::default(),
             focus: Default::default(),
+            idempotency_key: Default::default(),
         }
     }
 
@@ -2585,6 +2960,14 @@ impl NewWindow {
     /// window always makes the new one active.
     pub fn focus(mut self, value: bool) -> Self {
         self.focus = Some(value);
+        self
+    }
+
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    pub fn idempotency_key(mut self, value: impl Into<String>) -> Self {
+        self.idempotency_key = Some(value.into());
         self
     }
 }
@@ -3044,8 +3427,9 @@ pub struct SetLayerStateResponse {
 ///   running, and it keeps its bounds and its place in the stack. `state` is left out for a
 ///   normal layer.
 /// - Minimizing the layer that has focus moves focus to the layer used before it, or to the
-///   nearest visible pane, and clears zoom. Returning a layer to normal leaves focus where it is.
-///   Setting the state the layer already has changes nothing.
+///   nearest visible pane. That ends a zoom in the layer. A zoomed block of the window's layout
+///   stays zoomed unless focus lands on a different block of that layout. Returning a layer to
+///   normal leaves focus where it is. Setting the state the layer already has changes nothing.
 /// - A window must keep a visible pane, so minimizing the layer that holds its last visible panes
 ///   fails with `bad_request`.
 /// - If the session doesn't exist, the call fails with `session_not_found`. If `layer_id` names
@@ -3189,6 +3573,9 @@ pub struct SwapBlocksResponse {
 ///   stay the same.
 /// - If one of the blocks has focus in the active window, focus follows it to its new place, and
 ///   that place's window becomes active.
+/// - A zoom follows its block, so the other block doesn't take it over. A zoomed block stays
+///   zoomed if it is still where its zoom allows: in the window's layout for that zoom, or
+///   focused in a floating layer. Otherwise the zoom ends.
 /// - If the session doesn't exist, the call fails with `session_not_found`. If `block_id` and
 ///   `other_block_id` are the same, it fails with `bad_request`. If either block isn't in any
 ///   window, including a detached block, it fails with `not_found`.
@@ -3235,6 +3622,106 @@ impl SwapBlocks {
 impl crate::api::Method for SwapBlocks {
     const NAME: &'static str = "session.swap_blocks";
     type Response = SwapBlocksResponse;
+}
+
+/// The result of [`TransferWindow`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct TransferWindowResponse {
+    /// The revision of the session the window left, after it left.
+    pub revision: u64,
+    /// The revision of the destination session, after the window arrived.
+    pub to_revision: u64,
+}
+
+/// Move a window, with its blocks still running, to another session.
+///
+/// - The window keeps its ID, label, layout, focused block and zoom, and its blocks keep their
+///   IDs and go on running. A terminal keeps its program and its scrollback.
+/// - The session the window leaves sends `window_closed` and a `block_closed` for each block,
+///   with `reason` set to `request`, as if the window had closed. The destination sends a
+///   `block_created` for each block and then `window_created`. A client that is attached to both
+///   sees the same IDs close in one and open in the other.
+/// - Streams opened on the window's blocks through the session it left end. Open them again
+///   through the destination session.
+/// - The calling client becomes the owner of the blocks if it is attached to the destination
+///   session. Otherwise they have no owner until a client claims them.
+/// - A program already running in a terminal keeps the `REX_SESSION` value it started with, which
+///   names the session the window left.
+/// - If the window's session has no other window, it is left with none, as after
+///   `session.close_window`.
+/// - To reorder windows within one session, use `session.move_window`. If `to_session_id` equals
+///   `session_id`, the call fails with `bad_request`.
+/// - If the destination already has its maximum number of windows, or a block of the window is
+///   still starting or is being moved by another call, the call fails with `conflict` and the
+///   window stays where it is.
+/// - If either session doesn't exist, the call fails with `session_not_found`, and the message
+///   says which one. If `window_id` isn't in the session, or `before_window_id` isn't in the
+///   destination, it fails with `not_found`.
+///
+/// Wire method: `session.transfer_window`.
+///
+/// # Example
+///
+/// ```json
+/// {
+///   "session_id": "session:01234567-89ab-cdef-0123-456789abcde1",
+///   "window_id": "window:01234567-89ab-cdef-0123-456789abcde3",
+///   "to_session_id": "session:01234567-89ab-cdef-0123-456789abcde2"
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+#[non_exhaustive]
+pub struct TransferWindow {
+    /// The session that holds the window.
+    pub session_id: String,
+    /// The window to move.
+    pub window_id: String,
+    /// The session to move the window to. It must be a different session.
+    pub to_session_id: String,
+    /// The window in the destination session to place it just before. Leave it out to put the
+    /// window at the end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_window_id: Option<String>,
+    /// Whether to make the window the destination session's active window. Defaults to false. A
+    /// session with no active window always makes it active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<bool>,
+}
+
+impl TransferWindow {
+    /// Creates a `TransferWindow` with its required fields.
+    pub fn new(
+        session_id: impl Into<String>,
+        window_id: impl Into<String>,
+        to_session_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            window_id: window_id.into(),
+            to_session_id: to_session_id.into(),
+            before_window_id: Default::default(),
+            focus: Default::default(),
+        }
+    }
+
+    /// The window in the destination session to place it just before. Leave it out to put the
+    /// window at the end.
+    pub fn before_window_id(mut self, value: impl Into<String>) -> Self {
+        self.before_window_id = Some(value.into());
+        self
+    }
+
+    /// Whether to make the window the destination session's active window. Defaults to false. A
+    /// session with no active window always makes it active.
+    pub fn focus(mut self, value: bool) -> Self {
+        self.focus = Some(value);
+        self
+    }
+}
+
+impl crate::api::Method for TransferWindow {
+    const NAME: &'static str = "session.transfer_window";
+    type Response = TransferWindowResponse;
 }
 
 /// How this node divides in two. Set only when block_id isn't.
@@ -3332,10 +3819,16 @@ pub struct Window {
     /// the window has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focused_block_id: Option<String>,
-    /// The block zoomed to fill the window, if any. Layouts keep their normal sizes, so draw this
-    /// block over the whole window.
+    /// The focused block, if it is zoomed to fill the window. If it equals tiled_zoomed_block_id,
+    /// draw it as that field says. Otherwise it is in a floating layer, so draw it over the whole
+    /// window, in front of every layer. Layouts keep their normal sizes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zoomed_block_id: Option<String>,
+    /// The block of the tiled layer zoomed to fill the window, if any. Focus can be on it or in a
+    /// floating layer. Draw it over the whole window, behind the floating layers. Layouts keep
+    /// their normal sizes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tiled_zoomed_block_id: Option<String>,
     /// The window's layers, from back to front. The first is the tiled layer, which holds the
     /// window's layout and fills the window.
     #[serde(default, deserialize_with = "crate::api::nullable")]
@@ -3345,8 +3838,9 @@ pub struct Window {
 /// The result of [`View`].
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 pub struct ViewResponse {
-    /// The view's revision. It goes up by one with every change, so a larger revision is a newer
-    /// view of the session.
+    /// The view's revision. A larger revision is a newer view of the session, even across a server
+    /// restart. It goes up by one with each change, and jumps ahead when a restarted server
+    /// restores the session.
     pub revision: u64,
     /// The session's ID.
     #[serde(default)]
@@ -3428,8 +3922,16 @@ pub struct ZoomBlockResponse {
 ///
 /// - With `block_id`, the server first focuses the block and makes its window active, as
 ///   `session.focus_block` does. With `window_id`, focus and the active window don't change.
-/// - Zoom changes only what is shown. The layout stays the same, and the zoom ends when focus
-///   moves to another block in the window.
+/// - A window has two zooms, one for its layout and one for its floating layers, and both can be
+///   on at once. The call changes the one for the layer the block is in. `session.view` reports
+///   them as `tiled_zoomed_block_id` and `zoomed_block_id`.
+/// - A zoomed block of the window's layout is shown behind the floating layers. It stays zoomed
+///   while a floating layer has focus, and the zoom ends when focus moves to a different block of
+///   the layout. A zoomed block of a floating layer is shown in front of everything, and its zoom
+///   ends when focus moves to any other block.
+/// - Zoom changes only what is shown. The layout stays the same. A change to a layout, such as a
+///   new split, doesn't end a zoom unless it moves focus as above or takes the zoomed block out
+///   of the window's layout.
 /// - If the session doesn't exist, the call fails with `session_not_found`. If `block_id` names a
 ///   block that isn't in any window, or `window_id` names a window that isn't in the session, it
 ///   fails with `not_found`. Sending both fails with `bad_request`.

@@ -1,5 +1,5 @@
 project:
-  name: rex-linux
+  name: rex-rune
   type: desktop
   description: Unofficial native Linux client for Rex terminal servers, written in Rust on Rune.
   repo: https://github.com/shuv1337/rex-rune
@@ -29,14 +29,14 @@ verify:
       requires_env: []
       optional: false
     - id: build-release
-      run: ["cargo", "build", "--locked", "--offline", "--release", "--bin", "rex-linux"]
+      run: ["cargo", "build", "--locked", "--offline", "--release", "--bin", "rex-rune"]
       cwd: .
       timeout_s: 2400
       expect_exit: 0
       requires_env: [CARGO_HOME, RUSTUP_HOME, GHOSTTY_SOURCE_DIR]
       optional: false
     - id: app-help
-      run: ["./target/release/rex-linux", "--help"]
+      run: ["./target/release/rex-rune", "--help"]
       cwd: .
       timeout_s: 30
       expect_exit: 0
@@ -78,13 +78,15 @@ verify:
       requires_env: [CARGO_HOME, RUSTUP_HOME]
       optional: true
     - id: scripts-compile
-      run: ["python3", "-m", "py_compile", "scripts/readme-screenshot.py", "scripts/docs-captures.py", "scripts/x11-smoke.py", "scripts/wayland-seat-smoke.py", "scripts/connection-only-smoke.py", "scripts/revision8-check.py", "scripts/rune-acceptance-x11.py", "scripts/chrome-spike-x11.py", "scripts/mouse-check.py", "scripts/demo-record.py"]
+      run: ["python3", "-m", "py_compile", "scripts/readme-screenshot.py", "scripts/readme-gallery.py", "scripts/docs-captures.py", "scripts/x11-smoke.py", "scripts/wayland-seat-smoke.py", "scripts/connection-only-smoke.py", "scripts/rune-acceptance-x11.py", "scripts/chrome-spike-x11.py", "scripts/mouse-check.py", "scripts/demo-record.py"]
       cwd: .
       timeout_s: 60
       expect_exit: 0
       requires_env: []
       optional: false
 
+# Native X11 captures: scripts/readme-gallery.py; provenance in docs/readme-captures.md.
+# WTFM's web-only capture planner does not model Rune desktop windows.
 capture:
   terminal: []
 

@@ -12,7 +12,6 @@
 //!
 //! Scroll frame benchmark (50 sticky sections, `--profile perf`):
 //!   cargo run --profile perf -p rune --example sticky -- --bench
-use std::time::Instant;
 
 use rune::tok::{self, type_};
 use rune::{
@@ -108,7 +107,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             .stuck_shadow(divider)
             .stuck_shadow(drop)
             .on_drawn_layout(move |st: &mut State, r| st.stuck_px[i] = r[1])
-            .on_press_tx(move |st: &mut State, tx: &mut Tx| {
+            .on_press(move |st: &mut State, tx: &mut Tx| {
                 st.collapsed[i] = !st.collapsed[i];
                 tx.keep_on_screen(&keep_key);
             })
@@ -218,12 +217,12 @@ fn run_bench() {
         let mut us = Vec::with_capacity(240);
         for step in 0..240 {
             let dy = if (step / 120) % 2 == 0 { -35.0 } else { 35.0 };
-            let t0 = Instant::now();
+            let t0 = rune::time::now();
             rt.wheel(320.0, 240.0, dy);
             rt.frame(1.0 / 120.0);
             us.push(t0.elapsed().as_secs_f64() * 1e6);
         }
-        us.sort_by(|a, b| a.total_cmp(b));
+        us.sort_unstable_by(f64::total_cmp);
         let median = us[us.len() / 2];
         let p95 = us[(us.len() * 95) / 100];
         println!("BENCH case={label} frames={} median_us={median:.1} p95_us={p95:.1}", us.len());

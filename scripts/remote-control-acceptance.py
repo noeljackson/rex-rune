@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Remote UI acceptance on two disposable Rex servers and a private Xvfb.
 
-Requires rex (API 12 or 13), Xvfb, openbox, xdotool, ImageMagick and a built client
+Requires rex (API 12 or newer), Xvfb, openbox, xdotool, ImageMagick and a built client
 (REX_BIN). Uses ~/.cache/agent-ws, private HOME/XDG/config/socket paths and an
 explicit REX_SERVER with autostart disabled. Never uses installed Rex servers,
 packages or units. If sshd can run as this user, host B uses a real private SSH
@@ -12,22 +12,19 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import pwd
-import shlex
 import shutil
-import socket
 import subprocess
 import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = os.environ.get("REX_BIN", str(ROOT / "target/release/rex-linux"))
+BINARY = os.environ.get("REX_BIN", str(ROOT / "target/release/rex-rune"))
 REX = shutil.which("rex")
 EXPECTED_REVISION = os.environ.get("REX_EXPECT_REVISION")
 LABEL = "remote-accept"
 for tool in ("rex", "Xvfb", "openbox", "xdotool", "import"):
     assert shutil.which(tool), f"{tool} required"
-base = Path.home() / ".cache/agent-ws"
+base = Path(os.environ.get("REX_ACCEPT_BASE", Path.home() / ".cache/agent-ws"))
 base.mkdir(parents=True, exist_ok=True)
 work = Path(tempfile.mkdtemp(prefix="rex-remote-", dir=base))
 for name in ("home", "config", "state", "runtime", "cache", "captures", "bin"):
@@ -47,6 +44,9 @@ os.environ["PATH"] = str(work / "bin") + os.pathsep + os.environ["PATH"]
 spec = importlib.util.spec_from_file_location("accept", ROOT / "scripts/rune-acceptance-x11.py")
 accept = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(accept)
+spec = importlib.util.spec_from_file_location("private_sshd", ROOT / "scripts/private_ssh.py")
+private_sshd = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(private_sshd)
 processes = []
 desk = None
 
@@ -106,53 +106,12 @@ def perform(host, action, args=None, error=None, direct=False, **context):
 
 
 def private_ssh():
-    sshd, ssh, keygen = (shutil.which(tool) for tool in ("sshd", "ssh", "ssh-keygen"))
-    if not all((sshd, ssh, keygen)):
-        print("SKIP SSH: sshd/ssh/ssh-keygen not available; using two local sockets", flush=True)
+    started = private_sshd.start(work)
+    if isinstance(started, str):
+        print(f"SKIP SSH: {started}; using two local sockets", flush=True)
         return endpoints[1]
-    for name in ("host-key", "client-key"):
-        subprocess.run([keygen, "-q", "-t", "ed25519", "-N", "", "-f", str(work / name)], check=True)
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
-    user = pwd.getpwuid(os.getuid()).pw_name
-    server_config = work / "sshd_config"
-    server_config.write_text(f"""ListenAddress 127.0.0.1
-Port {port}
-HostKey {work}/host-key
-PidFile {work}/sshd.pid
-AuthorizedKeysFile {work}/client-key.pub
-StrictModes no
-UsePAM no
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-AllowUsers {user}
-AllowTcpForwarding yes
-AllowStreamLocalForwarding yes
-""")
-    client_config = work / "ssh_config"
-    client_config.write_text(f"""Host *
-  IdentityFile {work}/client-key
-  IdentitiesOnly yes
-  UserKnownHostsFile {work}/known_hosts
-  GlobalKnownHostsFile /dev/null
-  StrictHostKeyChecking accept-new
-  BatchMode yes
-  ConnectTimeout 2
-""")
-    server = subprocess.Popen([sshd, "-D", "-e", "-f", str(server_config)],
-                              stdout=(work / "sshd.log").open("w"), stderr=subprocess.STDOUT)
+    server, port, user = started
     processes.append(server)
-    time.sleep(.4)
-    test = subprocess.run([ssh, "-F", str(client_config), "-p", str(port), f"{user}@127.0.0.1", "true"],
-                          capture_output=True, text=True, timeout=5)
-    if test.returncode:
-        (work / "ssh-check.log").write_text(test.stderr)
-        stop(server)
-        print("SKIP SSH: private sshd cannot authenticate; see ssh-check.log and sshd.log. Using two local sockets.", flush=True)
-        return endpoints[1]
-    (work / "bin/ssh").write_text(f"#!/bin/sh\nexec {shlex.quote(ssh)} -F {shlex.quote(str(client_config))} \"$@\"\n")
-    (work / "bin/ssh").chmod(0o755)
     print("PASS real private SSH server and disposable-key authentication", flush=True)
     return f"ssh://{user}@127.0.0.1:{port}{work}/b.sock"
 
@@ -161,7 +120,7 @@ try:
     print("Private remote-control artifacts:", work, flush=True)
     version = subprocess.check_output([REX, "version", "--json"], text=True)
     revision = json.loads(version)["api_revision"]
-    assert revision in (12, 13), version
+    assert revision >= 12, version
     if EXPECTED_REVISION:
         assert revision == int(EXPECTED_REVISION), version
     (work / "version.txt").write_text(version)
@@ -188,14 +147,24 @@ try:
     app, window = desk.launch(sessions[0], workspace, log=(work / "client-off.log").open("w"))
     for i in range(2):
         wait(lambda: client_id(i), f"host {i} did not register actions")
-    declaration = next((a for a in api(1, "client.inspect", client_id=client_id(1))["actions"] if a["name"] == "session.select"), None)
+    actions = api(1, "client.inspect", client_id=client_id(1))["actions"]
+    declaration = next((a for a in actions if a["name"] == "session.select"), None)
     if declaration:
         assert declaration["args"]["required"] == ["session_id"]
         assert "window_id" in declaration["args"]["properties"]
+    mute_decl = next((a for a in actions if a["name"] == "client.tab.mute"), None)
+    assert mute_decl is not None, "client.tab.mute not advertised"
+    assert mute_decl["args"]["additionalProperties"] is False
+    for prop in ("window_id", "session_id", "muted"):
+        assert prop in mute_decl["args"]["properties"], mute_decl
+    assert "Not available remotely" not in (mute_decl.get("description") or "")
     title = desk.x("getwindowname", window)
     perform(1, "client.tab.next", error="Remote control is off")
+    off_window = api(1, "session.view", session_id=sessions[1])["windows"][0]["window_id"]
+    perform(1, "client.tab.mute", {"window_id": off_window, "muted": True}, error="Remote control is off", direct=True)
+    assert "muted_tabs" not in json.loads(workspace.read_text())
     assert desk.x("getwindowname", window) == title
-    print("PASS schema advertised, client-label targeting and default-off refusal without navigation", flush=True)
+    print("PASS schema advertised (including client.tab.mute), client-label targeting and default-off refusal without navigation", flush=True)
     stop(app)
     config = json.loads(workspace.read_text())
     # The old abruptly stopped client remains in the server reconnect grace period.
@@ -222,15 +191,19 @@ try:
     else:
         perform(active, "client.tab.goto", {"index": 2})
     wait(lambda: view()["active_window_id"] == windows[1], "second tab not selected")
+    time.sleep(.2)  # Part 1 replies on dispatch, before the UI applies navigation acknowledgement.
     perform(active, "pane.focus", {"direction": "right"})
     perform(active, "pane.zoom")
     perform(active, "pane.zoom")
     perform(active, "pane.scroll", {"lines": -10})
-    for action, args, index in [("client.tab.goto", {"index": 2}, 1),
+    tab_labels = ("first", "second", "last")
+    for action, args, index in [("client.tab.goto", {"index": 1}, 0),
+                                ("client.tab.goto", {"index": 2}, 1),
                                 ("client.tab.goto", {"index": -1 if declaration else 3}, 2),
                                 ("client.tab.previous", None, 1), ("client.tab.next", None, 2)]:
         perform(active, action, args)
-        wait(lambda: view()["active_window_id"] == windows[index], f"{action} did not focus expected tab")
+        wait(lambda: view()["active_window_id"] == windows[index] and tab_labels[index] in desk.x("getwindowname", window),
+             f"{action} did not focus expected tab")
     perform(active, "client.sidebar.toggle")
     perform(active, "client.sidebar.toggle")
     print("PASS all eight view-only actions, cross-host session/tab selection and goto -1" if declaration else
@@ -246,7 +219,7 @@ try:
         return api(active, "com.superlogical.terminal.format", session_id=sessions[active], block_id=block,
                    args={"format": "text", "trim": True, "unwrap": True})["content"]
     before_text = text()
-    for action, args, hint in [("client.tab.new", None, "Workspace control is off"), ("pane.paste", None, "rex send"),
+    for action, args, hint in [("client.tab.new", None, "rex window new"), ("pane.paste", None, "rex send"),
                                ("pane.send_key", {"key": "x"}, "rex send-key")]:
         perform(active, action, args, error=hint)
     assert len(view()["windows"]) == len(before["windows"])
@@ -254,11 +227,35 @@ try:
     print("PASS malformed/unknown/cross-host targets and dangerous actions refused without terminal changes", flush=True)
     desk.key("ctrl+comma")
     perform(active, "client.sidebar.toggle", error="dialog or popup")
-    # Settings is 816x680, centered under the 52 pt toolbar of the 1440x900 window (its corner
-    # is at 312, 136); the sixth navigation row is Remote Hosts, 102 pt in and 289 pt down from
+    # Scriptable tab mute (#163): works unattended on an off-screen host even with Settings open.
+    other = 1 - active
+    created = api(other, "session.new_window", session_id=sessions[other], window_label="worker-tab", layout=shell)
+    worker_win = created["window_id"]
+    perform(other, "client.tab.mute", {}, error="window_id and muted", direct=True)
+    perform(other, "client.tab.mute", {"window_id": worker_win}, error="window_id and muted", direct=True)
+    perform(other, "client.tab.mute", {"window_id": "window:missing", "muted": True}, error="does not exist", direct=True)
+    title_before_mute = desk.x("getwindowname", window)
+    perform(other, "client.tab.mute", {"window_id": worker_win, "muted": "true"})
+    assert desk.x("getwindowname", window) == title_before_mute, "remote mute must not change view"
+    def muted_windows():
+        return [m["window"] for m in json.loads(workspace.read_text()).get("muted_tabs", [])]
+    wait(lambda: worker_win in muted_windows(), "muted worker tab not persisted to workspace.json")
+    # Idempotent repeat succeeds cleanly.
+    perform(other, "client.tab.mute", {"window_id": worker_win, "muted": True}, direct=True)
+    # Unmute via CLI `rex do` removes it from persisted muted_tabs.
+    perform(other, "client.tab.mute", {"window_id": worker_win, "muted": "false"})
+    wait(lambda: worker_win not in muted_windows(), "unmuted worker tab still in workspace.json")
+    # Mute again, then closing the window prunes it cleanly.
+    perform(other, "client.tab.mute", {"session_id": sessions[other], "window_id": worker_win, "muted": True}, direct=True)
+    wait(lambda: worker_win in muted_windows(), "re-muted worker tab not persisted")
+    api(other, "session.close_window", session_id=sessions[other], window_id=worker_win)
+    wait(lambda: worker_win not in muted_windows(), "closed worker tab was not pruned from workspace.json")
+    print("PASS remote client.tab.mute: unattended with Settings open, off-screen host, persisted, idempotent, unmuted and pruned on close", flush=True)
+    # Settings is 816x680, centered under the 40 pt toolbar of the 1440x900 window (its corner
+    # is at 312, 130); the seventh navigation row is Remote Hosts, 102 pt in and 300 pt down from
     # that corner. `the_acceptance_scripts_settings_click_lands_on_remote_hosts` in
     # src/app/settings_tests.rs holds this point to that row.
-    desk.x("mousemove", "--window", window, 414, 425)
+    desk.x("mousemove", "--window", window, 414, 430)
     desk.x("click", 1)
     time.sleep(.4)
     desk.capture(window, "settings-remote-hosts")

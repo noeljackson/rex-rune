@@ -1,30 +1,29 @@
 //! Settings: a section list on the left and the chosen section's page on the right. Pages are
 //! built from `settings_kit` (sections, cards, rows and their controls).
+use super::settings_nav::{PAGE_INSET, header_height};
 use super::{
+    appearance::ChromeSlot,
     dialogs::modal_layer,
-    keycaps::{Chords, keycaps, spell},
     panel::{Intent, SettingsSection},
     settings_kit::{
-        NAV_WIDTH, PANEL_HEIGHT, PANEL_WIDTH, Segment, button, card, disclosure, footnote,
-        mono_footnote, page, row_frame, section, segmented, select_row, setting, stepper,
-        unavailable, value, value_popup, words,
+        INSET, NAV_WIDTH, PANEL_HEIGHT, PANEL_WIDTH, Segment, button, card, disclosure, footnote,
+        page, row_frame, section, section_with_action, segment_width, segmented_fixed, select_row,
+        select_row_with_notes, setting, setting_wide, stepper, theme_popup, unavailable,
     },
     theme::*,
     widgets::{Pill, glyph},
     workspace::Workspace,
 };
-use rex_linux::settings::{
-    NoticePosition, NotificationsConfig, PaneDensity, PaneHeader, RemoteAccess,
+use rex_rune::settings::{
+    NoticePosition, NotificationsConfig, PaneDensity, PaneHeader, TabPosition,
+    interface::{CloseConfirm, InterfaceConfig, ToolbarBehavior, UndoClose},
+    workspaces::MAX_WORKSPACES,
 };
-use rune::{Cursor, El, ScrollPos, ScrollSpec, Tx, col, el, row, text};
-use rune_kit::{IconButton, Switch, TextInput};
+use rune::{El, KeyEvent, PointerButton, ScrollPos, ScrollSpec, Tx, col, el, row, text};
+use rune_kit::Switch;
 
-/// The page's header row, above its scroll region.
-const HEADER: f32 = 56.;
 /// The least space between the dialog and the toolbar above it, and the window's bottom edge.
 const CLEARANCE: f32 = 12.;
-/// The page's inset from the section list and from the dialog's trailing edge.
-const PAGE_INSET: f32 = 20.;
 
 /// The Pane headers choices, in the order the control lists them.
 const PANE_HEADERS: [PaneHeader; 4] = [
@@ -34,115 +33,385 @@ const PANE_HEADERS: [PaneHeader; 4] = [
     PaneHeader::Hidden,
 ];
 
+const TOOLBARS: [ToolbarBehavior; 3] = [
+    ToolbarBehavior::Always,
+    ToolbarBehavior::OnHover,
+    ToolbarBehavior::Hidden,
+];
+
+/// The Close confirmation choices, in the order the control lists them.
+const CLOSE_CONFIRMS: [CloseConfirm; 3] = [
+    CloseConfirm::Always,
+    CloseConfirm::IfProgram,
+    CloseConfirm::Never,
+];
+const NO_UNDO_CLOSE_NOTE: &str = "Closes without undo are permanent.";
+const IF_PROGRAM_CLOSE_NOTE: &str = "Best effort. Undo close can bring it back.";
+const IF_PROGRAM_CLOSE_FOOTNOTE: &str = "If a program is running is a best-effort check. A \
+     close goes ahead without asking only when every pane it ends shows its shell, with nothing \
+     working or waiting for you. Undo close in Commands brings such a close back for up to 10 \
+     minutes, whatever the Undo Close time limit. Floating layers always ask. So do servers \
+     too old to hold a close that long.";
+const UNDO_CLOSE_FOOTNOTE: &str = "Undo close in Commands reopens the last close while Rex still \
+     holds it. Choosing the time needs Rex Server API 33 or later (Rex 1.0.2-preview.1 or \
+     newer). Rex servers on API 20 to 32 hold a close for 1 minute unless this is Off, and \
+     earlier servers cannot undo a close.";
+/// Said under the limit unless the footnote above it already says so.
+const SKIPPED_CLOSE_SENTENCE: &str = " A close that skipped its question under If a program is \
+     running is held for 10 minutes, whatever this limit.";
+
+fn pane_switch(
+    key: &str,
+    label: &str,
+    on: bool,
+    field: fn(&mut InterfaceConfig) -> &mut bool,
+) -> El {
+    Switch::new(on)
+        .flat()
+        .label(label.to_owned())
+        .hide_label()
+        .on_toggle(move |s: &mut Workspace| {
+            let value = field(&mut s.settings.interface);
+            *value = !*value;
+            s.save();
+        })
+        .build(palette().kit())
+        .key(key.to_owned())
+}
+
+fn appearance(s: &Workspace, percent: i32) -> El {
+    const MATCH_SYSTEM: &str = "Match system appearance";
+    const CUSTOM: &str = "Custom themes";
+    let follow = s.settings.match_system_appearance;
+    let picker = |slot, key, helper| {
+        let (_, theme) = s.chrome_choice(slot);
+        setting(slot.label(), helper, theme_popup(key, theme, slot))
+    };
+    let mut rows = vec![setting(
+        MATCH_SYSTEM,
+        "Switch between light and dark themes with the system.",
+        Switch::new(follow)
+            .flat()
+            .label(MATCH_SYSTEM)
+            .hide_label()
+            .on_toggle_tx(Workspace::toggle_system_appearance)
+            .build(palette().kit())
+            .key("match-system-appearance"),
+    )];
+    if follow {
+        super::settings_nav::index_row(
+            ChromeSlot::Manual.label(),
+            "Used when not matching the system.",
+        );
+        rows.push(picker(ChromeSlot::Light, "light-chrome-theme", ""));
+        rows.push(picker(ChromeSlot::Dark, "dark-chrome-theme", ""));
+    } else {
+        for slot in [ChromeSlot::Light, ChromeSlot::Dark] {
+            super::settings_nav::index_row(slot.label(), "Available when matching the system.");
+        }
+        rows.push(picker(
+            ChromeSlot::Manual,
+            "chrome-theme",
+            "Terminals take the matching theme until you choose one.",
+        ));
+    }
+    rows.push(setting(
+        "Interface zoom",
+        "Chrome and terminals together, from 70% to 150%.",
+        row()
+            .gap(8.)
+            .center_y()
+            .child(stepper(
+                "zoom",
+                format!("{percent}%"),
+                |s, tx| s.change_ui_scale(-1, tx),
+                |s, tx| s.change_ui_scale(1, tx),
+            ))
+            .child(if percent == 100 {
+                unavailable("zoom-reset", "Reset", "Already at 100%")
+            } else {
+                button("zoom-reset", "Reset", Pill::Neutral, |s, tx| {
+                    s.change_ui_scale(0, tx)
+                })
+            }),
+    ));
+    if super::platform::chrome::ROUND_WINDOW && s.own_frame {
+        const LABEL: &str = "Rounded window corners";
+        rows.push(setting(
+            LABEL,
+            "Square when maximized, full screen or tiled, and on X11 without a compositor.",
+            Switch::new(s.settings.interface.rounded_window_corners)
+                .flat()
+                .label(LABEL)
+                .hide_label()
+                .on_toggle_tx(|s: &mut Workspace, tx: &mut Tx| {
+                    let rounded = &mut s.settings.interface.rounded_window_corners;
+                    *rounded = !*rounded;
+                    tx.set_window_transparent(s.window_transparent());
+                    s.check_compositing();
+                    s.save();
+                    tx.instant();
+                })
+                .build(palette().kit())
+                .key("rounded-window-corners"),
+        ));
+    }
+    if super::platform::chrome::TRANSLUCENT_WINDOW {
+        const OPACITY: &str = "Background opacity";
+        const CELLS: &str = "Background opacity for coloured cells";
+        let percent = s.background_opacity_percent();
+        let opaque = s.background_opacity_setting() >= 1.;
+        rows.push(setting(
+            OPACITY,
+            "The window and terminal background. Opaque on X11 without a compositor.",
+            row()
+                .gap(8.)
+                .center_y()
+                .child(stepper(
+                    "background-opacity",
+                    format!("{percent}%"),
+                    |s, tx| s.change_background_opacity(-1, tx),
+                    |s, tx| s.change_background_opacity(1, tx),
+                ))
+                .child(if opaque {
+                    unavailable("background-opacity-reset", "Reset", "Already at 100%")
+                } else {
+                    button(
+                        "background-opacity-reset",
+                        "Reset",
+                        Pill::Neutral,
+                        |s, tx| s.change_background_opacity(0, tx),
+                    )
+                }),
+        ));
+        const CELLS_HELP: &str = "Cells a program colours take it too; inverse video stays opaque.";
+        if !opaque {
+            rows.push(setting(
+                CELLS,
+                CELLS_HELP,
+                Switch::new(s.settings.interface.background_opacity_cells)
+                    .flat()
+                    .label(CELLS)
+                    .hide_label()
+                    .on_toggle_tx(|s: &mut Workspace, tx: &mut Tx| {
+                        let cells = &mut s.settings.interface.background_opacity_cells;
+                        *cells = !*cells;
+                        s.save();
+                        tx.instant();
+                    })
+                    .build(palette().kit())
+                    .key("background-opacity-cells"),
+            ));
+        } else {
+            super::settings_nav::index_row(
+                CELLS,
+                "Available when Background opacity is below 100%.",
+            );
+        }
+    }
+    let dirs = rex_rune::platform::dirs::themes_dir_for(&s.settings_path);
+    let folder = super::downloads::tilde_in(&dirs, Some(&rex_rune::platform::dirs::home()));
+    let colour = rgb(if super::settings_nav::will_mark(CUSTOM) {
+        ink()
+    } else {
+        muted_on_card_inset()
+    });
+    let note = super::settings_nav::row(CUSTOM, &folder, row().w_full().px(INSET).gap(5.))
+        .child(text("Custom themes:").font(ui(11.5)).color(colour))
+        .child(
+            text(folder)
+                .font(mono(11.))
+                .color(colour)
+                .grow(1.)
+                .min_w(0.)
+                .wrap_anywhere()
+                .selectable(true),
+        );
+    section("Appearance", [card(rows), note])
+}
+
 fn interface(s: &Workspace) -> El {
+    let palette = palette();
+    let k = palette.kit();
     let percent = (s.settings.ui_scale * 100.).round() as i32;
+    let densities = [
+        Segment::new("Comfortable").icon(&PANES_APART),
+        Segment::new("Compact").icon(&PANES_JOINED),
+    ];
+    let positions = [
+        Segment::new("Top").icon(&TABS_TOP),
+        Segment::new("Sidebar").icon(&SIDEBAR),
+        Segment::new("By state").icon(&BY_STATE),
+    ];
+    let each = segment_width(densities.iter().chain(&positions));
+    let corner = match s.settings.notice_position {
+        NoticePosition::TopRight => 0,
+        NoticePosition::BottomRight => 1,
+    };
     page([
+        appearance(s, percent),
         section(
-            "Appearance",
+            "Toolbar",
             [
-                super::settings_preview::appearance(),
                 card([
-                    setting(
-                        "Theme",
-                        "Terminals take the matching theme until you choose one.",
-                        value_popup(
-                            "chrome-theme",
-                            s.settings.chrome_theme.name(),
-                            Intent::ChooseChrome,
-                        ),
+                    select_row(
+                        "toolbar-behavior",
+                        "Toolbar visibility",
+                        if s.unified_title {
+                            "Show on hover and Hidden keep only a title strip beside the window's \
+                             buttons, and in full screen give its row to the terminals."
+                        } else {
+                            "Show on hover and Hidden give its row to the terminals."
+                        },
+                        &["Always show", "Show on hover", "Hidden"],
+                        TOOLBARS
+                            .iter()
+                            .position(|t| *t == s.settings.interface.toolbar)
+                            .unwrap_or_default(),
+                        |s, i, tx| s.set_toolbar(TOOLBARS[i.min(TOOLBARS.len() - 1)], tx),
                     ),
                     setting(
-                        "Interface zoom",
-                        "Chrome and terminals together, from 70% to 150%.",
-                        row()
-                            .gap(8.)
-                            .center_y()
-                            .child(stepper(
-                                "zoom",
-                                format!("{percent}%"),
-                                |s, tx| s.change_ui_scale(-1, tx),
-                                |s, tx| s.change_ui_scale(1, tx),
-                            ))
-                            .child(button("zoom-reset", "Reset", Pill::Neutral, |s, tx| {
-                                s.change_ui_scale(0, tx)
-                            })),
+                        "Hide toolbar buttons",
+                        "Use Commands or keyboard shortcuts.",
+                        Switch::new(s.settings.interface.hide_toolbar_buttons)
+                            .flat()
+                            .label("Hide toolbar buttons")
+                            .hide_label()
+                            .on_toggle(|s: &mut Workspace| {
+                                s.settings.interface.hide_toolbar_buttons =
+                                    !s.settings.interface.hide_toolbar_buttons;
+                                s.reveal_tab_again = true;
+                                s.save();
+                            })
+                            .build(k)
+                            .key("hide-toolbar-buttons"),
                     ),
                 ]),
+                {
+                    let keys =
+                        s.shortcut_detail(super::toolbar_reveal::TOGGLE, &serde_json::Value::Null);
+                    let reveal = if keys.is_empty() {
+                        "Reveal toolbar, in Commands,".to_owned()
+                    } else {
+                        format!("Reveal toolbar ({keys}, and in Commands)")
+                    };
+                    footnote(format!("{reveal} floats the toolbar until run again. Window-manager Move and Close still work."))
+                        .key("toolbar-reveal-note")
+                },
             ],
         ),
         section(
-            "Toolbar",
-            [card([disclosure(
-                "customize-tabs",
-                "Customize tabs",
-                "Position and session sidebar",
-                "",
-                |s, tx| s.settings_open(SettingsSection::Tabs, "customize-tabs", tx),
-            )])],
-        ),
-        section(
             "Panes",
-            [card([
-                setting(
-                    "Pane density",
-                    "Compact joins panes edge to edge, with no gaps.",
-                    segmented(
-                        "pane-density",
-                        &[
-                            Segment::new("Compact").icon(&PANES_JOINED),
-                            Segment::new("Comfortable").icon(&PANES_APART),
-                        ],
-                        Some(usize::from(
-                            s.settings.pane_density == PaneDensity::Comfortable,
-                        )),
+            [
+                card([
+                    setting_wide(
+                        "Pane density",
+                        "Compact joins panes edge to edge, with no gaps.",
+                        segmented_fixed(
+                            "pane-density",
+                            each * 2.,
+                            &densities,
+                            Some(usize::from(s.settings.pane_density == PaneDensity::Compact)),
+                            |s, i, tx| {
+                                s.settings.pane_density =
+                                    [PaneDensity::Comfortable, PaneDensity::Compact][i];
+                                s.save();
+                                tx.instant();
+                            },
+                        ),
+                    ),
+                    select_row(
+                        "pane-header",
+                        "Pane headers",
+                        "Auto uses a row in Comfortable or shares a wide slot header.",
+                        &["Auto", "Always", "On hover", "Hidden"],
+                        PANE_HEADERS
+                            .iter()
+                            .position(|h| *h == s.settings.pane_header)
+                            .unwrap_or_default(),
                         |s, i, tx| {
-                            s.settings.pane_density = if i == 0 {
-                                PaneDensity::Compact
-                            } else {
-                                PaneDensity::Comfortable
+                            s.settings.pane_header = PANE_HEADERS[i.min(PANE_HEADERS.len() - 1)];
+                            // A header that was brought out by hand goes back with the old choice.
+                            s.header_reveal = Default::default();
+                            s.save();
+                            tx.instant();
+                        },
+                    ),
+                    select_row(
+                        "active-pane-outline",
+                        "Active pane outline",
+                        "Auto follows density. A single edge-to-edge pane has no outline.",
+                        &["Auto", "On", "Off"],
+                        match s.settings.interface.highlight_active_pane {
+                            None => 0,
+                            Some(true) => 1,
+                            Some(false) => 2,
+                        },
+                        |s, i, tx| {
+                            s.settings.interface.highlight_active_pane = match i {
+                                1 => Some(true),
+                                2 => Some(false),
+                                _ => None,
                             };
                             s.save();
                             tx.instant();
                         },
                     ),
+                    setting(
+                        "Fade inactive pane headers",
+                        "For panes without the keyboard.",
+                        pane_switch(
+                            "fade-inactive-headers",
+                            "Fade inactive pane headers",
+                            s.settings.interface.fade_inactive_pane_headers,
+                            |i| &mut i.fade_inactive_pane_headers,
+                        ),
+                    ),
+                    setting(
+                        "Fade headers in inactive windows",
+                        "While this window is not focused.",
+                        pane_switch(
+                            "fade-headers-inactive-window",
+                            "Fade headers in inactive windows",
+                            s.settings.interface.fade_pane_headers_in_inactive_window,
+                            |i| &mut i.fade_pane_headers_in_inactive_window,
+                        ),
+                    ),
+                    setting(
+                        "Fade inactive panes",
+                        "Dims the terminals of panes without the keyboard.",
+                        pane_switch(
+                            "fade-inactive-panes",
+                            "Fade inactive panes",
+                            s.settings.interface.fade_inactive_panes,
+                            |i| &mut i.fade_inactive_panes,
+                        ),
+                    ),
+                    setting(
+                        "Focus follows mouse",
+                        "Move the pointer into a pane to focus it.",
+                        pane_switch(
+                            "focus-follows-mouse",
+                            "Focus follows mouse",
+                            s.settings.interface.focus_follows_mouse,
+                            |i| &mut i.focus_follows_mouse,
+                        ),
+                    ),
+                ]),
+                footnote(
+                    "Header fading changes only names and available buttons. Fade inactive panes also lays a veil over those panes' terminals, and changes nothing they draw. Activity, progress and exceptions stay at full strength.",
                 ),
-                select_row(
-                    "pane-header",
-                    "Pane headers",
-                    "Auto shows them on split panes in Comfortable density.",
-                    &["Auto", "Always", "On hover", "Hidden"],
-                    PANE_HEADERS
-                        .iter()
-                        .position(|h| *h == s.settings.pane_header)
-                        .unwrap_or_default(),
-                    |s, i, tx| {
-                        s.settings.pane_header = PANE_HEADERS[i.min(PANE_HEADERS.len() - 1)];
-                        // A header that was brought out by hand goes back with the old choice.
-                        s.header_reveal = Default::default();
-                        s.save();
-                        tx.instant();
-                    },
-                ),
-                disclosure("customize-panes", "Customize panes", "", "", |s, tx| {
-                    s.settings_open(SettingsSection::Panes, "customize-panes", tx)
-                }),
-            ])],
+            ],
         ),
-    ])
-}
-
-fn tabs(s: &Workspace) -> El {
-    let k = kit();
-    page([
-        section("Tab appearance", [super::settings_preview::tabs(s)]),
         section(
             "Sidebar and tabs",
             [card([
                 setting(
-                    "Sidebar",
-                    "Hosts, session names and their terminal tabs.",
+                    "Session sidebar",
+                    "Hosts and their sessions beside the terminals.",
                     Switch::new(s.sidebar.is_open())
-                        .label("Show sidebar")
+                        .flat()
+                        .label("Show session sidebar")
                         .hide_label()
                         .on_toggle_tx(|s: &mut Workspace, tx: &mut Tx| {
                             s.perform(Intent::Sidebar, tx)
@@ -150,47 +419,202 @@ fn tabs(s: &Workspace) -> El {
                         .build(k)
                         .key("sidebar-switch"),
                 ),
-                setting(
+                setting_wide(
                     "Tab position",
-                    "Top also shows a tab strip.",
-                    segmented(
+                    "Sidebar and By state show tabs in the toolbar when the sidebar is closed.",
+                    segmented_fixed(
                         "tab-position",
-                        &[
-                            Segment::new("Top").icon(&TABS_TOP),
-                            Segment::new("Sidebar").icon(&SIDEBAR),
-                        ],
-                        Some(usize::from(s.settings.vertical_tabs)),
-                        |s, i, _| s.set_vertical_tabs(i == 1),
+                        (3. * each).min(row_room(s)),
+                        &positions,
+                        Some(s.settings.tab_position() as usize),
+                        |s, i, _| {
+                            s.set_tab_position(
+                                [TabPosition::Top, TabPosition::Sidebar, TabPosition::ByState][i],
+                            )
+                        },
                     ),
+                ),
+                setting(
+                    "Show tab icons",
+                    "0–5 distinct programs; focused pane first.",
+                    stepper(
+                        "tab-icons",
+                        s.settings.interface.tab_icon_count.to_string(),
+                        |s, _| s.step_tab_icons(-1),
+                        |s, _| s.step_tab_icons(1),
+                    ),
+                ),
+                select_row(
+                    "tab-icon-color",
+                    "Use colour for tab icons",
+                    if s.settings.interface.tab_icon_count == 0 {
+                        "No icons are shown while Show tab icons is 0."
+                    } else {
+                        "Active pane colours only its first icon in the tab on screen."
+                    },
+                    &["Always", "Active pane", "Active tab", "Never"],
+                    match s.settings.interface.tab_icon_color {
+                        rex_rune::settings::interface::TabIconColor::Always => 0,
+                        rex_rune::settings::interface::TabIconColor::ActivePane => 1,
+                        rex_rune::settings::interface::TabIconColor::ActiveTab => 2,
+                        rex_rune::settings::interface::TabIconColor::Never => 3,
+                    },
+                    |s, i, _| {
+                        use rex_rune::settings::interface::TabIconColor;
+                        s.settings.interface.tab_icon_color = [
+                            TabIconColor::Always,
+                            TabIconColor::ActivePane,
+                            TabIconColor::ActiveTab,
+                            TabIconColor::Never,
+                        ][i];
+                        s.save();
+                    },
+                ),
+                super::tab_icons::preview(s),
+                setting(
+                    "Tabs fill available space",
+                    "Horizontal tabs share the available width.",
+                    Switch::new(s.settings.interface.tabs_fill_available_space)
+                        .flat()
+                        .label("Tabs fill available space")
+                        .hide_label()
+                        .on_toggle(|s: &mut Workspace| {
+                            s.settings.interface.tabs_fill_available_space =
+                                !s.settings.interface.tabs_fill_available_space;
+                            s.reveal_tab_again = true;
+                            s.save();
+                        })
+                        .build(k)
+                        .key("tabs-fill"),
+                ),
+                setting(
+                    "Number tabs",
+                    "Each tab's position, as Go to tab counts it.",
+                    Switch::new(s.settings.interface.tab_numbers)
+                        .flat()
+                        .label("Number tabs")
+                        .hide_label()
+                        .on_toggle(|s: &mut Workspace| {
+                            s.settings.interface.tab_numbers = !s.settings.interface.tab_numbers;
+                            s.reveal_tab_again = true;
+                            s.save();
+                        })
+                        .build(k)
+                        .key("tab-numbers"),
                 ),
             ])],
         ),
-    ])
-}
-
-fn panes(s: &Workspace) -> El {
-    page([
-        section("Pane appearance", [super::settings_preview::panes(s)]),
         section(
-            "Padding",
+            "Prompts",
             [card([setting(
-                "Minimum size",
-                "Space around terminal content, from 0 to 32 pt.",
-                stepper(
-                    "pane-padding",
-                    format!("{} pt", s.settings.pane_padding),
-                    |s, _| {
-                        s.settings.pane_padding = (s.settings.pane_padding - 1.).max(0.);
+                "Prompt cool-down",
+                "Wait 10 s before another question can open after you cancel one.",
+                Switch::new(s.settings.prompt_cancel_cooldown)
+                    .flat()
+                    .label("Prompt cool-down")
+                    .hide_label()
+                    .on_toggle(|s: &mut Workspace| {
+                        s.settings.prompt_cancel_cooldown = !s.settings.prompt_cancel_cooldown;
+                        if !s.settings.prompt_cancel_cooldown {
+                            s.prompts.cooldowns.clear();
+                        }
                         s.save();
+                    })
+                    .build(k)
+                    .key("prompt-cool-down"),
+            )])],
+        ),
+        section(
+            "Closing",
+            [card([
+                select_row_with_notes(
+                    "close-confirm",
+                    "Ask before closing",
+                    match s.settings.interface.close_confirm {
+                        CloseConfirm::Always => "Panes, tabs, sessions and floating layers.",
+                        CloseConfirm::IfProgram => {
+                            "Unless every pane that closes is an idle shell."
+                        }
+                        CloseConfirm::Never => NO_UNDO_CLOSE_NOTE,
                     },
-                    |s, _| {
-                        s.settings.pane_padding = (s.settings.pane_padding + 1.).min(32.);
+                    &["Always", "If a program is running", "Never"],
+                    &[None, Some(IF_PROGRAM_CLOSE_NOTE), Some(NO_UNDO_CLOSE_NOTE)],
+                    CLOSE_CONFIRMS
+                        .iter()
+                        .position(|c| *c == s.settings.interface.close_confirm)
+                        .unwrap_or_default(),
+                    |s, i, _| {
+                        s.settings.interface.close_confirm =
+                            CLOSE_CONFIRMS[i.min(CLOSE_CONFIRMS.len() - 1)];
                         s.save();
                     },
                 ),
+                select_row(
+                    "undo-close",
+                    "Undo Close time limit",
+                    if s.settings.interface.undo_close == UndoClose::Off {
+                        "Closed programs end right away."
+                    } else {
+                        "Closed programs keep running until the time is up."
+                    },
+                    &UndoClose::ALL.map(UndoClose::name),
+                    UndoClose::ALL
+                        .iter()
+                        .position(|limit| *limit == s.settings.interface.undo_close)
+                        .unwrap_or_default(),
+                    |s, i, _| {
+                        s.settings.interface.undo_close =
+                            UndoClose::ALL[i.min(UndoClose::ALL.len() - 1)];
+                        s.save();
+                    },
+                ),
+            ])]
+            .into_iter()
+            .chain(
+                (s.settings.interface.close_confirm == CloseConfirm::IfProgram)
+                    .then(|| footnote(IF_PROGRAM_CLOSE_FOOTNOTE).key("close-confirm-footnote")),
+            )
+            .chain([footnote(
+                // The footnote above already says how long a skipped question is held.
+                if s.settings.interface.close_confirm == CloseConfirm::IfProgram {
+                    UNDO_CLOSE_FOOTNOTE.to_owned()
+                } else {
+                    format!("{UNDO_CLOSE_FOOTNOTE}{SKIPPED_CLOSE_SENTENCE}")
+                },
+            )
+            .key("undo-close-footnote")]),
+        ),
+        section(
+            "Downloads",
+            [card([disclosure(
+                s,
+                "download-folder",
+                "Download folder",
+                "Where Download file… saves.",
+                &super::downloads::folder_text(
+                    &s.download_folder(),
+                    super::downloads::FOLDER_CHARS,
+                ),
+                |s, tx| s.perform(Intent::DownloadFolder, tx),
             )])],
         ),
-        footnote("Density and pane header behavior are on the Interface page."),
+        section(
+            "Notices",
+            [card([select_row(
+                "notice-position",
+                "Position",
+                "Where in-app notices appear.",
+                &["Top right", "Bottom right"],
+                corner,
+                |s, i, _| {
+                    s.set_notice_position(if i == 0 {
+                        NoticePosition::TopRight
+                    } else {
+                        NoticePosition::BottomRight
+                    })
+                },
+            )])],
+        ),
     ])
 }
 
@@ -200,19 +624,47 @@ type Field = fn(&mut NotificationsConfig) -> &mut bool;
 /// A switch for one notification preference, saved as soon as it flips.
 fn notify_switch(key: &str, label: &str, on: bool, disabled: bool, field: Field) -> El {
     Switch::new(on)
+        .flat()
         .label(label.to_owned())
         .hide_label()
         .disabled(disabled)
         .on_toggle(move |s: &mut Workspace| {
             let value = field(&mut s.settings.notifications);
             *value = !*value;
+            if !s.settings.notifications.play_sounds {
+                s.sound_request(super::sounds::Request::Cancel);
+            }
             s.save();
         })
-        .build(kit())
+        .build(palette().kit())
         .key(key.to_owned())
 }
 
 fn notifications(s: &Workspace) -> El {
+    use super::notify::{Command, Service, TestResult};
+    use super::platform::notify::{SERVICE_DETAIL, SERVICE_SECTION, TEST_FOOTNOTE};
+    use super::settings_kit::{ChipTone, state_chip};
+    let health = &s.notification_health;
+    let (status, tone) = match &health.service {
+        Service::Unchecked => ("Not checked yet", ChipTone::Off),
+        Service::Available => ("Available", ChipTone::Good),
+        Service::NotFound => ("Not found", ChipTone::Attention),
+        Service::Unreachable(_) => ("Unreachable", ChipTone::Attention),
+        Service::Rejected => ("Rejected", ChipTone::Attention),
+        Service::Unavailable(_) => ("Unavailable", ChipTone::Attention),
+    };
+    // A platform that cannot post says why in the row itself: a bare macOS executable and
+    // a withheld permission are things the person acts on, not tooltips.
+    let service_detail = match &health.service {
+        Service::Unavailable(reason) => reason.clone(),
+        _ => SERVICE_DETAIL.to_owned(),
+    };
+    let test = match &health.test {
+        TestResult::None => "No test sent yet.".to_owned(),
+        TestResult::Sending => "Sending test…".to_owned(),
+        TestResult::Sent => "Last test: sent to the service.".to_owned(),
+        TestResult::Failed(reason) => format!("Last test failed: {reason}."),
+    };
     let n = &s.settings.notifications;
     let off = !n.system_notifications;
     let states: [(&str, &str, &str, bool, Field); 4] = [
@@ -233,32 +685,15 @@ fn notifications(s: &Workspace) -> El {
             n.done,
             |n| &mut n.done,
         ),
-        ("notify-working", "Starts working", "", n.working, |n| {
-            &mut n.working
-        }),
-    ];
-    let corner = usize::from(s.settings.notice_position == NoticePosition::BottomRight);
-    page([
-        section(
-            "In-app notifications",
-            [
-                super::settings_preview::notifications(s),
-                card([select_row(
-                    "notice-position",
-                    "Notification position",
-                    "Where in-app notices appear.",
-                    &["Top right", "Bottom right"],
-                    corner,
-                    |s, i, _| {
-                        s.set_notice_position(if i == 0 {
-                            NoticePosition::TopRight
-                        } else {
-                            NoticePosition::BottomRight
-                        })
-                    },
-                )]),
-            ],
+        (
+            "notify-working",
+            "Starts working",
+            "Begins running or reports progress.",
+            n.working,
+            |n| &mut n.working,
         ),
+    ];
+    page([
         section(
             "",
             [card([
@@ -274,6 +709,19 @@ fn notifications(s: &Workspace) -> El {
                     ),
                 ),
                 setting(
+                    "Working in tabs",
+                    "A muted Working word on tabs, sidebar rows and the session switcher while a \
+                     program reports it is working (tabs with a progress bar keep the bar alone). \
+                     Needs Activity in tabs.",
+                    notify_switch(
+                        "notify-working-tabs",
+                        "Show working in tabs",
+                        n.show_working_in_tabs,
+                        !n.show_in_tabs,
+                        |n| &mut n.show_working_in_tabs,
+                    ),
+                ),
+                setting(
                     "Desktop notifications",
                     "For tabs you aren't looking at. Clicking one shows its tab.",
                     notify_switch(
@@ -284,13 +732,47 @@ fn notifications(s: &Workspace) -> El {
                         |n| &mut n.system_notifications,
                     ),
                 ),
+                setting_wide(
+                    "Play sounds",
+                    s.sound_health.text(),
+                    row()
+                        .gap(8.)
+                        .center_y()
+                        .children((!s.sound_health.available()).then(|| {
+                            state_chip(
+                                "sound-health",
+                                "Unavailable",
+                                ChipTone::Attention,
+                                s.sound_health.text(),
+                            )
+                        }))
+                        .child(if s.sound_health.available() {
+                            button("sound-test", "Play", Pill::Neutral, |s, _| {
+                                s.sound_request(super::sounds::Request::Test)
+                            })
+                        } else {
+                            unavailable("sound-test", "Play", s.sound_health.text())
+                        })
+                        .child(notify_switch(
+                            "notify-sounds",
+                            "Play sounds",
+                            n.play_sounds,
+                            false,
+                            |n| &mut n.play_sounds,
+                        )),
+                ),
             ])],
         ),
         section(
             "Notify when a program",
             [card(states.into_iter().map(
                 |(key, label, detail, on, field)| {
-                    setting(label, detail, notify_switch(key, label, on, off, field))
+                    let disabled = off && (key == "notify-working" || !n.play_sounds);
+                    setting(
+                        label,
+                        detail,
+                        notify_switch(key, label, on, disabled, field),
+                    )
                 },
             ))],
         ),
@@ -308,116 +790,64 @@ fn notifications(s: &Workspace) -> El {
                 ),
             )])],
         ),
+        section(
+            SERVICE_SECTION,
+            [
+                card([
+                    setting(
+                        "Notification service",
+                        &service_detail,
+                        state_chip("notification-health", status, tone, health.service.reason()),
+                    ),
+                    setting(
+                        "Send test notification",
+                        &test,
+                        row()
+                            .gap(6.)
+                            .center_y()
+                            .children(matches!(health.test, TestResult::Failed(_)).then(|| {
+                                state_chip(
+                                    "notification-test-failed",
+                                    "Failed",
+                                    ChipTone::Attention,
+                                    &test,
+                                )
+                            }))
+                            .child(button(
+                                "notification-test",
+                                "Send test",
+                                Pill::Neutral,
+                                |s, _| {
+                                    s.notification_command(Command::Test);
+                                },
+                            )),
+                    ),
+                ]),
+                footnote(TEST_FOOTNOTE),
+            ],
+        ),
     ])
 }
 
 fn terminal(s: &Workspace) -> El {
-    let saved = &s.settings.font_family;
-    let active = s.terminal_family.unwrap_or("IBM Plex Mono (bundled)");
-    // The row's helper is one sentence. What terminals are drawn in now goes under the card,
-    // and only while that isn't the family the row names.
-    let drawn = if *saved != s.launch_saved_font {
-        Some(format!(
-            "{saved} is saved and applies when you reopen the client. Until then terminals use {active}."
-        ))
-    } else if s.terminal_family.is_none() {
-        Some(format!(
-            "{} isn't installed, so terminals use {active}.",
-            s.launch_font
-        ))
-    } else {
-        None
-    };
-    let fallbacks = if s.settings.font_fallbacks.is_empty() {
-        "Automatic".to_owned()
-    } else {
-        s.settings.font_fallbacks.join(", ")
-    };
-    let shells = s.settings.hosts.iter().enumerate().map(|(i, host)| {
-        disclosure(
-            &format!("host-shell:{i}"),
-            &host.label,
-            "",
-            host.shell.as_deref().unwrap_or("Server default"),
-            move |s, tx| s.perform(Intent::HostShell(i), tx),
-        )
-    });
-    page([
-        section(
-            "Typography",
-            std::iter::once(super::settings_preview::typography(s)).chain(
-                std::iter::once(card([
-                    disclosure(
-                        "font-change",
-                        "Font family",
-                        "Applies when you reopen the client.",
-                        saved,
-                        |s, tx| s.perform(Intent::Fonts, tx),
-                    ),
-                    setting(
-                        "Font size",
-                        "From 8 to 48 pt, for every terminal.",
-                        stepper(
-                            "font",
-                            format!("{} pt", s.settings.font_size),
-                            |s, _| s.change_font(-1.),
-                            |s, _| s.change_font(1.),
-                        ),
-                    ),
-                    setting(
-                        "Fallback fonts",
-                        "For glyphs the font lacks, before the system's own fallbacks.",
-                        value(fallbacks).truncate().max_w(260.),
-                    ),
-                ]))
-                .chain(drawn.map(|words| footnote(words).key("font-drawn"))),
-            ),
-        ),
-        section(
-            "Colours",
-            [
-                super::settings_preview::terminal_theme(s),
-                card([setting(
-                    "Theme",
-                    "",
-                    value_popup(
-                        "terminal-theme",
-                        Workspace::theme_label(&s.settings.terminal_theme),
-                        Intent::ChooseTheme,
-                    ),
-                )]),
-                footnote(
-                    "Declared to Rex for panes this client owns or nobody owns. Follow server declares nothing until this client has declared a theme once; from then on it resets those panes to Rex's colours, once each per connection.",
-                ),
-            ],
-        ),
-        section(
-            "Default shell",
-            [
-                card(shells),
-                footnote(
-                    "What new sessions, tabs and splits start on each host. Running terminals keep theirs.",
-                ),
-            ],
-        ),
-        section(
-            "",
-            [
-                footnote("These settings are saved in"),
-                mono_footnote(s.settings_path.display().to_string()).mt(-6.),
-            ],
-        ),
-    ])
+    super::terminal_page::terminal(s)
 }
 
 fn host_card(s: &Workspace, i: usize, last: bool) -> El {
     let host = &s.settings.hosts[i];
+    let managed = s.is_shared_managed(i);
+    let blocked = s.shared_write_blocked(i);
+    let shared_record = s.shared_host_record(i);
     let connected = s.hosts.get(i).is_some_and(|h| h.model.connected);
     let mut actions = row().gap(6.).center_y();
     // Quiet when healthy: only trouble gets words, beside the action that fixes it.
     if !connected {
         actions = actions
-            .child(text("Offline").font(medium(12.)).color(rgb(warning())))
+            .child(
+                text("Offline")
+                    .font(medium(12.))
+                    .color(rgb(warning_on_tint())),
+            )
             .child(button(
                 &format!("host-retry:{i}"),
                 "Retry",
@@ -425,13 +855,19 @@ fn host_card(s: &Workspace, i: usize, last: bool) -> El {
                 move |s, tx| s.perform(Intent::RetryHost(i), tx),
             ));
     }
-    actions = actions.child(button(
-        &format!("host-edit:{i}"),
-        "Edit…",
-        Pill::Neutral,
-        move |s, tx| s.perform(Intent::EditHost(i), tx),
-    ));
-    actions = actions.child(if last {
+    actions = actions.child(if let Some(reason) = &blocked {
+        unavailable(&format!("host-edit:{i}"), "Edit…", reason)
+    } else {
+        button(
+            &format!("host-edit:{i}"),
+            "Edit…",
+            Pill::Neutral,
+            move |s, tx| s.perform(Intent::EditHost(i), tx),
+        )
+    });
+    actions = actions.child(if let Some(reason) = &blocked {
+        unavailable(&format!("host-remove:{i}"), "Remove…", reason)
+    } else if last {
         unavailable(
             &format!("host-remove:{i}"),
             "Remove…",
@@ -448,7 +884,7 @@ fn host_card(s: &Workspace, i: usize, last: bool) -> El {
     let mut address = row().gap(6.).center_y().min_w(0.).child(
         text(host.endpoint.clone())
             .font(mono(11.))
-            .color(rgb(muted()))
+            .color(rgb(muted_on_card_inset()))
             .truncate()
             .selectable(true),
     );
@@ -456,183 +892,194 @@ fn host_card(s: &Workspace, i: usize, last: bool) -> El {
         address = address.child(
             text(format!("· {shell}"))
                 .font(mono(11.))
-                .color(rgb(muted())),
+                .color(rgb(muted_on_card_inset())),
         );
     }
-    card([
+    let mut header_info = col()
+        .grow(1.)
+        .min_w(0.)
+        .gap(2.)
+        .child(
+            text(host.label.clone())
+                .font(medium(13.))
+                .color(rgb(ink()))
+                .truncate(),
+        )
+        .child(address);
+    if managed {
+        let provenance = match shared_record.and_then(|r| r.source.as_deref()) {
+            Some(src) => format!("Shared via rex hosts · Declared in {src} (read-only)"),
+            None => match &blocked {
+                Some(reason) => format!("Shared via rex hosts · {reason}"),
+                None => "Shared via rex hosts".to_owned(),
+            },
+        };
+        header_info = header_info.child(
+            text(provenance)
+                .font(ui(11.))
+                .color(rgb(muted_on_card_inset()))
+                .truncate()
+                .key(format!("host-shared:{i}")),
+        );
+    }
+    let mut rows = vec![
         row_frame(true)
             .key(format!("host-row:{i}"))
             .gap(12.)
-            .child(glyph(s.host_icon(i), 16., rgb(muted())))
-            .child(
-                col()
-                    .grow(1.)
-                    .min_w(0.)
-                    .gap(2.)
-                    .child(
-                        text(host.label.clone())
-                            .font(medium(13.))
-                            .color(rgb(ink()))
-                            .truncate(),
-                    )
-                    .child(address),
-            )
+            .child(glyph(s.host_icon(i), 16., rgb(muted_on_card_inset())))
+            .child(header_info)
             .child(actions),
-        select_row(
-            &format!("remote-control:{}", s.hosts[i].id.0),
-            "Remote control",
-            "Workspace control also permits creating and rearranging terminals; closing still asks.",
-            &["Off", "View only", "Workspace"],
-            match host.remote_access() {
-                RemoteAccess::Off => 0,
-                RemoteAccess::View => 1,
-                RemoteAccess::Workspace => 2,
-            },
-            {
-                let id = s.hosts[i].id;
-                move |s, index, _| {
-                    if let Some(host) = s.host_index(id) {
-                        s.set_remote_access(
-                            host,
-                            match index {
-                                1 => RemoteAccess::View,
-                                2 => RemoteAccess::Workspace,
-                                _ => RemoteAccess::Off,
-                            },
-                        );
-                    }
-                }
-            },
-        ),
-    ])
+    ];
+    if managed {
+        let shell_detail = match &host.shell {
+            Some(shell) => format!("Local preference: {shell}."),
+            None => "Server default. Local preference for new terminals on this host.".into(),
+        };
+        rows.push(setting(
+            "Default shell",
+            &shell_detail,
+            button(
+                &format!("host-shell-btn:{i}"),
+                "Shell…",
+                Pill::Neutral,
+                move |s, tx| s.perform(Intent::HostShell(i), tx),
+            ),
+        ));
+    }
+    rows.push(setting(
+        "Remote control",
+        if super::platform::open::URL_SUPPORTED {
+            "Let rex commands and other clients on this host change the view, mute tabs, and open web links on this computer."
+        } else {
+            "Let rex do and other clients on this host change the view and mute tabs in this window."
+        },
+        Switch::new(host.remote_control)
+            .flat()
+            .label(format!("Remote control for {}", host.label))
+            .hide_label()
+            .on_toggle(move |s: &mut Workspace| s.toggle_remote_control(i))
+            .build(palette().kit())
+            .key(format!("remote-control:{i}")),
+    ));
+    rows.push(setting(
+        "Allow script prompts",
+        "Let Lua scripts and rex.ui actions on this host ask questions in this window.",
+        Switch::new(host.prompts)
+            .flat()
+            .label(format!("Allow script prompts for {}", host.label))
+            .hide_label()
+            .on_toggle_tx(move |s: &mut Workspace, tx: &mut Tx| s.toggle_host_prompts(i, Some(tx)))
+            .build(palette().kit())
+            .key(format!("host-prompts:{i}")),
+    ));
+    card(rows)
 }
 
 fn hosts(s: &Workspace) -> El {
     let last = s.settings.hosts.len() == 1;
     let cards = (0..s.settings.hosts.len()).map(|i| host_card(s, i, last));
+    let add = button(
+        "settings-add-host",
+        "Add host…",
+        Pill::Neutral,
+        |s, tx| s.perform(Intent::AddHost, tx),
+    );
+    let mut sections = vec![
+        section_with_action("Hosts", Some(add), cards.chain([footnote(
+            "Removing a local host only stops this app connecting to it; removing a shared host also removes it from Rex's shared host list. Sessions keep running.",
+        )])),
+        super::shared_hosts::section(s),
+    ];
+    sections.extend(super::ssh_agent::section(s));
+    sections.push(section(
+        "This client",
+        [card([disclosure(
+            s,
+            "client-label",
+            "Client label",
+            "Its name on every host. Takes effect when you reopen the app.",
+            &s.settings.client_label(),
+            |s, tx| s.perform(Intent::ClientLabel, tx),
+        )])],
+    ));
+    page(sections)
+}
+
+pub(super) const MULTI_SERVER: &str = "Multi-server workspaces";
+
+fn experimental(s: &Workspace) -> El {
+    let banner = row()
+        .key("experimental-banner")
+        .w_full()
+        .px(INSET)
+        .py(10.)
+        .gap(8.)
+        .center_y()
+        .radius(CARD_RADIUS)
+        .continuous_corners()
+        .fill(rgb(warning()).alpha(0.08))
+        .border(1., rgb(warning()).alpha(0.24))
+        .child(glyph(
+            super::settings_shell::section_icon(SettingsSection::Experimental),
+            15.,
+            rgb(warning()),
+        ))
+        .child(
+            text("Early previews that may change")
+                .font(medium(12.))
+                .color(rgb(ink()))
+                .wrap()
+                .shrink(),
+        );
+    let create = if !s.multi_server_enabled() {
+        unavailable(
+            "experimental-new-workspace",
+            "New workspace",
+            "Turn on Multi-server workspaces first.",
+        )
+    } else if s.settings.workspaces.len() >= MAX_WORKSPACES {
+        unavailable(
+            "experimental-new-workspace",
+            "New workspace",
+            super::slots::workspaces::LIMIT_NOTICE,
+        )
+    } else {
+        button(
+            "experimental-new-workspace",
+            "New workspace",
+            Pill::Neutral,
+            Workspace::new_workspace_from_settings,
+        )
+    };
     page([
+        banner,
         section(
-            "This client",
-            [card([disclosure(
-                "client-label",
-                "Client label",
-                "Base name for this app. Takes effect when you reopen the app.",
-                &s.settings.client_label(),
-                |s, tx| s.perform(Intent::ClientLabel, tx),
-            )]), footnote(s.desktop.as_ref().map_or_else(|| format!("CLI target: {}", s.settings.client_label()), |d| format!("This window's CLI target: {}", d.label)))],
-        ),
-        section(
-            "Hosts",
-            cards.chain([
-                row().px(2.).child(button(
-                    "settings-add-host",
-                    "Add host…",
-                    Pill::Neutral,
-                    |s, tx| s.perform(Intent::AddHost, tx),
-                )),
+            "Workspaces",
+            [
+                card([setting(
+                    MULTI_SERVER,
+                    "Group sessions and tabs from different Rex servers into named workspaces, side by side in one window. Takes effect right away, no restart needed.",
+                    Switch::new(s.multi_server_enabled())
+                        .flat()
+                        .label(MULTI_SERVER)
+                        .hide_label()
+                        .on_toggle_tx(Workspace::toggle_multi_server_workspaces)
+                        .build(palette().kit())
+                        .key("experimental-multi-server-workspaces"),
+                ), row_frame(false).justify_end().child(create)]),
+                col().w_full().gap(6.).px(INSET).children([
+                    ("create", "1. Create a workspace", "In the sidebar, press + beside Workspaces."),
+                    ("add", "2. Add sessions and tabs", "Drag a session or tab from the sidebar onto the workspace, or right-click it and choose Open in split. A workspace holds up to four."),
+                    ("back", "3. Return to one server", "Click any server or session in the sidebar. Your workspaces stay in the sidebar until you delete them."),
+                ].map(|(key, title, detail)| col().key(format!("experimental-howto-{key}")).gap(2.)
+                    .child(text(title).font(medium(13.)).color(rgb(ink())))
+                    .child(text(detail).font(ui(11.5)).color(rgb(muted_on_card_inset())).wrap()))),
                 footnote(
-                    "Removing a host only stops this app connecting to it; its sessions keep running.",
+                    "Turning this off closes nothing on any server. Saved workspaces and pinned tabs stay on disk and return when you turn it on again. Server splits (rex split) stay inside each slot.",
                 ),
-            ]),
+            ],
         ),
     ])
-}
-
-/// Presentation only: preserve dispatch priority within each action/argument group.
-struct ShortcutRow<'a> {
-    binding: &'a rex_linux::keymap::ResolvedBinding,
-    also_numpad: bool,
-    arrows: bool,
-}
-
-fn shortcut_rows<'a>(
-    effective: &[&'a rex_linux::keymap::ResolvedBinding],
-    category: &str,
-) -> Vec<ShortcutRow<'a>> {
-    use super::actions::{SPECS, find};
-    use rex_linux::keymap::Key;
-
-    let mut list: Vec<_> = effective
-        .iter()
-        .copied()
-        .filter(|b| {
-            find(&b.binding.action)
-                .map(|a| a.category())
-                .unwrap_or("Server")
-                == category
-        })
-        .collect();
-    list.sort_by_cached_key(|b| {
-        (
-            SPECS
-                .iter()
-                .position(|s| s.name == b.binding.action)
-                .unwrap_or(SPECS.len()),
-            b.binding.action.clone(),
-            b.binding
-                .args
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_default(),
-        )
-    });
-    let default_focus = |b: &&rex_linux::keymap::ResolvedBinding, direction: &str| {
-        b.binding.action == "pane.focus"
-            && b.binding.source.as_deref() == Some("linux")
-            && b.binding.keys == [format!("ctrl+alt+{direction}")]
-            && b.binding.args == Some(serde_json::json!({"direction": direction}))
-    };
-    let arrows = ["left", "right", "up", "down"]
-        .iter()
-        .all(|d| list.iter().any(|b| default_focus(b, d)));
-    let mut rows: Vec<_> = list
-        .iter()
-        .map(|b| ShortcutRow {
-            binding: b,
-            also_numpad: false,
-            arrows: false,
-        })
-        .collect();
-    let mut hidden = std::collections::HashSet::new();
-    for (i, b) in list.iter().enumerate() {
-        if arrows
-            && ["left", "right", "up", "down"]
-                .iter()
-                .any(|d| default_focus(b, d))
-        {
-            if default_focus(b, "down") {
-                rows[i].arrows = true;
-            } else {
-                hidden.insert(i);
-            }
-        }
-        let Some([chord]) = b.chords.as_deref() else {
-            continue;
-        };
-        let Key::Physical(code) = &chord.key else {
-            continue;
-        };
-        let equivalent = match *code {
-            "NumpadAdd" => '+',
-            "NumpadSubtract" => '-',
-            "Numpad0" => '0',
-            _ => continue,
-        };
-        if let Some(j) = list.iter().position(|other| {
-            other.binding.action == b.binding.action
-                && other.binding.args == b.binding.args
-                && other.binding.source == b.binding.source
-                && other.chords.as_deref().is_some_and(|chords| matches!(chords,
-                    [other] if other.modifiers == chord.modifiers && other.key == Key::Character(equivalent)))
-        }) {
-            rows[j].also_numpad = true;
-            hidden.insert(i);
-        }
-    }
-    rows.into_iter()
-        .enumerate()
-        .filter_map(|(i, row)| (!hidden.contains(&i)).then_some(row))
-        .collect()
 }
 
 /// The headings of the Shortcuts page, in order. Every action's `category()` is one of them
@@ -646,384 +1093,74 @@ pub(super) const SHORTCUT_CATEGORIES: [&str; 6] = [
     "Server",
 ];
 
-fn shortcuts(s: &Workspace) -> El {
-    let mut sections = Vec::new();
-    let effective = s.effective_bindings();
-    for name in SHORTCUT_CATEGORIES {
-        let list = shortcut_rows(&effective, name);
-        let unbound: Vec<_> = super::actions::SPECS
-            .iter()
-            .filter(|spec| {
-                spec.category() == name
-                    && super::compatibility::unsupported(spec.name).is_none()
-                    && !effective.iter().any(|b| b.binding.action == spec.name)
-            })
-            .collect();
-        if list.is_empty() && unbound.is_empty() {
-            continue;
+/// Build only the page content. Search reads these same labelled Settings-kit rows.
+pub(super) fn body(s: &Workspace, page: super::settings_nav::Page) -> El {
+    let section = match page {
+        super::settings_nav::Page::Section(section) => section,
+        super::settings_nav::Page::Sub(super::settings_nav::SubPage::AdvancedFont) => {
+            return super::font_page::advanced(s);
         }
-        // A row reads as a menu row does: what it runs on the left, in the name Commands and
-        // the menus use, and its keys on the right as the same keycaps.
-        let rows = list.iter().enumerate().map(|(index, display)| {
-            let binding = display.binding;
-            let chords: Chords = if display.arrows {
-                vec![vec!["Ctrl".into(), "Alt".into(), "Arrows".into()]]
-            } else {
-                let chords = binding.chords.as_ref().unwrap();
-                chords.iter().map(|chord| chord.keycaps()).collect()
-            };
-            let source = match binding.binding.source.as_deref() {
-                Some("linux") => None,
-                Some("settings") => Some("shortcuts.json"),
-                Some(source) => Some(source),
-                None => Some("Server"),
-            };
-            let title = if display.arrows {
-                "Focus adjacent pane".into()
-            } else {
-                super::actions::binding_title(&binding.binding)
-            };
-            let numpad = display.also_numpad.then_some("Also on the numpad");
-            let detail: Vec<&str> = source
-                .into_iter()
-                .chain(numpad)
-                .chain(binding.binding.mode.as_deref())
-                .collect();
-            let detail = detail.join(" · ");
-            row_frame(!detail.is_empty())
-                .key(format!("shortcut-{name}-{index}"))
-                .child(words(&title, &detail))
-                .child(
-                    keycaps(&chords, false)
-                        .key(format!("shortcut-keys-{name}-{index}"))
-                        .label(spell(&chords)),
-                )
-        });
-        let unbound = unbound.into_iter().map(|spec| {
-            let title = if super::compatibility::alias(spec.name).is_some() {
-                format!("{} (alias)", spec.title())
-            } else {
-                spec.title().to_owned()
-            };
-            setting(&title, spec.name, value("Unbound"))
-        });
-        sections.push(section(name, [card(rows.chain(unbound))]));
-    }
-    // The pointer's buttons are not keys: plain words, as in Commands.
-    sections.push(section(
-        "Pointer",
-        [card([setting(
-            "Back and forward in history",
-            "",
-            value("Mouse Back / Forward"),
-        )])],
-    ));
-    let diagnostics = &s.effective_keymap().diagnostics;
-    if !diagnostics.is_empty() || s.model().keymap_error.is_some() {
-        let problem = |words: String| {
-            text(words)
-                .font(ui(11.5))
-                .color(rgb(warning()))
-                .wrap()
-                .grow(1.)
-                .shrink()
-        };
-        let mut rows = Vec::new();
-        if let Some(error) = &s.model().keymap_error {
-            rows.push(row_frame(false).child(problem(error.clone())));
-        }
-        for (index, found) in diagnostics.iter().enumerate() {
-            rows.push(
-                row_frame(false).child(
-                    problem(format!(
-                        "{}: {}",
-                        found.source.as_deref().unwrap_or("keymap"),
-                        found.message
-                    ))
-                    .key(format!("shortcut-problem-{index}")),
-                ),
-            );
-        }
-        sections.push(section("Problems", [card(rows)]));
-    }
-    let path = |key: &str, words: String| {
-        row_frame(false).child(
-            text(words)
-                .key(key.to_owned())
-                .font(mono(11.))
-                .color(rgb(muted()))
-                .selectable(true)
-                .wrap()
-                .grow(1.)
-                .shrink(),
-        )
     };
-    let mut files = Vec::new();
-    if let Some(snapshot) = s.keymap_snapshot() {
-        files.push(path(
-            "server-shortcuts-path",
-            format!(
-                "Server: {}{}",
-                snapshot.reply.config.path,
-                if snapshot.reply.config.exists {
-                    ""
-                } else {
-                    " (not created)"
-                }
-            ),
-        ));
+    match section {
+        SettingsSection::Server => super::server_page::section(s),
+        SettingsSection::Interface => interface(s),
+        SettingsSection::Terminal => terminal(s),
+        SettingsSection::Notifications => notifications(s),
+        SettingsSection::Integrations => super::integrations::section(s),
+        SettingsSection::Hosts => hosts(s),
+        SettingsSection::Shortcuts => super::shortcuts_page::page(s),
+        SettingsSection::Updates => super::updates::section(s),
+        SettingsSection::About => super::about::section(s),
+        SettingsSection::Experimental => experimental(s),
     }
-    files.push(path(
-        "shortcuts-path",
-        rex_linux::settings::shortcuts::Shortcuts::path(&s.settings_path)
-            .display()
-            .to_string(),
-    ));
-    sections.push(section(
-        "Files",
-        [
-            card(files),
-            footnote(
-                "Edit the overrides file, then return to Rex to reload. Escape cancels a sequence; unbound keys reach the terminal.",
-            ),
-        ],
-    ));
-    page(sections)
 }
 
-fn history_buttons(s: &Workspace) -> El {
-    let mut buttons = row()
-        .h(36.)
-        .radius(18.)
-        .fill(white(0.06))
-        .border(1., white(0.08))
-        .clip_rounded(18.);
-    for (forward, icon, label, enabled) in [
-        (false, &LEFT, "Back", s.settings_navigation.can_back()),
-        (true, &RIGHT, "Forward", s.settings_navigation.can_forward()),
-    ] {
-        if forward {
-            buttons = buttons.child(el().w(1.).h(20.).my(8.).fill(white(0.08)));
-        }
-        let mut button = el()
-            .key(if forward {
-                "settings-forward"
-            } else {
-                "settings-back"
-            })
-            .role("button")
-            .label(label)
-            .size(38., 36.)
-            .center()
-            .focusable(enabled)
-            .focus_ring(2., -2., rgb(accent()))
-            .help(if enabled {
-                label
-            } else if forward {
-                "No later Settings page"
-            } else {
-                "No earlier Settings page"
-            })
-            .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
-                if enabled {
-                    s.settings_history(forward, tx);
-                }
-            })
-            .on_key(move |s: &mut Workspace, ev: &rune::KeyEvent, tx: &mut Tx| {
-                if enabled && (ev.key == rune::Key::Enter || ev.key == rune::Key::Text(" ".into()))
-                {
-                    s.settings_history(forward, tx);
-                    true
-                } else {
-                    false
-                }
-            })
-            .child(glyph(icon, 16., rgb(ink())));
-        button = if enabled {
-            button
-                .cursor(Cursor::Pointer)
-                .hover(white(0.08))
-                .press(white(0.12))
-        } else {
-            button.opacity(0.35)
-        };
-        buttons = buttons.child(button);
-    }
-    buttons
+fn widths(window: f32) -> (f32, f32) {
+    let width = PANEL_WIDTH.min(window * 0.92);
+    (width, NAV_WIDTH.min(width * 0.3))
 }
 
-fn search_results(s: &Workspace) -> El {
-    let results = super::settings_navigation::results(&s.settings_navigation.search.text);
-    if results.is_empty() {
-        return page([section(
-            "No matching settings",
-            [footnote(
-                "Try a setting name such as font, panes, theme or shortcuts.",
-            )],
-        )]);
-    }
-    page([section(
-        "Settings",
-        [card(results.into_iter().enumerate().map(|(i, result)| {
-            let key = format!("settings-result:{i}");
-            let origin = key.clone();
-            disclosure(&key, result.title, "", result.page.title(), move |s, tx| {
-                s.settings_open(result.page, &origin, tx)
-            })
-        }))],
-    )])
+pub(super) fn page_width(s: &Workspace) -> f32 {
+    let (width, nav_width) = widths(s.viewport[0] / s.ui_scale());
+    width - nav_width - 1.
 }
 
-/// The section list, in gapped groups: the window, what runs in it, and the app itself.
-fn nav(s: &Workspace, width: f32) -> El {
-    let mut list = col()
-        .key("settings-sections")
-        .role("tablist")
-        .focus_group()
-        .gap(2.);
-    for section in SettingsSection::ALL {
-        let selected = s.settings_section.root() == section;
-        let mut item = row()
-            .key(format!("settings-section:{}", section.key()))
-            .role("tab")
-            .label(section.title())
-            .w_full()
-            .h(32.)
-            .px(10.)
-            .gap(10.)
-            .center_y()
-            .radius(8.)
-            .continuous_corners()
-            .cursor(Cursor::Pointer)
-            .focusable(true)
-            .focus_selected(selected)
-            .focus_ring(2., 0., rgb(accent()))
-            .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
-                s.settings_open(section, &format!("settings-section:{}", section.key()), tx)
-            })
-            .child(super::settings_icons::category(section))
-            .child(
-                text(section.title())
-                    .min_w(0.)
-                    .truncate()
-                    .font(if selected { medium(13.) } else { ui(13.) })
-                    .color(rgb(if selected { ink() } else { muted() })),
-            );
-        if matches!(
-            section,
-            SettingsSection::Terminal | SettingsSection::Updates
-        ) {
-            item = item.mt(12.);
-        }
-        item = if selected {
-            item.fill(white(0.09))
-        } else {
-            item.hover(white(0.05))
-        };
-        list = list.child(item);
-    }
-    col()
-        .w(width)
-        .h_full()
-        .padding(14.)
-        .gap(12.)
-        .child(
-            text("Settings")
-                .font(strong(15.))
-                .color(rgb(ink()))
-                .px(10.)
-                .pt(6.),
-        )
-        .child(
-            TextInput::new(&s.settings_navigation.search)
-                .placeholder("Search Settings")
-                .leading_icon(&SEARCH)
-                .leading_icon_size(13.)
-                .text_style(ui(12.))
-                .height(28.)
-                .plain()
-                .on_edit(|s: &mut Workspace| &mut s.settings_navigation.search)
-                .on_change(|s: &mut Workspace, tx: &mut Tx| {
-                    s.settings_navigation.offset = rune::Live::new(0.);
-                    tx.scroll_to_y(s.settings_navigation.scroll_key(s.settings_section), 0.);
-                })
-                .on_key(|s: &mut Workspace, ev: &rune::KeyEvent, tx: &mut Tx| {
-                    if super::settings_navigation::on_key(s, ev, tx) {
-                        return true;
-                    }
-                    match ev.key {
-                        rune::Key::Escape => {
-                            if s.settings_navigation.search.text.is_empty() {
-                                s.cancel_panel(tx);
-                            } else {
-                                s.settings_navigation.search = rune::TextEdit::new("");
-                                tx.focus("settings-search", false);
-                            }
-                        }
-                        rune::Key::Enter
-                            if !s.settings_navigation.search.text.trim().is_empty() =>
-                        {
-                            if let Some(result) = super::settings_navigation::results(
-                                &s.settings_navigation.search.text,
-                            )
-                            .first()
-                            {
-                                s.settings_open(result.page, "settings-search", tx);
-                            }
-                        }
-                        rune::Key::Down if !s.settings_navigation.search.text.trim().is_empty() => {
-                            tx.focus("settings-result:0", true)
-                        }
-                        _ => return super::input::global_key(s, ev, tx),
-                    }
-                    true
-                })
-                .build(kit())
-                .key("settings-search"),
-        )
-        .child(list)
+fn row_room(s: &Workspace) -> f32 {
+    page_width(s) - 2. * (PAGE_INSET + INSET)
 }
 
 /// The dialog's surface: the section list, and the page under its header. The page scrolls
 /// with a fade at whichever edge hides content and a thumb while there is more than fits.
 fn surface(s: &Workspace, viewport: [f32; 2]) -> El {
-    let k = kit();
-    let section = s.settings_section;
-    let searching = !s.settings_navigation.search.text.trim().is_empty();
-    let body = if searching {
-        search_results(s)
-    } else {
-        match section {
-            SettingsSection::Interface => interface(s),
-            SettingsSection::Tabs => tabs(s),
-            SettingsSection::Panes => panes(s),
-            SettingsSection::Terminal => terminal(s),
-            SettingsSection::Notifications => notifications(s),
-            SettingsSection::Integrations => super::integrations::section(s),
-            SettingsSection::Hosts => hosts(s),
-            SettingsSection::Shortcuts => shortcuts(s),
-            SettingsSection::Updates => super::updates::section(s),
-            SettingsSection::About => super::about::section(s),
-        }
-    };
-    let width = PANEL_WIDTH.min(viewport[0] * 0.92);
+    let section = s.settings_page();
+    let body = super::settings_nav::draw(s, section);
+    let (width, nav_width) = widths(viewport[0]);
     // Under the toolbar, which stays whole above it, with a margin at both ends.
-    let height = PANEL_HEIGHT.min((viewport[1] - TOOLBAR - 2. * CLEARANCE).max(0.));
-    let nav_width = NAV_WIDTH.min(width * 0.3);
-    let (page_width, page_height) = (width - nav_width - 1., height - HEADER);
+    let height = PANEL_HEIGHT
+        .min((viewport[1] - super::toolbar_reveal::row_height(s) - 2. * CLEARANCE).max(0.));
+    let pinned = (section == SettingsSection::Shortcuts)
+        .then(|| super::shortcuts_page::filter_field(s, PAGE_INSET));
+    let above = header_height(height)
+        + pinned
+            .as_ref()
+            .map_or(0., |_| super::shortcuts_page::FILTER);
+    let (page_width, page_height) = (width - nav_width - 1., height - above);
     let thumb = s.settings_fx.thumb.clone();
-    let scroll_offset = s.settings_navigation.offset.clone();
+    let offset = s.settings_nav.offset();
+    let header_line = rune::Live::new(if offset.get() > 0. { 1. } else { 0. });
+    let line = header_line.clone();
     let scroller = col()
-        .key(s.settings_navigation.scroll_key(section))
+        .key(format!("settings-scroll:{}", section.key()))
         .grow(1.)
         .min_h(0.)
         .w_full()
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .scroll_edge_fade(16.)
+        .scroll_edge_fade(if pinned.is_some() { 10. } else { 16. })
         .on_scroll_offset(move |at: ScrollPos| {
-            scroll_offset.set(at.offset[1]);
+            offset.set(at.offset[1]);
+            line.set(if at.offset[1] > 0. { 1. } else { 0. });
             let hidden = at.max[1];
             if hidden < 1. {
                 thumb.set([0.; 4]);
@@ -1038,38 +1175,13 @@ fn surface(s: &Workspace, viewport: [f32; 2]) -> El {
         .grow(1.)
         .min_w(0.)
         .h_full()
-        .child(
-            row()
-                .h(HEADER)
-                .pl(8.)
-                .pr(PAGE_INSET)
-                .center_y()
-                .gap(10.)
-                .child(history_buttons(s))
-                .child(
-                    text(if searching {
-                        "Search Results"
-                    } else {
-                        section.title()
-                    })
-                    .key("settings-page-title")
-                    .role("heading")
-                    .focusable(true)
-                    .tab_index(-1)
-                    .font(strong(17.))
-                    .color(rgb(ink()))
-                    .grow(1.)
-                    .min_w(0.)
-                    .truncate(),
-                )
-                .child(
-                    IconButton::new(&CLOSE)
-                        .label("Close")
-                        .on_press_tx(|s: &mut Workspace, tx: &mut Tx| s.close_panel(tx))
-                        .build(k)
-                        .key("close-settings"),
-                ),
-        )
+        .child(super::settings_shell::header(
+            s,
+            section,
+            height,
+            &header_line,
+        ))
+        .children(pinned)
         .child(
             col()
                 .grow(1.)
@@ -1078,102 +1190,45 @@ fn surface(s: &Workspace, viewport: [f32; 2]) -> El {
                 .child(scroller)
                 .child(s.settings_fx.thumb_el()),
         );
+    let frame = row()
+        .key("settings-frame")
+        .w_full()
+        .h_full()
+        .pointer_buttons([PointerButton::Back, PointerButton::Forward])
+        .preserve_focus_on_press(true)
+        .on_press(|s: &mut Workspace, tx: &mut Tx| {
+            let direction = match tx.button() {
+                PointerButton::Back => -1,
+                PointerButton::Forward => 1,
+                _ => return,
+            };
+            s.settings_history(direction, tx);
+        })
+        .child(super::settings_shell::sidebar(s, nav_width, height))
+        .child(el().w(1.).h_full().fill(border_subtle()))
+        .child(content);
     row()
         .w(width)
         .h(height)
-        .child(nav(s, nav_width))
-        .child(el().w(1.).h_full().fill(white(0.06)))
-        .child(content)
+        .on_key(|s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx| s.settings_key(ev, tx))
+        .child(frame)
 }
 
 pub fn settings(s: &Workspace, viewport: [f32; 2]) -> El {
-    modal_layer(s, surface(s, viewport), false, TOOLBAR)
+    modal_layer(
+        s,
+        surface(s, viewport),
+        false,
+        super::toolbar_reveal::row_height(s),
+    )
 }
 
 /// Settings under a list opened from one of its controls: drawn where it was, taking no input.
 pub fn settings_under(s: &Workspace, viewport: [f32; 2]) -> El {
-    modal_layer(s, surface(s, viewport), true, TOOLBAR)
-}
-
-#[cfg(test)]
-mod shortcut_tests {
-    use super::*;
-    use crate::app::actions;
-    use rex_linux::keymap::Overrides;
-    use serde_json::json;
-
-    #[test]
-    fn defaults_are_compact_and_in_registry_order() {
-        let map = actions::resolve(&Overrides::default());
-        let effective = actions::effective(&map, &[]);
-        let panes = shortcut_rows(&effective, "Panes");
-        let focus: Vec<_> = panes
-            .iter()
-            .filter(|r| r.binding.binding.action == "pane.focus")
-            .collect();
-        assert_eq!(focus.len(), 1);
-        assert!(focus[0].arrows);
-        let interface = shortcut_rows(&effective, "Interface");
-        assert_eq!(interface.iter().filter(|r| r.also_numpad).count(), 3);
-        assert!(
-            !interface
-                .iter()
-                .any(|r| r.binding.binding.keys[0].contains("Numpad"))
-        );
-        for category in [
-            "Navigate",
-            "Create and close",
-            "Panes",
-            "Text and view",
-            "Interface",
-        ] {
-            let rows = shortcut_rows(&effective, category);
-            let positions: Vec<_> = rows
-                .iter()
-                .map(|r| {
-                    actions::SPECS
-                        .iter()
-                        .position(|s| s.name == r.binding.binding.action)
-                        .unwrap()
-                })
-                .collect();
-            assert!(positions.windows(2).all(|w| w[0] <= w[1]));
-        }
-        let scroll: Vec<_> = effective
-            .iter()
-            .filter(|b| b.binding.action == "pane.scroll")
-            .map(|b| actions::binding_title(&b.binding))
-            .collect();
-        assert!(scroll.contains(&"Scroll up · 20 lines".into()));
-        assert!(scroll.contains(&"Scroll down · 20 lines".into()));
-    }
-
-    #[test]
-    fn custom_focus_is_not_folded_and_try_order_is_retained() {
-        let map = actions::resolve(&Overrides::parse(&json!([
-            {"keys":"ctrl+alt+left","action":"pane.focus","args":{"direction":"right"}},
-            {"keys":"ctrl+j","action":"client.tab.new"},
-            {"keys":"ctrl+y","action":"client.tab.new"},
-            {"keys":"ctrl+[Numpad0]","action":"client.zoom.in"}
-        ])));
-        let effective = actions::effective(&map, &[]);
-        assert!(shortcut_rows(&effective, "Panes").iter().all(|r| !r.arrows));
-        let expected: Vec<_> = effective
-            .iter()
-            .filter(|b| b.binding.action == "client.tab.new")
-            .map(|b| &b.binding.keys)
-            .collect();
-        let rows = shortcut_rows(&effective, "Create and close");
-        let actual: Vec<_> = rows
-            .iter()
-            .filter(|r| r.binding.binding.action == "client.tab.new")
-            .map(|r| &r.binding.binding.keys)
-            .collect();
-        assert_eq!(actual, expected);
-        assert!(
-            shortcut_rows(&effective, "Interface")
-                .iter()
-                .any(|r| r.binding.binding.keys == ["ctrl+[Numpad0]"] && !r.also_numpad)
-        );
-    }
+    modal_layer(
+        s,
+        surface(s, viewport),
+        true,
+        super::toolbar_reveal::row_height(s),
+    )
 }

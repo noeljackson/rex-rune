@@ -2,135 +2,245 @@
 //! trackpad gesture locks to, Shift with a mouse wheel, momentum, `Tx::scroll_into_view` and
 //! `Tx::scroll_to_x` on x.
 //!
-//! A gesture moves one axis, picked by its first delta, as AppKit's predominant-axis scrolling
-//! does: mostly horizontal goes to the innermost horizontal viewport under the pointer, else to
+//! A gesture moves one axis, picked after opening diagonal motion clears a small slop, as
+//! AppKit's predominant-axis scrolling does: mostly horizontal goes to the innermost horizontal viewport under the pointer, else to
 //! the innermost vertical one, and a diagonal never moves both. The gesture keeps that axis
 //! wherever the pointer ends up, as AppKit latches a gesture to the view it began on: one that
 //! began outside any horizontal viewport stays vertical when the content scrolls one under the
 //! pointer. Without phases (a mouse wheel), only a pause or a delta wholly on the other axis
 //! ends the lock, so Shift + wheel and then the plain wheel each scroll at once.
+mod lock;
+mod overflow;
+
 use super::*;
-use crate::machine::{Attempt, Seq};
+use crate::machine::Attempt;
 
-/// Seconds without a delta after which the next one starts a new gesture, where the platform
-/// reports no phases (a mouse wheel, most trackpads off macOS).
-const WHEEL_IDLE: f64 = 0.1;
-/// Seconds without a delta after which a gesture the platform began counts as over, should its
-/// end never come (the window lost the pointer or focus mid-gesture).
-const PHASED_IDLE: f64 = 1.0;
-/// A gesture that begins within this many seconds of one ending is its momentum (AppKit
-/// reports momentum as a phase of its own), so it keeps the axis.
-const MOMENTUM_GAP: f64 = 0.05;
+#[cfg(test)]
+use lock::{GestureKind, MOMENTUM_GAP, PHASED_IDLE, WHEEL_IDLE, WheelPhase, WheelRun};
+pub(in crate::runtime) use lock::{WheelLock, WheelOwner};
 
-/// The wheel or trackpad gesture in progress, and who has it.
-#[derive(Debug, Default)]
-pub(super) struct WheelLock {
-    seq: Seq,
-    /// The gesture deltas arriving now belong to: a new one whenever a gesture starts or the
-    /// window loses the gesture.
-    pub(super) gesture: Attempt,
-    /// The gesture `owner` belongs to, behind `gesture` while a delta of an earlier gesture
-    /// still waits in the queue for `on_wheel` handlers.
-    pub(super) run_gesture: Attempt,
-    pub(super) owner: WheelOwner,
-    /// When the last delta came, in clock seconds (`now_clock`: the wall in a window, the
-    /// virtual clock headless, so scripts lock axes deterministically).
-    at: Option<f64>,
-    phase: WheelPhase,
-    /// When the platform last ended a gesture.
-    ended: Option<f64>,
-}
-
-/// Who has the gesture `WheelLock::run_gesture`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(super) enum WheelOwner {
-    /// Nobody yet: its first delta picks.
-    #[default]
-    Unpicked,
-    /// The `on_wheel` element that took the gesture's first delta and hears the rest.
-    Handler(String),
-    /// Scrolling vertically.
-    Vertical,
-    /// Scrolling the horizontal viewport the gesture began on, latched through the gesture
-    /// and its momentum.
-    Horizontal(NodeId),
-}
-
-impl WheelOwner {
-    /// Horizontal (`true`) or vertical, once a delta picked an axis.
-    fn horizontal(&self) -> Option<bool> {
-        match self {
-            WheelOwner::Vertical => Some(false),
-            WheelOwner::Horizontal(_) => Some(true),
-            WheelOwner::Unpicked | WheelOwner::Handler(_) => None,
-        }
-    }
-}
-
-/// Whether the platform reports the gesture's phases.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum WheelPhase {
-    /// No phases (a mouse wheel): a pause or a delta wholly on the other axis ends it.
-    #[default]
-    Unphased,
-    /// The platform began it: it holds the axis until it ends, however slowly it moves.
-    Phased,
-    /// The momentum of a phased gesture that ended. One that begins as momentum ends is a new
-    /// touch (a finger caught the coasting content), not more momentum.
-    Momentum,
-}
-
-impl WheelLock {
-    pub(super) fn sync_gesture(&mut self, gesture: Attempt) {
-        if self.run_gesture != gesture {
-            self.run_gesture = gesture;
-            self.owner = WheelOwner::Unpicked;
-        }
-    }
-
-    /// The gesture is the momentum of one that ended (`WheelEvent::momentum`).
-    pub(super) fn momentum(&self) -> bool {
-        self.phase == WheelPhase::Momentum
-    }
-
-    /// The next gesture starts, unphased. Who has it starts afresh too, unless a delta of an
-    /// earlier gesture still waits for `on_wheel` handlers (`queued`): `run_wheel` catches up
-    /// once it has run.
-    fn restart(&mut self, queued: bool) {
-        self.gesture = self.seq.next();
-        self.phase = WheelPhase::Unphased;
-        self.ended = None;
-        if !queued {
-            self.run_gesture = self.gesture;
-            self.owner = WheelOwner::Unpicked;
-        }
-    }
-}
-
-/// A wheel event's delta in points, positive moving content right and down. With Shift, a delta
-/// with no horizontal part turns horizontal, as browsers and Windows and Linux apps do for a
-/// mouse wheel. macOS turns it itself (`shift` is false there), and a delta that already has a
-/// horizontal part was turned by the system or comes from a trackpad.
-pub(crate) fn wheel_delta(delta: winit::event::MouseScrollDelta, scale: f32, shift: bool) -> (f32, f32) {
+/// A wheel event's routed `(dx, dy, unrouted_dy)` in points, positive moving content right and
+/// down. With Shift, a delta with no horizontal part turns horizontal (returning the pre-shift
+/// vertical delta when non-zero), as browsers and Windows and Linux apps do for a mouse wheel.
+/// macOS turns it itself (`shift` is false there), and a delta that already has a horizontal part
+/// was turned by the system or comes from a trackpad.
+pub(crate) fn wheel_delta_routed(
+    delta: winit::event::MouseScrollDelta,
+    scale: f32,
+    shift: bool,
+    line_points: f32,
+) -> (f32, f32, Option<f32>) {
     let (dx, dy) = match delta {
         winit::event::MouseScrollDelta::PixelDelta(p) => (p.x as f32 / scale, p.y as f32 / scale),
-        winit::event::MouseScrollDelta::LineDelta(x, y) => (x * 40.0, y * 40.0),
+        winit::event::MouseScrollDelta::LineDelta(x, y) => (x * line_points, y * line_points),
     };
-    if shift && dx == 0.0 { (dy, 0.0) } else { (dx, dy) }
+    if shift && dx == 0.0 {
+        (dy, 0.0, (dy != 0.0).then_some(dy))
+    } else {
+        (dx, dy, None)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn wheel_delta(
+    delta: winit::event::MouseScrollDelta,
+    scale: f32,
+    shift: bool,
+    line_points: f32,
+) -> (f32, f32) {
+    let (dx, dy, _) = wheel_delta_routed(delta, scale, shift, line_points);
+    (dx, dy)
+}
+
+// Chromium 152: ui/events/event.cc (kWheelDelta on Linux), ui/events/x/events_x_utils.cc
+// (XI2 scroll increments), ui/events/cocoa/cocoa_event_utils.h (kScrollbarPixelsPerCocoaTick)
+// and cc/input/scroll_utils.h (kPixelsPerLineStep for browser line units).
+#[cfg(any(not(target_os = "windows"), test))]
+pub(crate) const LINE_POINTS: f32 = if cfg!(target_os = "linux") {
+    120.0
+} else {
+    40.0
+};
+
+#[cfg(any(target_os = "windows", test))]
+impl RuntimeCore {
+    /// Resolves Windows `LineDelta` points per notch from an `SPI_GETWHEELSCROLLLINES` /
+    /// `SPI_GETWHEELSCROLLCHARS` `count`: `(routed_points, vertical_points, page)`.
+    pub(crate) fn resolve_windows_wheel_points(
+        &self,
+        delta: winit::event::MouseScrollDelta,
+        count: u32,
+        shift: bool,
+    ) -> (f32, f32, bool) {
+        let winit::event::MouseScrollDelta::LineDelta(x, y) = delta else {
+            return (0.0, 0.0, false);
+        };
+        let horizontal = x != 0.0;
+        // Chromium 152: ui/events/blink/web_input_event_builders_win.cc, WebMouseWheelEventBuilder.
+        const POINTS_PER_SCROLL_LINE: f32 = 100.0 / 3.0;
+        if !horizontal && count == u32::MAX {
+            // WHEEL_PAGESCROLL: cc/input/input_handler.cc, ResolveScrollGranularityToPixels,
+            // uses the smaller of the scroller and the window. Clamp after applying the ticks.
+            let page_for = |horiz: bool| {
+                const PAGE_FRACTION: f32 = 0.875;
+                let viewport = self
+                    .pointer()
+                    .and_then(|(px, py)| self.scroll_at_axis(px, py, horiz))
+                    .and_then(|id| self.tree.node_index.get(&id))
+                    .map(|&i| self.tree.nodes[i].local);
+                let (window, scroller) = if horiz {
+                    (self.viewport.0, viewport.map(|r| r.w))
+                } else {
+                    (self.viewport.1, viewport.map(|r| r.h))
+                };
+                let page = scroller.unwrap_or(window).min(window) * self.zoom() * PAGE_FRACTION;
+                if y == 0.0 {
+                    0.0
+                } else {
+                    page.max(1.0 / y.abs())
+                }
+            };
+            let v_points = page_for(false);
+            (
+                if shift { page_for(true) } else { v_points },
+                v_points,
+                true,
+            )
+        } else {
+            let pts = count as f32 * POINTS_PER_SCROLL_LINE;
+            (pts, pts, false)
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl RuntimeCore {
+    #[allow(unsafe_code)]
+    pub(crate) fn windows_wheel_points(
+        &self,
+        delta: winit::event::MouseScrollDelta,
+        shift: bool,
+    ) -> (f32, f32, bool) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
+        };
+        let winit::event::MouseScrollDelta::LineDelta(x, _) = delta else {
+            return (0.0, 0.0, false);
+        };
+        let (setting, default) = if x != 0.0 {
+            (SPI_GETWHEELSCROLLCHARS, 1u32)
+        } else {
+            (SPI_GETWHEELSCROLLLINES, 3u32)
+        };
+        let mut count = default;
+        // SAFETY: both SPI queries write one UINT. Read per event so Settings changes apply immediately.
+        if unsafe { SystemParametersInfoW(setting, 0, (&raw mut count).cast(), 0) } == 0 {
+            count = default;
+        }
+        self.resolve_windows_wheel_points(delta, count, shift)
+    }
 }
 
 /// Whether Shift turns the wheel on this platform (macOS does it before the app sees the event).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const SHIFT_TURNS_WHEEL: bool = !cfg!(target_os = "macos");
 
-impl ScrollState {
-    /// The offset, velocity and limit on one axis.
-    pub(super) fn axis(&mut self, horizontal: bool) -> (&mut f64, f64) {
-        if horizontal { (&mut self.x.offset, self.x.max) } else { (&mut self.offset, self.max) }
+/// Scroll delta after Chromium's Shift + vertical wheel horizontal turn
+/// (`MouseWheelEventQueue::ProcessMouseWheelAck` / `GetPlatformSpecificDefaultEventAction`):
+/// turns a purely-vertical Shift wheel (without Ctrl) horizontal when a host has not already
+/// swapped `dx`. On macOS, a real Shift + trackpad (`precise == true`) stays vertical while a
+/// Shift + mouse wheel (`!precise`) turns horizontal so headless/scripted calls match.
+pub(in crate::runtime) fn shift_scroll_delta(ev: crate::WheelEvent) -> (f32, f32) {
+    if ev.mods.shift
+        && !ev.mods.ctrl
+        && ev.dx == 0.0
+        && ev.dy != 0.0
+        && (SHIFT_TURNS_WHEEL || !ev.precise)
+    {
+        (ev.dy, 0.0)
+    } else {
+        (ev.dx, ev.dy)
     }
 }
 
-impl<S: 'static> Runtime<S> {
+impl ScrollState {
+    /// The offset, velocity and limit on one axis.
+    pub(in crate::runtime) fn axis(&mut self, horizontal: bool) -> (&mut f64, f64) {
+        if horizontal {
+            (&mut self.x.offset, self.x.max)
+        } else {
+            (&mut self.offset, self.max)
+        }
+    }
+}
+
+impl requests::ScrollTables {
+    /// A delta arrived: a gesture idle too long, or ended and not followed by its momentum,
+    /// is over, and this delta starts the next. Without phases, a modifier change or a delta
+    /// wholly on the other axis (Shift let go, a tilt, a second wheel) also starts a new gesture.
+    #[inline]
+    pub(in crate::runtime) fn wheel_delta(
+        &mut self,
+        now: f64,
+        dx: f32,
+        dy: f32,
+        mods: crate::Mods,
+        pending: Option<Attempt>,
+    ) -> bool {
+        self.drop_holds();
+        self.wheel_lock.delta(now, dx, dy, mods, pending)
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(in crate::runtime) fn web_wheel_delta(
+        &mut self,
+        now: f64,
+        dx: f32,
+        dy: f32,
+        mods: crate::Mods,
+        pending: Option<Attempt>,
+        allow_flip: bool,
+    ) -> bool {
+        self.drop_holds();
+        self.wheel_lock.delta_with_flip(now, dx, dy, mods, pending, allow_flip)
+    }
+
+    #[inline]
+    pub(super) fn wheel_began_at(&mut self, now: f64, queued: bool, pending: Option<Attempt>) {
+        let active = !matches!(self.wheel_lock.owner(), WheelOwner::Unpicked { .. });
+        let os_momentum = !self.trackpad_momentum();
+        self.wheel_lock
+            .began(now, active, queued, pending, os_momentum);
+    }
+
+    #[inline]
+    pub(super) fn wheel_ended_at(&mut self, now: f64, cancelled: bool) {
+        self.wheel_lock.ended_at(now, cancelled);
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(in crate::runtime) fn restart_wheel_unphased(
+        &mut self,
+        now: f64,
+        mods: crate::Mods,
+        pending: Option<Attempt>,
+    ) {
+        self.wheel_lock.restart_unphased(now, mods, pending);
+    }
+
+    #[inline]
+    pub(super) fn wheel_lost(&mut self, pending: Option<Attempt>) {
+        self.wheel_lock.lost(pending);
+        self.clear_web_wheel_claim();
+        for st in self.scrolls.values_mut() {
+            st.hand.clear();
+        }
+    }
+}
+
+impl RuntimeCore {
     /// A wheel or trackpad delta in points on both axes (positive moves content right and
     /// down). The gesture's first delta picks the axis and the rest of the gesture keeps it:
     /// mostly horizontal scrolls the innermost [`El::scroll_x`] or [`El::scroll_xy`] viewport
@@ -139,98 +249,353 @@ impl<S: 'static> Runtime<S> {
     /// without them a pause of 0.1 s ends a gesture. An [`El::on_wheel`] handler under the
     /// pointer hears it first; [`Self::wheel_event`] also passes modifiers and phases.
     pub fn wheel_xy(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
-        if dx == 0.0 && dy == 0.0 { return; }
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
         self.wheel_event(crate::WheelEvent::new(dx, dy).at(x, y));
     }
 
-    /// A delta arrived: a gesture idle too long, or ended and not followed by its momentum,
-    /// is over, and this delta starts the next. Without phases, a delta wholly on the other
-    /// axis (Shift let go, a tilt, a second wheel) also starts a new gesture.
-    pub(super) fn wheel_delta_arrived(&mut self, dx: f32, dy: f32) {
-        self.drop_scroll_holds();
-        let now = self.now_clock();
-        let queued = self.wheel_queued(None);
-        let l = &mut self.wheel_lock;
-        let phased = l.phase != WheelPhase::Unphased;
-        let idle = if phased { PHASED_IDLE } else { WHEEL_IDLE };
-        let flipped = !phased && l.run_gesture == l.gesture && l.owner.horizontal().is_some_and(|h| if h { dx == 0.0 } else { dy == 0.0 });
-        let stale = l.ended.is_some() || l.at.is_none_or(|a| now - a > idle) || flipped;
-        if stale { l.restart(queued); }
-        l.at = Some(now);
+    /// The gesture the oldest wheel delta still waiting for `on_wheel` handlers belongs to: the
+    /// only owner a new gesture can hand over to, since the queue runs in order.
+    pub(in crate::runtime) fn wheel_pending(&self) -> Option<Attempt> {
+        self.frame.queue.iter().find_map(|a| match a {
+            Action::Wheel(w) => Some(w.gesture),
+            Action::WheelRepost(r) => Some(r.gesture),
+            _ => None,
+        })
     }
 
     /// Whether a wheel delta waits in the queue for `on_wheel` handlers: one of gesture `of`,
     /// or of any gesture.
-    pub(super) fn wheel_queued(&self, of: Option<Attempt>) -> bool {
-        self.queue.iter().any(|a| matches!(a, Action::Wheel(g, ..) if of.is_none_or(|of| *g == of)))
+    pub(in crate::runtime) fn wheel_queued(&self, of: Option<Attempt>) -> bool {
+        self.frame.queue.iter().any(|a| match a {
+            Action::Wheel(w) => of.is_none_or(|of| w.gesture == of),
+            Action::WheelRepost(r) => of.is_none_or(|of| r.gesture == of),
+            _ => false,
+        })
     }
 
     /// Scrolls by a delta no `on_wheel` handler took, on the axis the gesture locked to.
-    pub(super) fn wheel_scroll_for(&mut self, gesture: Attempt, x: f32, y: f32, dx: f32, dy: f32) {
-        if dx == 0.0 && dy == 0.0 { return; }
-        self.wheel_lock.sync_gesture(gesture);
-        let l = &self.wheel_lock;
-        let horizontal = match l.owner.horizontal() {
-            // Without phases, a delta wholly on the other axis is another wheel turning (Shift
-            // let go, a tilt, a second device), so it picks afresh rather than being dropped.
-            Some(h) if l.phase != WheelPhase::Unphased || if h { dx != 0.0 } else { dy != 0.0 } => h,
-            _ => {
-                let scroller = (dx.abs() > dy.abs()).then(|| self.scroll_at_axis(x, y, true)).flatten();
-                self.wheel_lock.owner = scroller.map_or(WheelOwner::Vertical, WheelOwner::Horizontal);
-                scroller.is_some()
+    /// `phased` is that delta's own gesture's policy, which a delta queued before a newer
+    /// gesture began keeps.
+    pub(in crate::runtime) fn wheel_scroll_for(
+        &mut self,
+        gesture: Attempt,
+        ev: crate::WheelEvent,
+        phased: bool,
+        start: crate::runtime::gesture_dispatch::WheelStart,
+    ) {
+        let (x, y) = (ev.x, ev.y);
+        let (dx, dy) = shift_scroll_delta(ev);
+        let synth_trackpad =
+            self.scroll.trackpad_momentum() && phased && ev.precise && !ev.notch && !ev.momentum;
+        if synth_trackpad {
+            if ev.phase == crate::GesturePhase::Began
+                && matches!(self.scroll.trackpad_state(), scroll_trackpad::State::Idle)
+            {
+                self.trackpad_began(self.now_clock());
             }
+            if dx != 0.0 || dy != 0.0 {
+                if self.reduced_motion || self.settled {
+                    self.cancel_trackpad_pan_clamped();
+                    self.wheel_scroll_axes(gesture, x, y, ev, phased, start);
+                } else {
+                    self.scroll.wheel_lock.sync_gesture(gesture);
+                    if let Some((horizontal, dx, dy)) =
+                        self.wheel_scroll_pick(gesture, ev, phased, true, start)
+                    {
+                        self.trackpad_pan_delta(gesture, x, y, dx, dy, ev.mods, horizontal, start);
+                    }
+                }
+            }
+            if ev.phase == crate::GesturePhase::Ended {
+                if ev.cancelled {
+                    self.trackpad_lost();
+                } else {
+                    self.trackpad_ended(self.now_clock());
+                }
+            }
+            return;
+        }
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        self.wheel_scroll_axes(gesture, x, y, ev, phased, start);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wheel_scroll_axes(
+        &mut self,
+        gesture: Attempt,
+        x: f32,
+        y: f32,
+        ev: crate::WheelEvent,
+        phased: bool,
+        start: crate::runtime::gesture_dispatch::WheelStart,
+    ) {
+        self.scroll.wheel_lock.sync_gesture(gesture);
+        // Without phases, a delta wholly on the other axis is another wheel turning (Shift let
+        // go, a tilt, a second device), so it picks afresh rather than being dropped.
+        let Some((horizontal, dx, dy)) = self.wheel_scroll_pick(gesture, ev, phased, false, start)
+        else {
+            return;
         };
-        if horizontal { if dx != 0.0 { self.wheel_x(x, y, dx); } } else if dy != 0.0 { self.wheel(x, y, dy); }
+        if horizontal {
+            if dx != 0.0 {
+                self.wheel_x(gesture, x, y, dx, ev.notch, ev.momentum, phased, start);
+            }
+        } else if dy != 0.0 {
+            if ev.notch {
+                self.wheel_notch(x, y, dy, ev.mods, phased, start)
+            } else {
+                self.wheel_from(x, y, dy, ev.mods, phased, ev.momentum, start)
+            }
+        }
+    }
+
+    /// An undecided precision gesture retains its opening motion, keyed to its own attempt.
+    /// Pure single-axis fractions need no slop. An outward horizontal push at an edge leaves
+    /// it undecided and drops that push, so reversing can scroll without lifting the fingers,
+    /// unless synthesized trackpad rubber-banding can pull past that edge with no vertical
+    /// viewport in the chain to yield to.
+    fn wheel_scroll_pick(
+        &mut self,
+        gesture: Attempt,
+        ev: crate::WheelEvent,
+        phased: bool,
+        rubber_band: bool,
+        start: crate::runtime::gesture_dispatch::WheelStart,
+    ) -> Option<(bool, f32, f32)> {
+        let (mut dx, mut dy) = shift_scroll_delta(ev);
+        if !phased && let Some((target, mapped_dx)) = self.wheel_x_from_vertical(ev, start) {
+            return Some((
+                self.scroll.wheel_lock.repick(gesture, Some(target)),
+                mapped_dx,
+                0.0,
+            ));
+        }
+        if let Some(h) = self.scroll.wheel_lock.keeps_axis(gesture, dx, dy, phased) {
+            return Some((h, dx, dy));
+        }
+        let precise = phased && ev.precise && !ev.notch;
+        if precise
+            && let Some(WheelOwner::Unpicked { dx: x, dy: y }) =
+                self.scroll.wheel_lock.owner_of(gesture)
+        {
+            dx += x;
+            dy += y;
+            if (dx == 0.0 && dy == 0.0) || (dx != 0.0 && dy != 0.0 && dx.abs().max(dy.abs()) < 1.0)
+            {
+                self.scroll
+                    .wheel_lock
+                    .set_owner(gesture, WheelOwner::Unpicked { dx, dy });
+                return None;
+            }
+        }
+        let across = self.wheel_x_target(ev.x, ev.y, dx, dy, start);
+        if dx.abs() > dy.abs() && across.is_none() {
+            if let Some(edge) = self.scroll_at_axis_from(ev.x, ev.y, true, start) {
+                let behavior = self.viewport_overscroll(edge, true);
+                if precise {
+                    if rubber_band
+                        && behavior.allows_rubber_band()
+                        && (self.scroll_at_axis_from(ev.x, ev.y, false, start).is_none()
+                            || behavior.stops_chaining())
+                    {
+                        return Some((self.scroll.wheel_lock.repick(gesture, Some(edge)), dx, dy));
+                    }
+                    self.scroll
+                        .wheel_lock
+                        .set_owner(gesture, WheelOwner::default());
+                    return None;
+                }
+                if behavior.stops_chaining() {
+                    return None;
+                }
+            } else if self.scroll_chain_contained(ev.x, ev.y, true, start) {
+                if precise {
+                    self.scroll
+                        .wheel_lock
+                        .set_owner(gesture, WheelOwner::default());
+                }
+                return None;
+            }
+        }
+        Some((self.scroll.wheel_lock.repick(gesture, across), dx, dy))
     }
 
     /// The platform began a trackpad gesture (winit's `TouchPhase::Started` on a wheel event):
     /// its first delta picks the axis afresh, unless it is the momentum of one that just ended.
     pub fn wheel_began(&mut self) {
         let now = self.now_clock();
-        let gesture = self.wheel_lock.gesture;
+        let gesture = self.scroll.wheel_lock.gesture;
         // A delta queued for `on_wheel` handlers hasn't picked who has the gesture yet.
         let queued = self.wheel_queued(Some(gesture));
-        let any_queued = self.wheel_queued(None);
-        let l = &mut self.wheel_lock;
-        let active = l.run_gesture == gesture && l.owner != WheelOwner::Unpicked;
-        let momentum = !l.momentum() && (active || queued) && l.ended.is_some_and(|e| now - e <= MOMENTUM_GAP);
-        if !momentum { l.restart(any_queued); }
-        l.phase = if momentum { WheelPhase::Momentum } else { WheelPhase::Phased };
-        l.ended = None;
-        l.at = Some(now);
+        let pending = self.wheel_pending();
+        self.scroll.wheel_began_at(now, queued, pending);
+        if self.scroll.trackpad_momentum() {
+            self.trackpad_began(now);
+        }
     }
 
-    /// The platform ended a trackpad gesture (`TouchPhase::Ended` or `Cancelled`).
+    /// The platform ended a trackpad gesture normally (`TouchPhase::Ended`).
     pub fn wheel_ended(&mut self) {
-        self.wheel_lock.ended = Some(self.now_clock());
+        self.finish_wheel(false);
+    }
+
+    /// The platform cancelled a trackpad gesture (`TouchPhase::Cancelled`): ends without momentum.
+    pub(crate) fn wheel_cancelled(&mut self) {
+        self.finish_wheel(true);
+    }
+
+    fn finish_wheel(&mut self, cancelled: bool) {
+        let now = self.now_clock();
+        self.scroll.wheel_ended_at(now, cancelled);
+        if self.paint.has_active_retained_layers() {
+            self.finish_retained_pose_wheel_burst();
+        }
+        self.finish_phased_wheel_snaps();
+        if self.scroll.trackpad_momentum() && !self.wheel_queued(None) {
+            if cancelled {
+                self.trackpad_lost();
+            } else {
+                self.trackpad_ended(now);
+            }
+        }
     }
 
     /// The window lost the pointer or focus: a gesture in progress won't report its end here.
-    pub(super) fn wheel_lost(&mut self) {
-        let queued = self.wheel_queued(None);
-        self.wheel_lock.restart(queued);
-        self.wheel_lock.at = None;
+    pub(in crate::runtime) fn wheel_lost(&mut self) {
+        let pending = self.wheel_pending();
+        self.scroll.wheel_lost(pending);
+        self.finish_phased_wheel_snaps();
+        self.trackpad_lost();
     }
 
-    /// Scrolls the horizontal viewport latched for the gesture (or the innermost one at (x, y))
-    /// by `dx` points, 1:1.
-    fn wheel_x(&mut self, x: f32, y: f32, dx: f32) {
-        self.release_hover_hold();
-        self.dismiss_help();
-        let latched = match self.wheel_lock.owner { WheelOwner::Horizontal(id) => Some(id), _ => None }.filter(|id| {
-            self.node_index.get(id).is_some_and(|&i| {
-                self.nodes[i].scroll.is_some() && self.nodes[i].scroll_axes.x() && !self.subtree_exiting(i) && self.allowed(i)
-            })
+    /// Scrolls the horizontal viewport latched for `gesture` (or the innermost one at (x, y)) by
+    /// `dx` points: 1:1, or for whole notches of a wheel eased there as the vertical axis does
+    /// (`Self::wheel_notch`).
+    #[allow(clippy::too_many_arguments)]
+    fn wheel_x(
+        &mut self,
+        gesture: Attempt,
+        x: f32,
+        y: f32,
+        dx: f32,
+        notch: bool,
+        momentum: bool,
+        phased: bool,
+        start: crate::runtime::gesture_dispatch::WheelStart,
+    ) {
+        let latched = match self.scroll.wheel_lock.owner_of(gesture) {
+            Some(WheelOwner::Horizontal(id)) => Some(*id),
+            _ => None,
+        }
+        .filter(|id| {
+            self.tree
+                .node_index
+                .get(id)
+                .is_some_and(|&i| self.is_scroll_viewport(i, true))
         });
-        let Some(id) = latched.or_else(|| self.scroll_at_axis(x, y, true)) else { return };
-        let Some(st) = self.scrolls.get_mut(&id) else { return };
+        let Some(id) = latched.or_else(|| self.scroll_at_axis_from(x, y, true, start)) else {
+            self.wheel_input_begins();
+            return;
+        };
+        self.interrupt_scroll_coast(Some((id, true)));
+        let (glides, curve_cfg, scale, now, track_hand) = (
+            notch && self.wheel_glides(),
+            self.scroll.wheel_curve(),
+            f64::from(self.env.scale),
+            self.now_clock(),
+            self.tracks_hand_scroll_hover(),
+        );
+        let Some(st) = self.scroll.scrolls.get_mut(&id) else {
+            self.wheel_input_begins();
+            return;
+        };
         let before = st.x.offset;
-        st.x.offset = (st.x.offset + st.x.toward(f64::from(dx))).clamp(0.0, st.x.max);
-        st.x.v = 0.0;
-        st.x.glide = None;
-        st.direct = true;
+        if glides {
+            let easing = matches!(st.x.motion, XMotion::Wheel(_));
+            let mut curve = match st.x.motion {
+                XMotion::Wheel(c) => c,
+                _ => scroll_wheel::WheelEase::still(st.x.offset, curve_cfg),
+            };
+            curve.follow(st.x.offset);
+            let (base, delta, max) = (curve.target(), st.x.toward(f64::from(dx)), st.x.max);
+            let raw_to = (base + delta).clamp(0.0, max);
+            let to = self.tree.node_index.get(&id).copied().map_or(raw_to, |vi| {
+                self.snap_step_target(vi, true, base, raw_to, max, delta.signum(), delta != 0.0)
+            });
+            let Some(st) = self.scroll.scrolls.get_mut(&id) else {
+                self.wheel_input_begins();
+                return;
+            };
+            let moved = curve.retarget_with(to, scale, curve_cfg);
+            if moved {
+                st.x.motion = XMotion::Wheel(curve);
+                st.moved();
+            } else if easing {
+                st.x.motion = XMotion::Rest;
+            }
+            if moved && track_hand {
+                self.note_hand_scroll_step(id, now);
+            }
+            self.wheel_input_begins();
+            if moved {
+                log_event!(self, "wheel-x-notch {dx:.1}");
+                self.scroll_cancels_press(id);
+            }
+            if self.paint.has_active_retained_layers() {
+                self.note_wheel_rejected_for_pose(crate::present::PoseRejectReason::UnsupportedSubtree);
+            }
+            return;
+        }
+        let delta = st.x.toward(f64::from(dx));
+        st.x.offset = (st.x.offset + delta).clamp(0.0, st.x.max);
+        let moved = st.x.offset != before;
+        let interrupted_motion = !matches!(st.x.motion, XMotion::Rest);
+        if moved || interrupted_motion {
+            st.x.motion = XMotion::Rest;
+        }
+        if moved {
+            st.moved();
+            st.note_source(if momentum {
+                crate::ScrollSource::Momentum
+            } else {
+                crate::ScrollSource::Direct
+            });
+            if track_hand {
+                self.note_hand_scroll_step(id, now);
+            }
+        }
+        if moved || interrupted_motion {
+            self.note_wheel_direct_snap(id, true, before, delta, phased);
+        }
+        if moved && notch {
+            self.paint.pixel_snap.snap_rigid_x(id);
+        }
+        self.wheel_input_begins();
+        let new_offset = self
+            .scroll
+            .scrolls
+            .get(&id)
+            .map_or(rune_motion::Vec2::ZERO, |s| {
+                rune_motion::Vec2::new(s.x.offset as f32, s.offset as f32)
+            });
         log_event!(self, "wheel-x {dx:.1}");
-        if st.x.offset != before { self.scroll_cancels_press(id); }
+        if moved {
+            self.scroll_cancels_press(id);
+        }
+        if self.paint.has_active_retained_layers() {
+            let _ = self.route_wheel_to_retained_pose(
+                id,
+                new_offset,
+                rune_motion::Vec2::new(delta as f32, 0.0),
+                moved,
+            );
+        } else if moved && self.paint.has_presenter() {
+            self.request_lazy_pose_arm_for_passthrough_wheel(id);
+        }
     }
 
     /// Releases a scroll with velocity (vx, vy) in points per second (positive moves content
@@ -241,130 +606,51 @@ impl<S: 'static> Runtime<S> {
             self.fling(x, y, vy);
             return;
         }
-        self.release_hover_hold();
-        self.dismiss_help();
-        let Some(id) = self.scroll_at_axis(x, y, true) else { return };
-        if let Some(st) = self.scrolls.get_mut(&id) {
-            st.x.v = st.x.toward(f64::from(vx)) as f32;
-            st.x.glide = None;
+        self.wheel_input_begins();
+        let Some(id) = self.scroll_at_axis(x, y, true) else {
+            return;
+        };
+        self.interrupt_scroll_coast(Some((id, true)));
+        if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+            st.clear_fling_axis(0);
+        }
+        if let Some(v) = self
+            .scroll
+            .scrolls
+            .get(&id)
+            .map(|st| st.x.toward(f64::from(vx)) as f32)
+        {
+            if !self.start_snap_fling(id, true, v)
+                && let Some(st) = self.scroll.scrolls.get_mut(&id)
+            {
+                st.x.motion = XMotion::Momentum(v);
+            }
+            if vx != 0.0
+                && let Some(bridge) = self.paint.present.as_deref_mut()
+                && bridge
+                    .pose_state()
+                    .armed_or_pending()
+                    .is_some_and(|armed| armed.root_node != id)
+            {
+                bridge.clear_lazy_pose_arm();
+                let _ = bridge.invalidate_pose(
+                    crate::present::PoseRejectReason::ScrollChainHandoff,
+                    None,
+                    rune_motion::Vec2::ZERO,
+                );
+            }
+            if vx != 0.0 && self.tracks_hand_scroll_hover() {
+                let now = self.now_clock();
+                self.note_hand_scroll_step(id, now);
+            }
             log_event!(self, "fling-x {vx:.0}");
-            if vx != 0.0 { self.scroll_cancels_press(id); }
+            if vx != 0.0 {
+                self.scroll_cancels_press(id);
+            }
         }
-    }
-
-    /// How far horizontal viewport `i`'s content reaches past its end edge (its right, or its
-    /// left right to left), negative while it fits.
-    fn scroll_overflow_x(&self, i: usize) -> f64 {
-        let view = self.nodes[i].target;
-        let reach = |c: usize| match self.nodes[i].flow {
-            crate::el::Flow::Ltr => self.nodes[c].target[2] - view[0],
-            crate::el::Flow::Rtl => view[2] - self.nodes[c].target[0],
-        };
-        let content_w = self.scroll_children(i).map(|c| f64::from(reach(c))).reduce(f64::max).unwrap_or(0.0);
-        content_w - f64::from(view[2] - view[0])
-    }
-
-    /// Steps viewport `i`'s horizontal limit and momentum, as `step_scroll` does the vertical.
-    pub(super) fn step_scroll_x(&mut self, i: usize, dt: f32) -> bool {
-        let id = self.nodes[i].id;
-        let overflow = self.scroll_overflow_x(i);
-        if let Some(active) = self.step_touch_scroll(id, overflow, dt, true) { return active; }
-        let Some(st) = self.scrolls.get_mut(&id) else { return false };
-        st.x.max = overflow.max(0.0);
-        let mut moving = false;
-        if st.x.glide.is_some() {
-            moving = scroll_offset::glide_axis(st.glide_spring(), &mut st.x.offset, &mut st.x.glide, st.x.aim.min(st.x.max), dt);
-        } else if st.x.v.abs() > 1.0 {
-            let decay = (-SCROLL_DECAY * dt).exp();
-            st.x.offset += f64::from(st.x.v * (1.0 - decay) / SCROLL_DECAY);
-            st.x.v *= decay;
-            if st.x.offset <= 0.0 || st.x.offset >= st.x.max { st.x.v = 0.0; }
-            moving = true;
-        } else {
-            st.x.v = 0.0;
-        }
-        st.x.offset = st.x.offset.clamp(0.0, st.x.max);
-        moving
-    }
-
-    /// `Tx::scroll_into_view` on x: scrolls the nearest horizontal viewport around row `key`
-    /// just far enough to show it, leaving its `El::scroll_margin`.
-    pub(super) fn reveal_row_x(&mut self, scope: Option<&str>, key: &str) {
-        let target = self.nodes.iter().position(|n| {
-            n.named(key) && n.parent.is_none_or(|p| super::in_scope(&self.nodes[p].path, scope))
-        }).map(|i| (i, self.nodes[i].target[0], self.nodes[i].local.w)).or_else(|| {
-            let (i, [x0, _, x1, _]) = self.highlight_target_in(&self.nodes, scope, key)?;
-            Some((i, x0, (x1 - x0).max(0.0)))
-        });
-        let Some((i, target_x, target_w)) = target else { return };
-        let Some(v) = std::iter::successors(self.nodes[i].parent, |&p| self.nodes[p].parent)
-            .find(|&p| self.nodes[p].scroll.is_some() && self.nodes[p].scroll_axes.x()) else { return };
-        let view = &self.nodes[v];
-        // From the viewport's start edge: its right, right to left.
-        let start = match view.flow {
-            crate::el::Flow::Ltr => target_x - view.target[0],
-            crate::el::Flow::Rtl => view.target[2] - (target_x + target_w),
-        };
-        let (left, width, viewport) = (f64::from(start), f64::from(target_w), f64::from(view.local.w));
-        let (margin, id) = (f64::from(view.scroll_edges.margin), view.id);
-        // A vertical reveal may have just mounted rows (virtual ones) that widened the content.
-        let max = self.scroll_overflow_x(v).max(0.0);
-        let Some(st) = self.scrolls.get_mut(&id) else { return };
-        st.x.max = max;
-        let offset = scroll_edge::reveal(st.x.offset, left, width, viewport, margin).clamp(0.0, max);
-        if offset == st.x.offset { return; }
-        st.x.offset = offset;
-        st.x.v = 0.0;
-        st.x.glide = None;
-        st.direct = true;
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use winit::dpi::PhysicalPosition;
-    use winit::event::MouseScrollDelta::{LineDelta, PixelDelta};
-
-    #[test]
-    fn a_gesture_begun_as_one_ends_is_its_momentum_once() {
-        use crate::{GesturePhase, WheelEvent};
-        fn view(_: &(), _: &mut Cx<()>) -> El {
-            crate::col().w_full().h_full().child(crate::col().w_full().h(300.0)
-                .scroll(crate::ScrollSpec { stick_bottom: false }).child(crate::el().w_full().h(2000.0)))
-        }
-        let mut rt = Runtime::new((), view, (300.0, 300.0), Env::default());
-        rt.frame(0.0);
-        let wheel = |rt: &mut Runtime<()>, phase| rt.wheel_event(WheelEvent::new(0.0, -10.0).at(100.0, 100.0).phase(phase));
-        wheel(&mut rt, GesturePhase::Began);
-        let first = rt.wheel_lock.gesture;
-        assert_eq!((rt.wheel_lock.owner.clone(), rt.wheel_lock.momentum()), (WheelOwner::Vertical, false));
-        wheel(&mut rt, GesturePhase::Ended);
-        wheel(&mut rt, GesturePhase::Began);
-        assert!(rt.wheel_lock.momentum(), "began right as one ended: its momentum");
-        assert_eq!((rt.wheel_lock.gesture, rt.wheel_lock.owner.clone()), (first, WheelOwner::Vertical), "keeping the gesture");
-        wheel(&mut rt, GesturePhase::Ended);
-        wheel(&mut rt, GesturePhase::Began);
-        assert!(!rt.wheel_lock.momentum(), "a finger caught the momentum: a new gesture");
-        let second = rt.wheel_lock.gesture;
-        assert_ne!(second, first);
-
-        rt.wheel_lost();
-        assert_ne!(rt.wheel_lock.gesture, second);
-        assert_eq!((rt.wheel_lock.owner.clone(), rt.wheel_lock.momentum()), (WheelOwner::Unpicked, false));
-        rt.wheel_xy(100.0, 100.0, 0.0, -10.0);
-        let wheel_gesture = rt.wheel_lock.gesture;
-        rt.wheel_xy(100.0, 100.0, -10.0, 0.0);
-        assert_ne!(rt.wheel_lock.gesture, wheel_gesture, "without phases, a delta wholly on the other axis starts another");
-    }
-
-    #[test]
-    fn shift_turns_only_a_purely_vertical_wheel() {
-        assert_eq!(wheel_delta(LineDelta(0.0, -1.0), 2.0, false), (0.0, -40.0));
-        assert_eq!(wheel_delta(LineDelta(0.0, -1.0), 2.0, true), (-40.0, 0.0), "Shift + mouse wheel");
-        assert_eq!(wheel_delta(LineDelta(1.0, 0.0), 2.0, false), (40.0, 0.0), "a horizontal wheel (WM_MOUSEHWHEEL, X11 buttons 6/7)");
-        let trackpad = PixelDelta(PhysicalPosition::new(-8.0, 20.0));
-        assert_eq!(wheel_delta(trackpad, 2.0, true), (-4.0, 10.0), "a delta with a horizontal part stays as it is");
-        assert!(SHIFT_TURNS_WHEEL != cfg!(target_os = "macos"));
-    }
-}
+#[path = "x_tests.rs"]
+mod tests;

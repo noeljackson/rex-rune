@@ -12,13 +12,21 @@ pub(crate) struct Temp(pub PathBuf);
 impl Temp {
     pub fn new(label: &str) -> Self {
         static COUNT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "rex-download-test-{}-{}-{label}",
-            std::process::id(),
-            COUNT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path.canonicalize().unwrap())
+        let root = std::env::temp_dir();
+        for _ in 0..64 {
+            let name = format!(
+                "rex-download-test-{}-{}-{label}",
+                std::process::id(),
+                COUNT.fetch_add(1, Ordering::Relaxed)
+            );
+            if let Some(path) = make(&root, &name) {
+                return Self(path.canonicalize().unwrap());
+            }
+        }
+        panic!(
+            "no unused name for a private test folder under {}",
+            root.display()
+        );
     }
     pub fn dir(&self, name: &str) -> PathBuf {
         let path = self.0.join(name);
@@ -34,6 +42,53 @@ impl Drop for Temp {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// `name` under `root`, made new by this call, or `None` when that name is already taken.
+fn make(root: &Path, name: &str) -> Option<PathBuf> {
+    let path = root.join(name);
+    match std::fs::create_dir(&path) {
+        Ok(()) => Some(path),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+        Err(error) => panic!("a private test folder {path:?}: {error}"),
+    }
+}
+
+#[test]
+fn a_private_folder_is_made_by_its_owner_and_removed_with_it() {
+    let first = Temp::new("owner");
+    let second = Temp::new("sibling");
+    let (one, two) = (first.0.clone(), second.0.clone());
+    // `Temp` canonicalizes, so on macOS this is `/private/var/...` rather than `/var/...`.
+    let root = std::env::temp_dir();
+    let root = root.canonicalize().unwrap_or(root);
+    assert!(one.starts_with(&root), "under the run's TMPDIR: {one:?}");
+    assert_ne!(one, two, "each test gets a folder of its own");
+    std::fs::write(one.join("a.rex-part"), b"x").unwrap();
+    drop(first);
+    assert!(
+        !one.exists(),
+        "the owner removed its folder and the file in it"
+    );
+    assert!(two.is_dir(), "another test's folder is untouched");
+}
+
+#[test]
+fn a_folder_name_already_on_disk_is_refused_and_never_adopted() {
+    let owner = Temp::new("claim");
+    let taken = owner.dir("taken");
+    std::fs::write(taken.join("theirs.txt"), b"mine").unwrap();
+    assert_eq!(
+        make(&owner.0, "taken"),
+        None,
+        "a folder this call did not make is not ours"
+    );
+    assert_eq!(
+        std::fs::read_to_string(taken.join("theirs.txt")).unwrap(),
+        "mine",
+        "and what it holds stays"
+    );
+    assert!(make(&owner.0, "free").unwrap().is_dir());
 }
 
 /// The names in a folder, sorted.
@@ -694,13 +749,9 @@ async fn a_partial_file_is_private_until_finished_then_world_readable_never_exec
     assert!(records.list().is_empty());
 }
 
+/// The umask as the store reads it: the real one on Linux, 022 where it cannot be read.
 fn umask() -> u32 {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    let line = status
-        .lines()
-        .find_map(|l| l.strip_prefix("Umask:"))
-        .unwrap();
-    u32::from_str_radix(line.trim(), 8).unwrap()
+    crate::platform::process::umask()
 }
 
 #[tokio::test]
@@ -1369,4 +1420,40 @@ fn no_partial_file_is_made_when_its_record_cannot_be_written() {
         "names the records file: {shown}"
     );
     assert!(names(&dir).is_empty(), "no file without a record");
+}
+
+#[test]
+fn the_low_space_failure_rounds_like_the_question() {
+    // 104_999_999 bytes free: the question says "105 MB free", and so must the refusal.
+    let free = 104_999_999;
+    let text = Failure::LowSpace { free }.to_string();
+    assert!(
+        text.contains(&format!("{} free", size_text(free))),
+        "{text}"
+    );
+    assert!(text.contains("105 MB free"), "{text}");
+    assert!(!text.contains("104"), "{text}");
+}
+
+/// A record whose start time could not be read when it was made (`started` is 0, which is
+/// every record on a platform that cannot say) must not count as abandoned while a process
+/// has its id: deleting a download in progress is the worse mistake.
+#[test]
+fn a_record_without_a_start_time_is_kept_while_its_process_id_is_in_use() {
+    let temp = Temp::new("no-start-time");
+    let dir = temp.dir("out");
+    let records = temp.records();
+    let live = format!(".live.{UUID_A}.rex-part");
+    let dead = format!(".dead.{UUID_B}.rex-part");
+    for name in [&live, &dead] {
+        std::fs::write(dir.join(name), b"partial").unwrap();
+    }
+    let ours = leftover(&dir, &live, std::process::id(), 0);
+    write_records(&records, &[ours.clone(), leftover(&dir, &dead, DEAD, 0)]);
+    assert_eq!(
+        records.clean_up_leftovers_at(1_800_000_000),
+        [dir.join(&dead)]
+    );
+    assert_eq!(names(&dir), [live.as_str()]);
+    assert_eq!(records.list(), [ours]);
 }

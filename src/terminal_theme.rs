@@ -17,16 +17,12 @@ use rexrs::api::terminal::SetTheme;
 use std::{
     collections::HashSet,
     ffi::OsString,
+    io::Read,
     path::{Path, PathBuf},
 };
 
 /// Midnight's background: the navy the Midnight chrome is drawn in.
 pub const MIDNIGHT_BACKGROUND: u32 = 0x001528;
-
-const GRUVBOX_DARK: [u32; 16] = [
-    0x282828, 0xcc241d, 0x98971a, 0xd79921, 0x458588, 0xb16286, 0x689d6a, 0xa89984, 0x928374,
-    0xfb4934, 0xb8bb26, 0xfabd2f, 0x83a598, 0xd3869b, 0x8ec07c, 0xebdbb2,
-];
 
 /// A theme's colours; a colour left out is Rex's built-in one.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -43,44 +39,8 @@ pub struct TerminalTheme {
     pub scheme: Option<&'static str>,
 }
 
-/// A terminal theme that ships with the client, paired with a chrome palette.
-pub struct Builtin {
-    /// Its id in the `terminal_theme` setting, after [`BUILTIN_PREFIX`].
-    pub id: &'static str,
-    pub name: &'static str,
-    pub chrome: ChromeTheme,
-    pub theme: fn() -> TerminalTheme,
-}
-
-/// Built-in theme ids carry this prefix; Ghostty theme names never contain a slash.
+pub use crate::chrome_theme::{BUILTINS, Builtin};
 pub const BUILTIN_PREFIX: &str = "rex/";
-
-pub const BUILTINS: &[Builtin] = &[
-    Builtin {
-        id: "midnight",
-        name: "Midnight",
-        chrome: ChromeTheme::Midnight,
-        theme: TerminalTheme::midnight,
-    },
-    Builtin {
-        id: "rose-pine",
-        name: "Rosé Pine",
-        chrome: ChromeTheme::RosePine,
-        theme: TerminalTheme::rose_pine,
-    },
-    Builtin {
-        id: "rose-pine-moon",
-        name: "Rosé Pine Moon",
-        chrome: ChromeTheme::RosePineMoon,
-        theme: TerminalTheme::rose_pine_moon,
-    },
-    Builtin {
-        id: "gruvbox-dark",
-        name: "Gruvbox Dark",
-        chrome: ChromeTheme::GruvboxDark,
-        theme: TerminalTheme::gruvbox_dark,
-    },
-];
 
 /// The built-in theme a `named:` id refers to, if it names one.
 pub fn builtin(id: &str) -> Option<&'static Builtin> {
@@ -89,83 +49,28 @@ pub fn builtin(id: &str) -> Option<&'static Builtin> {
 }
 
 /// The built-in theme paired with `chrome`: its background is the chrome's ground.
-pub fn paired(chrome: ChromeTheme) -> &'static Builtin {
-    BUILTINS
-        .iter()
-        .find(|b| b.chrome == chrome)
-        .expect("every chrome palette has a paired theme")
+pub fn paired(chrome: &ChromeTheme) -> &'static Builtin {
+    chrome.preset()
 }
 
 impl TerminalTheme {
-    /// Midnight's own: the chrome's navy behind Rex's default text, dark.
     pub fn midnight() -> Self {
-        Self {
-            background: Some(MIDNIGHT_BACKGROUND),
-            scheme: Some("dark"),
-            ..Self::default()
-        }
+        ChromeTheme::Midnight.preset().theme()
     }
-
-    /// Rosé Pine, as its Ghostty theme draws it.
     pub fn rose_pine() -> Self {
-        Self::full(
-            0x191724,
-            [0xe0def4, 0xe0def4, 0x191724, 0x403d52, 0xe0def4],
-            [
-                0x26233a, 0xeb6f92, 0x31748f, 0xf6c177, 0x9ccfd8, 0xc4a7e7, 0xebbcba, 0xe0def4,
-                0x6e6a86, 0xeb6f92, 0x31748f, 0xf6c177, 0x9ccfd8, 0xc4a7e7, 0xebbcba, 0xe0def4,
-            ],
-        )
+        ChromeTheme::RosePine.preset().theme()
     }
-
-    /// Rosé Pine Moon, as its Ghostty theme draws it.
     pub fn rose_pine_moon() -> Self {
-        Self::full(
-            0x232136,
-            [0xe0def4, 0xe0def4, 0x232136, 0x44415a, 0xe0def4],
-            [
-                0x393552, 0xeb6f92, 0x3e8fb0, 0xf6c177, 0x9ccfd8, 0xc4a7e7, 0xea9a97, 0xe0def4,
-                0x6e6a86, 0xeb6f92, 0x3e8fb0, 0xf6c177, 0x9ccfd8, 0xc4a7e7, 0xea9a97, 0xe0def4,
-            ],
-        )
+        ChromeTheme::RosePineMoon.preset().theme()
     }
-
-    /// Gruvbox Dark's background, text, cursor and palette; selection stays the chrome's.
     pub fn gruvbox_dark() -> Self {
-        Self {
-            background: Some(0x282828),
-            foreground: Some(0xebdbb2),
-            cursor: Some(0xebdbb2),
-            palette: (0..).zip(GRUVBOX_DARK).collect(),
-            scheme: Some("dark"),
-            ..Self::default()
-        }
-    }
-
-    /// A dark theme with every colour: foreground, cursor, cursor text, selection background
-    /// and selection foreground, then palette colours 0–15.
-    fn full(
-        background: u32,
-        [fg, cursor, cursor_text, sel_bg, sel_fg]: [u32; 5],
-        palette: [u32; 16],
-    ) -> Self {
-        Self {
-            background: Some(background),
-            foreground: Some(fg),
-            cursor: Some(cursor),
-            cursor_text: Some(cursor_text),
-            selection_background: Some(sel_bg),
-            selection_foreground: Some(sel_fg),
-            palette: (0..).zip(palette).collect(),
-            scheme: Some("dark"),
-        }
+        ChromeTheme::GruvboxDark.preset().theme()
     }
 
     /// A Ghostty theme file's colours, starting from none: a colour the file doesn't set
     /// stays Rex's built-in one.
     pub fn parse(name: &str, text: &str) -> Result<Self> {
         let mut theme = Self::default();
-        let mut known = false;
         for line in text.lines().map(str::trim) {
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -180,7 +85,6 @@ impl TerminalTheme {
                 .unwrap_or(value);
             let slot = match key.trim() {
                 "palette" => {
-                    known = true;
                     if let Some((index, color)) = value.split_once('=')
                         && let (Ok(index), Some(color)) =
                             (index.trim().parse::<u8>(), parse_hex(color.trim()))
@@ -198,12 +102,11 @@ impl TerminalTheme {
                 "selection-foreground" => &mut theme.selection_foreground,
                 _ => continue,
             };
-            known = true;
             if let Some(color) = parse_hex(value) {
                 *slot = Some(color);
             }
         }
-        ensure!(known, "“{name}” is not a Ghostty theme");
+        ensure!(theme != Self::default(), "“{name}” has no Ghostty colours");
         theme.palette.sort_unstable_by_key(|&(i, _)| i);
         Ok(theme)
     }
@@ -235,11 +138,7 @@ impl TerminalTheme {
     }
 }
 
-/// Whether a colour reads as light: perceived brightness above half.
-pub fn is_light(color: u32) -> bool {
-    let (r, g, b) = ((color >> 16) & 0xff, (color >> 8) & 0xff, color & 0xff);
-    (299 * r + 587 * g + 114 * b) / 1000 > 128
-}
+pub use crate::color::is_light;
 
 /// Where Ghostty themes are found, in Ghostty's order: the user's own, then Ghostty's.
 pub struct ThemeDirs {
@@ -251,7 +150,11 @@ impl ThemeDirs {
     /// `$XDG_CONFIG_HOME/ghostty/themes` (default `~/.config`), then
     /// `$GHOSTTY_RESOURCES_DIR/themes`, then `ghostty/themes` under each `$XDG_DATA_DIRS`.
     pub fn from_env() -> Self {
-        Self::from_vars(|key| std::env::var_os(key))
+        let mut dirs = Self::from_vars(|key| std::env::var_os(key));
+        // Last: an explicit `GHOSTTY_RESOURCES_DIR` and the data folders come first.
+        dirs.system
+            .extend(crate::platform::dirs::ghostty_app_themes());
+        dirs
     }
 
     fn from_vars(var: impl Fn(&str) -> Option<OsString>) -> Self {
@@ -281,6 +184,11 @@ impl ThemeDirs {
     /// Every readable theme, a name found twice taking the first directory's file, sorted
     /// by name regardless of case.
     pub fn list(&self) -> Vec<ThemeInfo> {
+        self.read_all().into_iter().map(|(info, _)| info).collect()
+    }
+
+    /// Read picker metadata and colours in one pass, in the same order as `list`.
+    pub fn read_all(&self) -> Vec<(ThemeInfo, TerminalTheme)> {
         let mut seen = HashSet::new();
         let mut themes = Vec::new();
         for (dir, custom) in self.all() {
@@ -294,20 +202,20 @@ impl ThemeDirs {
                 if !valid_name(&name) || seen.contains(&name) {
                     continue;
                 }
-                let Ok(text) = std::fs::read_to_string(entry.path()) else {
-                    continue;
-                };
-                if let Ok(theme) = TerminalTheme::parse(&name, &text) {
+                if let Some(theme) = read_theme_file(&entry.path())
+                    .and_then(|text| TerminalTheme::parse(&name, &text).ok())
+                {
                     seen.insert(name.clone());
-                    themes.push(ThemeInfo {
+                    let info = ThemeInfo {
                         light: theme.background.is_some_and(is_light),
                         name,
                         custom,
-                    });
+                    };
+                    themes.push((info, theme));
                 }
             }
         }
-        themes.sort_by_cached_key(|t| t.name.to_lowercase());
+        themes.sort_by_cached_key(|(t, _)| (t.name.to_lowercase(), t.name.clone()));
         themes
     }
 
@@ -315,8 +223,10 @@ impl ThemeDirs {
     pub fn load(&self, name: &str) -> Result<TerminalTheme> {
         ensure!(valid_name(name), "“{name}” is not a theme name");
         for (dir, _) in self.all() {
-            if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
-                return TerminalTheme::parse(name, &text);
+            if let Some(text) = read_theme_file(&dir.join(name))
+                && let Ok(theme) = TerminalTheme::parse(name, &text)
+            {
+                return Ok(theme);
             }
         }
         bail!("Theme “{name}” not found")
@@ -327,14 +237,14 @@ impl ThemeDirs {
     pub fn resolve(
         &self,
         choice: &TerminalThemeChoice,
-        chrome: ChromeTheme,
+        paired: &TerminalTheme,
     ) -> Result<Option<TerminalTheme>> {
         Ok(match choice {
             TerminalThemeChoice::FollowServer => None,
             TerminalThemeChoice::RexDefault => Some(TerminalTheme::default()),
-            TerminalThemeChoice::FollowChrome => Some((paired(chrome).theme)()),
+            TerminalThemeChoice::FollowChrome => Some(paired.clone()),
             TerminalThemeChoice::Named(id) => Some(match builtin(id) {
-                Some(builtin) => (builtin.theme)(),
+                Some(builtin) => builtin.theme(),
                 None => self.load(id)?,
             }),
         })
@@ -351,11 +261,35 @@ pub struct ThemeInfo {
 }
 
 /// A file name in a theme directory: never a path that leaves it.
-fn valid_name(name: &str) -> bool {
-    !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\'])
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.starts_with('.')
+        && !name.contains(['/', '\\', ':'])
+        && !name.contains("..")
+        && !name.chars().any(char::is_control)
+        && matches!(
+            Path::new(name).components().next(),
+            Some(std::path::Component::Normal(_))
+        )
 }
 
-fn parse_hex(value: &str) -> Option<u32> {
+pub(crate) const MAX_THEME_BYTES: u64 = 256 * 1024;
+
+pub(crate) fn read_theme_file(path: &Path) -> Option<String> {
+    // Follow symlinks to regular files, not directories, devices or pipes.
+    let meta = path.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_THEME_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    let size = std::fs::File::open(path)
+        .ok()?
+        .take(MAX_THEME_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (size as u64 <= MAX_THEME_BYTES).then_some(text)
+}
+
+pub(crate) fn parse_hex(value: &str) -> Option<u32> {
     let digits = value.strip_prefix('#').unwrap_or(value);
     if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -400,7 +334,7 @@ selection-foreground = #1e1e2e
     fn midnight_declares_the_navy_and_dark() {
         assert_eq!(
             args(&TerminalTheme::midnight()),
-            json!({"background":"#001528","scheme":"dark"})
+            json!({"background":"#001528", "scheme":"dark"})
         );
         assert_eq!(
             args(&TerminalTheme::default()),
@@ -455,7 +389,8 @@ selection-foreground = #1e1e2e
 
     #[test]
     fn a_users_theme_overrides_ghosttys_and_names_never_leave_the_directory() {
-        let root = std::env::temp_dir().join(format!("rex-linux-themes-{}", std::process::id()));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
         let (user, system) = (root.join("user"), root.join("system"));
         std::fs::create_dir_all(&user).unwrap();
         std::fs::create_dir_all(&system).unwrap();
@@ -488,7 +423,7 @@ selection-foreground = #1e1e2e
         assert!(dirs.load("../outside").is_err());
         assert!(dirs.load("missing").is_err());
         let named = |id: &str| TerminalThemeChoice::Named(id.into());
-        let dirs = |choice: &TerminalThemeChoice| dirs.resolve(choice, ChromeTheme::Midnight);
+        let dirs = |choice: &TerminalThemeChoice| dirs.resolve(choice, &TerminalTheme::midnight());
         assert_eq!(
             dirs(&named("rex/midnight")).unwrap(),
             Some(TerminalTheme::midnight())
@@ -506,7 +441,6 @@ selection-foreground = #1e1e2e
             dirs(&TerminalThemeChoice::RexDefault).unwrap(),
             Some(TerminalTheme::default())
         );
-        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
@@ -515,24 +449,34 @@ selection-foreground = #1e1e2e
             user: None,
             system: vec![],
         };
-        for chrome in ChromeTheme::ALL {
-            let builtin = paired(chrome);
+        for chrome in ChromeTheme::all() {
+            let builtin = paired(&chrome);
             assert_eq!(builtin.name, chrome.name());
             let theme = dirs
-                .resolve(&TerminalThemeChoice::FollowChrome, chrome)
+                .resolve(&TerminalThemeChoice::FollowChrome, &builtin.theme())
                 .unwrap()
                 .unwrap();
-            assert_eq!(theme, (builtin.theme)());
+            assert_eq!(theme, builtin.theme());
+            let declares_ansi = chrome != ChromeTheme::Midnight;
+            let declares_local_colors = declares_ansi && chrome != ChromeTheme::GruvboxDark;
+            assert_eq!(theme.palette.len(), if declares_ansi { 16 } else { 0 });
+            assert_eq!(theme.foreground.is_some(), declares_ansi);
+            assert_eq!(theme.cursor.is_some(), declares_ansi);
+            assert_eq!(theme.cursor_text.is_some(), declares_local_colors);
+            assert_eq!(theme.selection_foreground.is_some(), declares_local_colors);
+            assert_eq!(theme.selection_background.is_some(), declares_local_colors);
+            assert_eq!(serde_json::to_value(&chrome).unwrap(), chrome.id());
+            assert_eq!(ChromeTheme::from_id(chrome.id()), chrome);
             assert_eq!(
                 dirs.resolve(
                     &TerminalThemeChoice::Named(format!("{BUILTIN_PREFIX}{}", builtin.id)),
-                    ChromeTheme::Midnight
+                    &TerminalTheme::midnight()
                 )
                 .unwrap(),
                 Some(theme.clone()),
                 "a paired theme can be named under any chrome"
             );
-            assert_eq!(args(&theme)["scheme"], "dark");
+            assert_eq!(args(&theme)["scheme"], builtin.scheme());
         }
         assert_eq!(
             args(&TerminalTheme::rose_pine()),
@@ -561,30 +505,48 @@ selection-foreground = #1e1e2e
     }
 
     #[test]
+    fn latte_cursor_and_selected_text_are_legible() {
+        let latte = builtin("rex/catppuccin_latte").unwrap().theme();
+        for (paper, ink) in [
+            (latte.cursor, latte.cursor_text),
+            (latte.selection_background, latte.selection_foreground),
+        ] {
+            assert!(crate::color::contrast(paper.unwrap(), ink.unwrap()) >= 4.5);
+        }
+    }
+
+    #[test]
     fn the_user_directory_follows_xdg_config_home() {
-        let env = |config: &'static str| {
-            move |key: &str| {
-                Some(OsString::from(match key {
-                    "XDG_CONFIG_HOME" => config,
-                    "HOME" => "/home/someone",
-                    "GHOSTTY_RESOURCES_DIR" => "/opt/ghostty",
-                    "XDG_DATA_DIRS" => "/usr/share:relative",
-                    _ => return None,
-                }))
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let resources = root.path().join("resources");
+        let data = root.path().join("share");
+        let config = root.path().join("xdg");
+        // Drive-qualified absolute paths and the host's path-list separator on Windows;
+        // still include a relative entry to verify it is ignored on every platform.
+        let data_dirs = std::env::join_paths([data.as_path(), Path::new("relative")]).unwrap();
+        let env = |config: &Path| {
+            let config = config.as_os_str().to_owned();
+            let home = home.as_os_str().to_owned();
+            let resources = resources.as_os_str().to_owned();
+            let data_dirs = data_dirs.clone();
+            move |key: &str| match key {
+                "XDG_CONFIG_HOME" => Some(config.clone()),
+                "HOME" => Some(home.clone()),
+                "GHOSTTY_RESOURCES_DIR" => Some(resources.clone()),
+                "XDG_DATA_DIRS" => Some(data_dirs.clone()),
+                _ => None,
             }
         };
-        let dirs = ThemeDirs::from_vars(env("/tmp/xdg"));
-        assert_eq!(dirs.user, Some(PathBuf::from("/tmp/xdg/ghostty/themes")));
+        let dirs = ThemeDirs::from_vars(env(&config));
+        assert_eq!(dirs.user, Some(config.join("ghostty/themes")));
         assert_eq!(
             dirs.system,
-            [
-                PathBuf::from("/opt/ghostty/themes"),
-                PathBuf::from("/usr/share/ghostty/themes")
-            ]
+            [resources.join("themes"), data.join("ghostty/themes")]
         );
         assert_eq!(
-            ThemeDirs::from_vars(env("")).user,
-            Some(PathBuf::from("/home/someone/.config/ghostty/themes")),
+            ThemeDirs::from_vars(env(Path::new(""))).user,
+            Some(home.join(".config/ghostty/themes")),
             "an empty XDG_CONFIG_HOME means ~/.config"
         );
     }

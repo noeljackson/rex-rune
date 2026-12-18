@@ -1,6 +1,9 @@
 use super::*;
-use crate::app::actions::{self, Remote};
-use rex_linux::connection::perform::{Outcome, Pending, Request};
+use crate::app::{
+    actions::{self, Remote},
+    platform::open::{LaunchUrlError, URL_SUPPORTED},
+};
+use rex_rune::connection::perform::{Outcome, Pending, Request};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -30,8 +33,7 @@ pub(super) fn code(outcome: Outcome, expected: &str) {
 
 #[test]
 fn remote_set_is_exact_and_every_denial_is_described() {
-    let mut allowed: Vec<_> = actions::SPECS
-        .iter()
+    let mut allowed: Vec<_> = actions::offered_specs()
         .filter(|s| matches!(s.remote(), Remote::View { .. }))
         .map(|s| s.name)
         .collect();
@@ -49,19 +51,60 @@ fn remote_set_is_exact_and_every_denial_is_described() {
             "session.select"
         ]
     );
-    for action in actions::declarations() {
+    let mut tab_state: Vec<_> = actions::offered_specs()
+        .filter(|s| matches!(s.remote(), Remote::TabState))
+        .map(|s| s.name)
+        .collect();
+    tab_state.sort();
+    assert_eq!(tab_state, ["client.tab.mute"]);
+    let open_url: Vec<_> = actions::offered_specs()
+        .filter(|s| s.remote() == Remote::OpenUrl)
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(open_url, ["client.url.open"]);
+    assert!(matches!(
+        actions::find("client.ports").unwrap().remote(),
+        Remote::Never(_)
+    ));
+    assert!(matches!(
+        actions::find(actions::FOCUS_HISTORY_REVERSE)
+            .unwrap()
+            .remote(),
+        Remote::Never(_)
+    ));
+    let declarations = actions::declarations();
+    for action in &declarations {
         if matches!(
-            actions::find(&action.name).unwrap().remote(),
+            actions::offered_specs()
+                .find(|s| s.name == action.name)
+                .unwrap()
+                .remote(),
             Remote::Never(_)
         ) {
             assert!(
                 action
                     .description
+                    .as_deref()
                     .unwrap()
                     .contains("Not available remotely")
             );
         }
     }
+    let mute = declarations
+        .iter()
+        .find(|a| a.name == "client.tab.mute")
+        .expect("client.tab.mute declaration");
+    let desc = mute.description.as_deref().expect("mute description");
+    assert!(!desc.contains("Not available remotely"), "{desc}");
+    assert!(
+        desc.contains("window_id") && desc.contains("muted"),
+        "{desc}"
+    );
+    let schema = mute.args.as_ref().expect("mute schema");
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["properties"]["window_id"]["maxLength"], 128);
+    assert_eq!(schema["properties"]["session_id"]["maxLength"], 128);
+    assert_eq!(schema["properties"]["muted"]["type"], "boolean");
 }
 
 #[test]
@@ -70,7 +113,7 @@ fn remote_default_off_and_all_hazards_are_denied_without_side_effects() {
     let sidebar = ws.sidebar.is_open();
     for enabled in [false, true] {
         ws.settings.hosts[0].remote_control = enabled;
-        for spec in actions::SPECS {
+        for spec in actions::offered_specs() {
             if enabled && matches!(spec.remote(), Remote::View { .. }) {
                 continue;
             }
@@ -81,20 +124,188 @@ fn remote_default_off_and_all_hazards_are_denied_without_side_effects() {
             else {
                 panic!()
             };
-            code(
-                outcome,
-                if matches!(spec.remote(), Remote::Never(_)) {
-                    "not_supported"
-                } else {
-                    "refused"
-                },
-            );
+            let expected = match spec.remote() {
+                Remote::Never(_) => "not_supported",
+                Remote::OpenUrl if enabled && !URL_SUPPORTED => "not_supported",
+                Remote::TabState | Remote::OpenUrl if enabled => "bad_request",
+                Remote::View { .. } | Remote::TabState | Remote::OpenUrl => "refused",
+            };
+            code(outcome, expected);
             assert!(ws.panel.is_none());
             assert_eq!(ws.sidebar.is_open(), sidebar);
+            assert!(ws.settings.muted_tabs.is_empty());
         }
     }
     assert_eq!(ws.notices.len(), 1, "off notice once per host per launch");
     assert!(ws.notices[0].text.contains("rex (uid 1000)"));
+}
+
+#[test]
+fn open_url_is_advertised_only_on_supported_platforms() {
+    let ws = workspace_hosts(1);
+    let declaration = ws
+        .keymap_declaration()
+        .request
+        .actions
+        .into_iter()
+        .find(|a| a.name == actions::OPEN_URL);
+    assert_eq!(declaration.is_some(), URL_SUPPORTED);
+    if let Some(declaration) = declaration {
+        assert_eq!(declaration.kind.as_deref(), Some("client"));
+        assert_eq!(
+            declaration.args.unwrap(),
+            json!({
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"],
+                "additionalProperties": false,
+            }),
+        );
+    }
+    assert!(
+        actions::find(actions::OPEN_URL).is_none(),
+        "not a shortcut or a returned action"
+    );
+}
+
+#[test]
+fn open_url_uses_requesting_host_consent_and_connection_epoch() {
+    let mut ws = workspace_hosts(2);
+    let rx = capture_host(&mut ws, 1);
+    let mut tx = rune::Tx::default();
+    ws.hosts[1].model.connected = true;
+    ws.hosts[1].model.connection_epoch = 2;
+    ws.settings.hosts[0].remote_control = true;
+    let url = "https://example.com/?a=1&b=2";
+    let mut request = pending(actions::OPEN_URL, json!({"url": url}));
+    request.epoch = 2;
+    assert!(!actions::run(
+        &mut ws,
+        actions::OPEN_URL,
+        &request.request.args,
+        &mut tx,
+    ));
+    ws.remote_perform(1, request.clone(), &mut tx);
+    code(reply(&rx), "refused");
+    assert!(ws.opened_links.is_empty());
+
+    ws.settings.hosts[1].remote_control = true;
+    let mut stale = request.clone();
+    stale.epoch = 1;
+    ws.remote_perform(1, stale, &mut tx);
+    assert!(rx.is_empty());
+    let mut expired = request.clone();
+    expired.received -= Duration::from_secs(6);
+    ws.remote_perform(1, expired, &mut tx);
+    code(reply(&rx), "internal");
+    let mut invalid = request.clone();
+    invalid.request.args = json!({"url": "file:///etc/passwd"});
+    ws.remote_perform(1, invalid, &mut tx);
+    let outcome = reply(&rx);
+    if URL_SUPPORTED {
+        assert!(
+            matches!(outcome, Outcome::Error { code: "refused", message }
+            if message.contains("HTTP or HTTPS") && !message.contains("/etc/passwd"))
+        );
+    } else {
+        code(outcome, "not_supported");
+    }
+    assert!(ws.opened_links.is_empty());
+
+    ws.remote_perform(1, request, &mut tx);
+    if URL_SUPPORTED {
+        let HostCommand::PerformReply {
+            epoch,
+            call_id,
+            outcome,
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected the reply to client.url.open");
+        };
+        assert_eq!(
+            (epoch, call_id.as_str(), outcome),
+            (2, "1", Outcome::Performed)
+        );
+        assert_eq!(ws.opened_links, [url]);
+    } else {
+        // An unsolicited event still gets a reply even without the keymap declaration.
+        code(reply(&rx), "not_supported");
+        assert!(ws.opened_links.is_empty());
+    }
+    assert!(rx.is_empty());
+    assert_eq!(ws.active, 0, "opening a URL does not switch hosts");
+}
+
+#[test]
+fn remote_url_rate_is_enforced_per_host_and_invalid_urls_are_free() {
+    if !URL_SUPPORTED {
+        return;
+    }
+    let mut ws = workspace_hosts(2);
+    let first = capture_host(&mut ws, 0);
+    let second = capture_host(&mut ws, 1);
+    let mut tx = rune::Tx::default();
+    for host in 0..2 {
+        ws.hosts[host].model.connected = true;
+        ws.settings.hosts[host].remote_control = true;
+    }
+    ws.remote_perform(
+        0,
+        pending(actions::OPEN_URL, json!({"url": "file:///tmp/test"})),
+        &mut tx,
+    );
+    code(reply(&first), "refused");
+    let request = pending(actions::OPEN_URL, json!({"url": "https://example.com/"}));
+    for _ in 0..5 {
+        ws.remote_perform(0, request.clone(), &mut tx);
+        assert_eq!(reply(&first), Outcome::Performed);
+    }
+    ws.remote_perform(0, request.clone(), &mut tx);
+    assert_url_rate_refusal(reply(&first));
+    assert_eq!(ws.opened_links.len(), 5);
+    ws.remote_perform(1, request, &mut tx);
+    assert_eq!(reply(&second), Outcome::Performed);
+    assert_eq!(ws.opened_links.len(), 6);
+}
+
+#[test]
+fn remote_url_launch_errors_consume_the_budget_but_busy_slots_do_not() {
+    if !URL_SUPPORTED {
+        return;
+    }
+    let mut ws = workspace_hosts(1);
+    let rx = capture_host(&mut ws, 0);
+    let mut tx = rune::Tx::default();
+    ws.hosts[0].model.connected = true;
+    ws.settings.hosts[0].remote_control = true;
+    let request = pending(actions::OPEN_URL, json!({"url": "https://example.com/"}));
+    ws.url_opener_result = Some(|| Err(LaunchUrlError::Busy));
+    ws.remote_perform(0, request.clone(), &mut tx);
+    assert!(matches!(
+        reply(&rx),
+        Outcome::Error { code: "refused", message }
+            if message.contains("Too many desktop URL openers")
+    ));
+    ws.url_opener_result = Some(|| Err(LaunchUrlError::Io(std::io::ErrorKind::NotFound.into())));
+    for _ in 0..5 {
+        ws.remote_perform(0, request.clone(), &mut tx);
+        assert!(matches!(
+            reply(&rx),
+            Outcome::Error { code: "internal", message }
+                if message.contains("Could not start the desktop URL opener")
+        ));
+    }
+    ws.remote_perform(0, request, &mut tx);
+    assert_url_rate_refusal(reply(&rx));
+    assert!(ws.opened_links.is_empty());
+}
+
+fn assert_url_rate_refusal(outcome: Outcome) {
+    assert!(
+        matches!(&outcome, Outcome::Error { code: "refused", message }
+            if message.contains("five link open attempts in 30 seconds")),
+        "{outcome:?}"
+    );
 }
 
 #[test]
@@ -143,7 +354,7 @@ fn remote_guards_and_argument_checks_do_not_dispatch() {
         match field {
             "session" => p.request.session_id = Some("other".into()),
             "block" => p.request.block_id = Some("other".into()),
-            "typing" => ws.last_keypress = Some(Instant::now()),
+            "typing" => ws.last_terminal_input = Some(Instant::now()),
             "panel" => ws.perform(Intent::Settings, &mut rune::Tx::default()),
             "expired" => p.received -= Duration::from_secs(6),
             "epoch" => p.epoch = 1,
@@ -163,7 +374,7 @@ fn remote_guards_and_argument_checks_do_not_dispatch() {
                 },
             );
         }
-        ws.last_keypress = None;
+        ws.last_terminal_input = None;
         ws.panel = None;
     }
 }
@@ -171,12 +382,8 @@ fn remote_guards_and_argument_checks_do_not_dispatch() {
 #[test]
 fn remote_view_actions_use_the_local_handlers_and_announce_requester() {
     for (name, args, method) in [
-        ("client.tab.next", Value::Null, "session.focus_next_window"),
-        (
-            "client.tab.previous",
-            Value::Null,
-            "session.focus_previous_window",
-        ),
+        ("client.tab.next", Value::Null, "next"),
+        ("client.tab.previous", Value::Null, "previous"),
         (
             "pane.focus",
             json!({"direction":"right"}),
@@ -186,12 +393,16 @@ fn remote_view_actions_use_the_local_handlers_and_announce_requester() {
         ("client.tab.goto", json!({"index":2}), "navigate"),
         ("client.sidebar.toggle", Value::Null, "sidebar"),
     ] {
-        let (mut ws, rx) = tabbed_workspace("single");
+        // Previous tab needs a tab before the one on screen; tabs stop at the ends.
+        let (mut ws, rx) = tabbed_workspace(if method == "previous" {
+            "split"
+        } else {
+            "single"
+        });
         ws.settings.hosts[0].remote_control = true;
         ws.remote_perform(0, pending(name, args), &mut rune::Tx::default());
         let mut performed = 0;
         let mut dispatched = method == "sidebar" && ws.sidebar.is_open();
-        let mut operation = None;
         for command in rx.try_iter() {
             match command {
                 HostCommand::PerformReply { outcome, .. } => {
@@ -200,33 +411,16 @@ fn remote_view_actions_use_the_local_handlers_and_announce_requester() {
                 }
                 HostCommand::Request { method: m, .. } => dispatched |= m == method,
                 HostCommand::Navigate { window, .. } => {
-                    dispatched |= method == "navigate" && window.as_deref() == Some("split")
-                }
-                HostCommand::PerformBatch { id, commands, .. } => {
-                    operation = Some(id);
-                    for command in commands {
-                        match command {
-                            HostCommand::Request { method: m, .. } => dispatched |= m == method,
-                            HostCommand::Navigate { window, .. } => {
-                                dispatched |=
-                                    method == "navigate" && window.as_deref() == Some("split")
-                            }
-                            _ => panic!("unexpected view operation"),
-                        }
+                    dispatched |= match method {
+                        "navigate" | "next" => window.as_deref() == Some("split"),
+                        "previous" => window.as_deref() == Some("single"),
+                        _ => false,
                     }
                 }
                 _ => {}
             }
         }
         assert!(dispatched, "{name}");
-        if let Some(id) = operation {
-            assert_eq!(performed, 0, "{name}: do not acknowledge on dispatch");
-            assert!(ws.notices.is_empty());
-            ws.hosts[0].model.remote_result = Some((id, Outcome::Performed));
-            ws.poll_remote_workspace(Instant::now(), &mut rune::Tx::default());
-            assert_eq!(reply(&rx), Outcome::Performed);
-            performed += 1;
-        }
         assert_eq!(performed, 1);
         assert_eq!(ws.notices.len(), 1);
         assert!(
@@ -254,7 +448,7 @@ fn remote_scroll_is_local_and_requester_principal_is_display_only() {
         assert!(matches!(
             rx.recv().unwrap(),
             HostCommand::Terminal {
-                command: rex_linux::connection::Command::Scroll(-10),
+                command: rex_rune::connection::Command::Scroll(-10),
                 ..
             }
         ));
@@ -282,6 +476,7 @@ fn remote_actions_cannot_take_focus_from_a_search_field() {
     for (action, args) in [
         ("client.tab.next", Value::Null),
         ("client.sidebar.toggle", Value::Null),
+        ("session.select", json!({"session_id": "s"})),
         ("pane.scroll", json!({"lines": 1})),
     ] {
         rt.update(|s, tx| s.remote_perform(0, pending(action, args), tx));
@@ -326,7 +521,7 @@ fn search_edits_and_consumed_keys_record_activity() {
 fn remote_actions_preserve_pending_key_sequences_even_after_a_pause() {
     let (mut ws, rx) = tabbed_workspace("single");
     ws.settings.hosts[0].remote_control = true;
-    ws.local_keymap = actions::resolve(&rex_linux::keymap::Overrides::parse(&json!([
+    ws.local_keymap = actions::resolve(&rex_rune::keymap::Overrides::parse(&json!([
         {"keys": "ctrl+b>c", "action": "client.sidebar.toggle"}
     ])));
     let mut rt = runtime(ws);
@@ -409,7 +604,7 @@ fn client_label_form_trims_and_rejects_empty_without_freezing_the_default() {
     ws.perform(Intent::ClientLabel, &mut tx);
     assert_eq!(
         ws.panel.as_ref().unwrap().inputs[0].text,
-        rex_linux::settings::hostname()
+        rex_rune::settings::hostname()
     );
     ws.panel.as_mut().unwrap().inputs[0] = rune::TextEdit::new("  \n  ");
     ws.submit(&mut tx);
@@ -429,7 +624,7 @@ fn client_label_form_trims_and_rejects_empty_without_freezing_the_default() {
 }
 
 #[test]
-fn remote_control_choice_is_per_host_and_survives_save() {
+fn remote_control_switch_is_per_host_and_survives_save() {
     let mut ws = workspace_hosts(2);
     let rx = capture_host(&mut ws, 1);
     ws.hosts[1].model.connected = true;
@@ -442,24 +637,24 @@ fn remote_control_choice_is_per_host_and_survives_save() {
     code(reply(&rx), "refused");
     ws.perform(Intent::Settings, &mut rune::Tx::default());
     ws.settings_section = crate::app::panel::SettingsSection::Hosts;
-    let mut rt = runtime(ws);
+    let mut rt = runtime_at(ws, (640., 480.));
     assert!(has(&rt, "remote-control:0"));
     assert!(has(&rt, "remote-control:1"));
-    // The root eases to the window's size; the choices sit at the dialog's trailing edge.
+    // Settle the dialog before revealing the switch; mounted rows can still be clipped.
     for _ in 0..60 {
         rt.frame(1. / 60.);
     }
+    rt.update(|_, tx| tx.scroll_center_in_instant("settings-scroll:hosts", "remote-control:0"));
+    rt.frame(1. / 60.);
     click(&mut rt, "remote-control:0");
-    rt.state
-        .perform(Intent::Choose(2), &mut rune::Tx::default());
+    assert!(
+        rt.state.settings.hosts[0].remote_control,
+        "the visible switch toggled"
+    );
     assert!(Settings::load(&rt.state.settings_path).unwrap().hosts[0].remote_control);
-    assert!(Settings::load(&rt.state.settings_path).unwrap().hosts[0].workspace_control);
-    assert!(!rt.state.settings.hosts[1].workspace_control);
     let endpoint = rt.state.settings.hosts[0].endpoint.clone();
     rt.state.edit_host(0, "renamed".into(), endpoint, None);
     assert!(rt.state.settings.hosts[0].remote_control);
-    let consent = rt.state.hosts[0].consent_generation.clone();
-    let generation = consent.load(std::sync::atomic::Ordering::Acquire);
     rt.state.edit_host(
         0,
         "changed".into(),
@@ -467,44 +662,763 @@ fn remote_control_choice_is_per_host_and_survives_save() {
         None,
     );
     assert!(!rt.state.settings.hosts[0].remote_control);
-    assert!(!rt.state.settings.hosts[0].workspace_control);
-    assert_ne!(
-        consent.load(std::sync::atomic::Ordering::Acquire),
-        generation,
-        "endpoint changes invalidate queued operations"
-    );
     assert!(rt.state.settings.hosts[1].remote_control);
 }
 
-#[test]
-fn a_repeated_empty_preedit_draws_no_frame() {
-    // fcitx5 sent Preedit("") ~60 times a second to an idle window, and each one drew a frame:
-    // the window's IME hook said every one changed the view.
-    let (mut ws, _rx) = tabbed_workspace("split");
-    let (sender, _sent) = flume::unbounded();
-    super::pane_verb_tests::framed_terminal(&mut ws, "block:b", &sender, b"hello");
-    assert!(ws.active_terminal().is_some(), "a pane to type into");
-    let mut tx = rune::Tx::default();
-    let empty = rune::Ime::Preedit(String::new(), None);
-    for _ in 0..5 {
-        assert!(
-            !crate::app::input::on_ime(&mut ws, &empty, &mut tx),
-            "an unchanged preedit changes nothing on screen"
+fn two_host_mute_workspace() -> (
+    Workspace,
+    flume::Receiver<HostCommand>,
+    flume::Receiver<HostCommand>,
+) {
+    let mut ws = workspace_hosts(2);
+    let rx0 = capture_host(&mut ws, 0);
+    let rx1 = capture_host(&mut ws, 1);
+    for (host, prefix) in [(0, "h0"), (1, "h1")] {
+        let model = &mut ws.hosts[host].model;
+        model.connected = true;
+        model.sessions = vec![
+            session(&format!("{prefix}-s")),
+            session(&format!("{prefix}-bg")),
+        ];
+        model.selected = Some(format!("{prefix}-s"));
+        model.views.insert(
+            format!("{prefix}-s"),
+            serde_json::from_value(json!({
+                "revision": 1,
+                "session_id": format!("{prefix}-s"),
+                "active_window_id": format!("{prefix}-main"),
+                "windows": [
+                    {
+                        "window_id": format!("{prefix}-main"),
+                        "label": "main",
+                        "focused_block_id": format!("{prefix}-b-main"),
+                        "layers": [{"kind": "tiled", "layout": {"block_id": format!("{prefix}-b-main")},
+                            "blocks": [{"block_id": format!("{prefix}-b-main")}]}]
+                    },
+                    {
+                        "window_id": format!("{prefix}-worker"),
+                        "label": "worker",
+                        "focused_block_id": format!("{prefix}-b-worker"),
+                        "layers": [{"kind": "tiled", "layout": {"block_id": format!("{prefix}-b-worker")},
+                            "blocks": [{"block_id": format!("{prefix}-b-worker")}]}]
+                    }
+                ]
+            }))
+            .expect("selected view"),
         );
+        model.views.insert(
+            format!("{prefix}-bg"),
+            serde_json::from_value(json!({
+                "revision": 1,
+                "session_id": format!("{prefix}-bg"),
+                "active_window_id": format!("{prefix}-bg-main"),
+                "windows": [
+                    {
+                        "window_id": format!("{prefix}-bg-main"),
+                        "label": "bg-main",
+                        "focused_block_id": format!("{prefix}-b-bg-main"),
+                        "layers": [{"kind": "tiled", "layout": {"block_id": format!("{prefix}-b-bg-main")},
+                            "blocks": [{"block_id": format!("{prefix}-b-bg-main")}]}]
+                    },
+                    {
+                        "window_id": format!("{prefix}-bg-worker"),
+                        "label": "bg-worker",
+                        "focused_block_id": format!("{prefix}-b-bg-worker"),
+                        "layers": [{"kind": "tiled", "layout": {"block_id": format!("{prefix}-b-bg-worker")},
+                            "blocks": [{"block_id": format!("{prefix}-b-bg-worker")}]}]
+                    }
+                ]
+            }))
+            .expect("background view"),
+        );
+        model.background_views.insert(format!("{prefix}-bg"));
     }
-    let composing = rune::Ime::Preedit("あ".into(), Some((0, 3)));
+    ws.settings.hosts[0].remote_control = true;
+    ws.settings.hosts[1].remote_control = true;
+    (ws, rx0, rx1)
+}
+
+#[test]
+fn remote_tab_mute_works_unattended_across_panels_search_sequences_typing_and_offscreen_host() {
+    let (mut ws, rx0, rx1) = two_host_mute_workspace();
+    let (sender, _) = flume::unbounded();
+    live_terminal(&mut ws, "h0-b-main", &sender);
+    ws.local_keymap = actions::resolve(&rex_rune::keymap::Overrides::parse(&json!([
+        {"keys": "ctrl+b>c", "action": "client.sidebar.toggle"}
+    ])));
+    let mut rt = runtime(ws);
+
+    // 1. Focused search field + active keypress: host 1 (off-screen) mutes its own tab.
+    ctrl_shift(&mut rt, 'f');
+    press(&mut rt, Key::Text("a".into()));
+    let search_focus = focused(&rt);
     assert!(
-        crate::app::input::on_ime(&mut ws, &composing, &mut tx),
-        "a new preedit draws"
+        search_focus
+            .as_ref()
+            .unwrap()
+            .contains("search-field:h0-b-main")
     );
+    rt.state.last_keypress = Some(Instant::now());
+    rx1.drain();
+    rt.update(|s, tx| {
+        s.remote_perform(
+            1,
+            pending(
+                "client.tab.mute",
+                json!({"window_id": "h1-worker", "muted": true}),
+            ),
+            tx,
+        );
+    });
+    assert_eq!(reply(&rx1), Outcome::Performed);
+    assert!(rt.state.tab_muted(1, "h1-worker"));
+    assert_eq!(rt.state.active, 0, "active host did not change");
+    assert_eq!(rt.state.hosts[0].model.selected.as_deref(), Some("h0-s"));
+    assert_eq!(
+        rt.state.hosts[0]
+            .model
+            .window()
+            .unwrap()
+            .window_id
+            .as_deref(),
+        Some("h0-main")
+    );
+    assert_eq!(focused(&rt), search_focus, "search field kept focus");
     assert!(
-        !crate::app::input::on_ime(&mut ws, &composing, &mut tx),
-        "the same one again doesn't"
+        rt.state
+            .notices
+            .iter()
+            .any(|n| n.text == "test-1: rex (uid 1000) muted \"worker\""),
+        "{:?}",
+        rt.state.notices.iter().map(|n| &n.text).collect::<Vec<_>>()
     );
-    assert_eq!(ws.active_terminal().map(|t| t.preedit.as_str()), Some("あ"));
+
+    // 2. Settings panel open: host 0 mutes without closing the panel.
+    press(&mut rt, Key::Escape);
+    rt.update(|s, tx| s.perform(Intent::Settings, tx));
+    assert!(rt.state.panel.is_some());
+    rx0.drain();
+    rt.update(|s, tx| {
+        s.remote_perform(
+            0,
+            pending(
+                "client.tab.mute",
+                json!({"window_id": "h0-worker", "muted": true}),
+            ),
+            tx,
+        );
+    });
+    assert_eq!(reply(&rx0), Outcome::Performed);
+    assert!(rt.state.tab_muted(0, "h0-worker"));
+    assert!(rt.state.panel.is_some(), "panel stayed open");
+
+    // 3. Pending key sequence: remote mute succeeds and leaves the sequence intact.
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.panel.is_none());
+    rt.key(KeyEvent {
+        key: Key::Command('b'),
+        mods: Mods {
+            ctrl: true,
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1. / 60.);
+    assert_eq!(rt.state.bindings.sequence.depth, 1);
+    rx0.drain();
+    rt.update(|s, tx| {
+        s.remote_perform(
+            0,
+            pending(
+                "client.tab.mute",
+                json!({"window_id": "h0-worker", "muted": false}),
+            ),
+            tx,
+        );
+    });
+    assert_eq!(reply(&rx0), Outcome::Performed);
+    assert!(!rt.state.tab_muted(0, "h0-worker"));
+    assert_eq!(
+        rt.state.bindings.sequence.depth, 1,
+        "pending sequence untouched"
+    );
+    let sidebar = rt.state.sidebar.is_open();
+    press(&mut rt, Key::Text("c".into()));
+    assert_eq!(rt.state.bindings.sequence.depth, 0);
+    assert_ne!(
+        rt.state.sidebar.is_open(),
+        sidebar,
+        "the pending sequence tail still runs"
+    );
+}
+
+#[test]
+fn remote_tab_mute_in_background_views_suppresses_activity_without_attaching_session() {
+    use rex_rune::connection::activity::ProgramState::*;
+    let (mut ws, rx0, _rx1) = two_host_mute_workspace();
+    ws.track_activity(0);
+    // Remote mute worker tab inside background session h0-bg.
+    ws.remote_perform(
+        0,
+        pending(
+            "client.tab.mute",
+            json!({"window_id": "h0-bg-worker", "muted": true}),
+        ),
+        &mut rune::Tx::default(),
+    );
+    let commands: Vec<_> = rx0.try_iter().collect();
+    assert_eq!(commands.len(), 1, "must not send Navigate or Select");
+    assert!(matches!(
+        commands[0],
+        HostCommand::PerformReply {
+            outcome: Outcome::Performed,
+            ..
+        }
+    ));
+    assert_eq!(ws.hosts[0].model.selected.as_deref(), Some("h0-s"));
+    assert!(ws.hosts[0].model.background_views.contains("h0-bg"));
+    assert!(ws.tab_muted(0, "h0-bg-worker"));
+
+    // Activity arrives on both bg-worker (muted) and bg-main (unmuted).
+    set_activity(&mut ws, "h0-b-bg-worker", &[("", record(Blocked, true))]);
+    set_activity(&mut ws, "h0-b-bg-main", &[("", record(Error, true))]);
+
+    // Session word reflects only the unmuted main tab, not the higher-priority muted worker.
+    let (word, _, tab) = ws.session_word(0, "h0-bg").expect("bg-main status visible");
+    assert_eq!(word, "Error");
+    assert_eq!(tab, "bg-main");
+
+    // Activity chip counts only bg-main (1 error), never the muted Blocked worker.
+    let chip = ws.activity_chip().expect("chip shows unmuted error");
+    assert!(!chip.needs_you);
+    assert_eq!(chip.count, 1);
+
+    // Activity list includes bg-main and omits bg-worker.
+    let entries = ws.activity_entries("");
+    let titles: Vec<_> = entries.iter().map(|e| e.label.as_str()).collect();
+    assert_eq!(titles, ["bg-main"]);
+
+    // Desktop notifications only fire for bg-main, never for muted bg-worker.
+    let notified: Vec<_> = ws
+        .outbox
+        .iter()
+        .filter_map(|n| n.target.as_ref().and_then(|t| t.window.as_deref()))
+        .collect();
+    assert_eq!(notified, ["h0-bg-main"]);
+}
+
+#[test]
+fn remote_tab_mute_enforces_args_host_isolation_envelope_lifecycle_and_idempotency() {
+    let (mut ws, rx0, rx1) = two_host_mute_workspace();
+    // Explicit window_id and muted are both required remotely.
+    for bad in [
+        Value::Null,
+        json!({}),
+        json!({"window_id": "h0-worker"}),
+        json!({"muted": true}),
+        json!({"session_id": "h0-s", "muted": true}),
+        json!({"window_id": "   ", "muted": true}),
+        json!({"window_id": "a".repeat(129), "muted": true}),
+        json!({"window_id": "h0-worker", "muted": "yes"}),
+        json!({"window_id": "h0-worker", "muted": true, "extra": 1}),
+    ] {
+        ws.remote_perform(
+            0,
+            pending("client.tab.mute", bad.clone()),
+            &mut rune::Tx::default(),
+        );
+        code(reply(&rx0), "bad_request");
+    }
+
+    // Unknown window or unknown session -> not_found.
+    for missing in [
+        json!({"window_id": "no-such-tab", "muted": true}),
+        json!({"session_id": "no-such-session", "window_id": "h0-worker", "muted": true}),
+        json!({"session_id": "h0-bg", "window_id": "h0-worker", "muted": true}),
+    ] {
+        ws.remote_perform(
+            0,
+            pending("client.tab.mute", missing),
+            &mut rune::Tx::default(),
+        );
+        code(reply(&rx0), "not_found");
+    }
+
+    // Cross-host isolation: host 1 cannot mute or probe host 0's window ID.
+    ws.remote_perform(
+        1,
+        pending(
+            "client.tab.mute",
+            json!({"window_id": "h0-worker", "muted": true}),
+        ),
+        &mut rune::Tx::default(),
+    );
+    code(reply(&rx1), "not_found");
+    assert!(!ws.tab_muted(0, "h0-worker"));
+
+    // Envelope confinement: mismatched session_id or block_id -> refused.
+    let mut bad_session = pending(
+        "client.tab.mute",
+        json!({"window_id": "h0-worker", "muted": true}),
+    );
+    bad_session.request.session_id = Some("h0-bg".into());
+    ws.remote_perform(0, bad_session, &mut rune::Tx::default());
+    code(reply(&rx0), "refused");
+    assert!(!ws.tab_muted(0, "h0-worker"));
+
+    let mut bad_block = pending(
+        "client.tab.mute",
+        json!({"window_id": "h0-worker", "muted": true}),
+    );
+    bad_block.request.block_id = Some("h0-b-main".into());
+    ws.remote_perform(0, bad_block, &mut rune::Tx::default());
+    code(reply(&rx0), "refused");
+    assert!(!ws.tab_muted(0, "h0-worker"));
+
+    // Matching envelope session_id + block_id succeeds.
+    let mut good = pending(
+        "client.tab.mute",
+        json!({"window_id": "h0-worker", "muted": true}),
+    );
+    good.request.session_id = Some("h0-s".into());
+    good.request.block_id = Some("h0-b-worker".into());
+    ws.remote_perform(0, good, &mut rune::Tx::default());
+    assert_eq!(reply(&rx0), Outcome::Performed);
+    assert!(ws.tab_muted(0, "h0-worker"));
+    assert_eq!(ws.notices.len(), 1);
+    assert_eq!(
+        ws.notices[0].text,
+        "test-0: rex (uid 1000) muted \"worker\""
+    );
+
+    // Idempotent repeat: replies Performed, skips redundant notice and skips rewriting disk.
+    ws.notices.clear();
+    std::fs::remove_file(&ws.settings_path).ok();
+    ws.remote_perform(
+        0,
+        pending(
+            "client.tab.mute",
+            json!({"window_id": "h0-worker", "muted": true}),
+        ),
+        &mut rune::Tx::default(),
+    );
+    assert_eq!(reply(&rx0), Outcome::Performed);
+    assert!(ws.notices.is_empty(), "idempotent repeat emits no notice");
     assert!(
-        crate::app::input::on_ime(&mut ws, &rune::Ime::Commit("あ".into()), &mut tx),
-        "a commit is taken"
+        !ws.settings_path.exists(),
+        "idempotent repeat skips redundant save"
     );
-    assert_eq!(ws.active_terminal().map(|t| t.preedit.as_str()), Some(""));
+
+    // Unmute changes state, persists, and names the tab in notice.
+    ws.remote_perform(
+        0,
+        pending(
+            "client.tab.mute",
+            json!({"window_id": "h0-worker", "muted": false}),
+        ),
+        &mut rune::Tx::default(),
+    );
+    assert_eq!(reply(&rx0), Outcome::Performed);
+    assert!(!ws.tab_muted(0, "h0-worker"));
+    assert_eq!(ws.notices.len(), 1);
+    assert_eq!(
+        ws.notices[0].text,
+        "test-0: rex (uid 1000) unmuted \"worker\""
+    );
+    assert!(ws.settings_path.exists());
+
+    // Stale epoch drops silently; expired and disconnected return internal.
+    let mut stale = pending(
+        "client.tab.mute",
+        json!({"window_id": "h0-worker", "muted": true}),
+    );
+    stale.epoch = 99;
+    ws.remote_perform(0, stale, &mut rune::Tx::default());
+    assert!(rx0.is_empty());
+
+    let mut expired = pending(
+        "client.tab.mute",
+        json!({"window_id": "h0-worker", "muted": true}),
+    );
+    expired.received -= Duration::from_secs(6);
+    ws.remote_perform(0, expired, &mut rune::Tx::default());
+    code(reply(&rx0), "internal");
+
+    ws.hosts[0].model.connected = false;
+    ws.remote_perform(
+        0,
+        pending(
+            "client.tab.mute",
+            json!({"window_id": "h0-worker", "muted": true}),
+        ),
+        &mut rune::Tx::default(),
+    );
+    code(reply(&rx0), "internal");
+}
+
+#[test]
+fn remote_tab_mute_fetches_unloaded_listed_session_and_rejects_missing_or_disconnected() {
+    use rex_rune::connection::ViewFetchOutcome;
+
+    // 1. Success path: unloaded listed session triggers FetchView, then mutes on arrival.
+    let (mut ws, rx0, _rx1) = two_host_mute_workspace();
+    ws.hosts[0].model.sessions.push(session("h0-new"));
+    ws.remote_perform(
+        0,
+        pending(
+            "client.tab.mute",
+            json!({"session_id": "h0-new", "window_id": "w-new", "muted": true}),
+        ),
+        &mut rune::Tx::default(),
+    );
+    let commands: Vec<_> = rx0.try_iter().collect();
+    assert_eq!(commands.len(), 1);
+    let HostCommand::FetchView { id, session: s, .. } = &commands[0] else {
+        panic!("expected FetchView");
+    };
+    let fetch_id = *id;
+    assert_eq!(s, "h0-new");
+    assert!(!ws.poll_remote_mutes(Instant::now()));
+
+    ws.hosts[0].model.views.insert(
+        "h0-new".into(),
+        serde_json::from_value(json!({
+            "revision": 1,
+            "session_id": "h0-new",
+            "active_window_id": "w-new",
+            "windows": [{
+                "window_id": "w-new",
+                "label": "fresh-worker",
+                "focused_block_id": "b-new",
+                "layers": [{"kind": "tiled", "layout": {"block_id": "b-new"},
+                    "blocks": [{"block_id": "b-new"}]}]
+            }]
+        }))
+        .unwrap(),
+    );
+    ws.hosts[0].model.background_views.insert("h0-new".into());
+    ws.hosts[0]
+        .model
+        .view_fetches
+        .push((fetch_id, ViewFetchOutcome::Loaded));
+    assert!(ws.poll_remote_mutes(Instant::now()));
+    assert_eq!(reply(&rx0), Outcome::Performed);
+    assert!(ws.tab_muted(0, "w-new"));
+    assert_eq!(ws.hosts[0].model.selected.as_deref(), Some("h0-s"));
+
+    // 2. Bogus window_id in unloaded listed session -> not_found after view loads (zero false positives).
+    let (mut ws, rx0, _rx1) = two_host_mute_workspace();
+    ws.hosts[0].model.sessions.push(session("h0-new"));
+    ws.remote_perform(
+        0,
+        pending(
+            "client.tab.mute",
+            json!({"session_id": "h0-new", "window_id": "bogus", "muted": true}),
+        ),
+        &mut rune::Tx::default(),
+    );
+    let HostCommand::FetchView { id, .. } = rx0.try_recv().unwrap() else {
+        panic!("expected FetchView");
+    };
+    ws.hosts[0].model.views.insert(
+        "h0-new".into(),
+        serde_json::from_value(json!({"revision": 1, "windows": []})).unwrap(),
+    );
+    ws.hosts[0]
+        .model
+        .view_fetches
+        .push((id, ViewFetchOutcome::Loaded));
+    assert!(ws.poll_remote_mutes(Instant::now()));
+    code(reply(&rx0), "not_found");
+    assert!(!ws.tab_muted(0, "bogus"));
+
+    // 3. Disconnect drops pending fetch silently without replying across reconnect.
+    let (mut ws, rx0, _rx1) = two_host_mute_workspace();
+    ws.hosts[0].model.sessions.push(session("h0-new"));
+    ws.remote_perform(
+        0,
+        pending(
+            "client.tab.mute",
+            json!({"session_id": "h0-new", "window_id": "w-new", "muted": true}),
+        ),
+        &mut rune::Tx::default(),
+    );
+    rx0.drain();
+    ws.hosts[0].model.connected = false;
+    assert!(ws.poll_remote_mutes(Instant::now()));
+    assert!(rx0.is_empty());
+
+    // 4. Timeout returns internal.
+    let (mut ws, rx0, _rx1) = two_host_mute_workspace();
+    ws.hosts[0].model.sessions.push(session("h0-new"));
+    ws.remote_perform(
+        0,
+        pending(
+            "client.tab.mute",
+            json!({"session_id": "h0-new", "window_id": "w-new", "muted": true}),
+        ),
+        &mut rune::Tx::default(),
+    );
+    rx0.drain();
+    assert!(ws.poll_remote_mutes(Instant::now() + Duration::from_secs(6)));
+    code(reply(&rx0), "internal");
+}
+
+#[test]
+fn remote_tab_mute_post_fetch_rechecks_consent_oracle_concurrency_and_host_lifecycle() {
+    use rex_rune::connection::ViewFetchOutcome;
+
+    let unloaded_view = |session_id: &str, window_id: &str, block_id: &str| {
+        serde_json::from_value(json!({
+            "revision": 1,
+            "session_id": session_id,
+            "active_window_id": window_id,
+            "windows": [{
+                "window_id": window_id,
+                "label": window_id,
+                "focused_block_id": block_id,
+                "layers": [{"kind": "tiled", "layout": {"block_id": block_id},
+                    "blocks": [{"block_id": block_id}]}]
+            }]
+        }))
+        .unwrap()
+    };
+
+    // (a) Toggling Remote control off while FetchView is in flight refuses immediately.
+    let (mut ws, rx0, _rx1) = two_host_mute_workspace();
+    ws.hosts[0].model.sessions.push(session("h0-new"));
+    ws.remote_perform(
+        0,
+        pending(
+            "client.tab.mute",
+            json!({"session_id": "h0-new", "window_id": "w-new", "muted": true}),
+        ),
+        &mut rune::Tx::default(),
+    );
+    rx0.drain();
+    ws.toggle_remote_control(0);
+    code(reply(&rx0), "refused");
+    assert!(ws.settings.muted_tabs.is_empty());
+    assert!(ws.remote_mutes.is_empty());
+
+    // (b) Two concurrent FetchView completions (first Failed, second Loaded) arriving
+    // before sync() both resolve deterministically without overwriting.
+    let (mut ws, rx0, _rx1) = two_host_mute_workspace();
+    ws.hosts[0].model.sessions.push(session("h0-fail"));
+    ws.hosts[0].model.sessions.push(session("h0-ok"));
+    let mut p1 = pending(
+        "client.tab.mute",
+        json!({"session_id": "h0-fail", "window_id": "w-fail", "muted": true}),
+    );
+    p1.request.call_id = "call-fail".into();
+    let mut p2 = pending(
+        "client.tab.mute",
+        json!({"session_id": "h0-ok", "window_id": "w-ok", "muted": true}),
+    );
+    p2.request.call_id = "call-ok".into();
+    ws.remote_perform(0, p1, &mut rune::Tx::default());
+    ws.remote_perform(0, p2, &mut rune::Tx::default());
+    let fetches: Vec<u64> = rx0
+        .try_iter()
+        .filter_map(|c| match c {
+            HostCommand::FetchView { id, .. } => Some(id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fetches.len(), 2);
+    {
+        let mut shared = ws.hosts[0].connection.model.lock().unwrap();
+        *shared = ws.hosts[0].model.clone();
+        shared
+            .views
+            .insert("h0-ok".into(), unloaded_view("h0-ok", "w-ok", "b-ok"));
+        shared.background_views.insert("h0-ok".into());
+        shared
+            .view_fetches
+            .push((fetches[0], ViewFetchOutcome::Failed));
+        shared
+            .view_fetches
+            .push((fetches[1], ViewFetchOutcome::Loaded));
+    }
+    ws.sync(0, &mut rune::Tx::default());
+    let replies: Vec<(String, Outcome)> = rx0
+        .try_iter()
+        .filter_map(|c| match c {
+            HostCommand::PerformReply {
+                call_id, outcome, ..
+            } => Some((call_id, outcome)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(replies[0].0, "call-fail");
+    code(replies[0].1.clone(), "internal");
+    assert_eq!(replies[1], ("call-ok".into(), Outcome::Performed));
+    assert!(ws.tab_muted(0, "w-ok") && !ws.tab_muted(0, "w-fail"));
+    assert!(
+        ws.hosts[0]
+            .connection
+            .model
+            .lock()
+            .unwrap()
+            .view_fetches
+            .is_empty(),
+        "sync drains shared.view_fetches"
+    );
+
+    // (c) Mismatched envelope session_id with nonexistent args.session_id -> refused
+    // (no cross-session existence oracle).
+    let (mut ws, rx0, _rx1) = two_host_mute_workspace();
+    let mut oracle = pending(
+        "client.tab.mute",
+        json!({"session_id": "does-not-exist", "window_id": "h0-worker", "muted": true}),
+    );
+    oracle.request.session_id = Some("h0-s".into());
+    ws.remote_perform(0, oracle, &mut rune::Tx::default());
+    code(reply(&rx0), "refused");
+
+    // (d) Post-fetch envelope block_id mismatch -> refused; post-fetch envelope session_id
+    // mismatch (window actually lives in another session while env_session was unloaded) -> refused.
+    let (mut ws, rx0, _rx1) = two_host_mute_workspace();
+    ws.hosts[0].model.sessions.push(session("h0-new"));
+    let mut bad_block = pending(
+        "client.tab.mute",
+        json!({"session_id": "h0-new", "window_id": "w-new", "muted": true}),
+    );
+    bad_block.request.block_id = Some("wrong-block".into());
+    ws.remote_perform(0, bad_block, &mut rune::Tx::default());
+    let HostCommand::FetchView { id, .. } = rx0.try_recv().unwrap() else {
+        panic!("expected FetchView");
+    };
+    ws.hosts[0]
+        .model
+        .views
+        .insert("h0-new".into(), unloaded_view("h0-new", "w-new", "b-new"));
+    ws.hosts[0]
+        .model
+        .view_fetches
+        .push((id, ViewFetchOutcome::Loaded));
+    assert!(ws.poll_remote_mutes(Instant::now()));
+    code(reply(&rx0), "refused");
+    assert!(!ws.tab_muted(0, "w-new"));
+
+    let (mut ws, rx0, _rx1) = two_host_mute_workspace();
+    ws.hosts[0].model.sessions.push(session("h0-unloaded"));
+    let mut env_mismatch = pending(
+        "client.tab.mute",
+        json!({"window_id": "w-later", "muted": true}),
+    );
+    env_mismatch.request.session_id = Some("h0-unloaded".into());
+    ws.remote_perform(0, env_mismatch, &mut rune::Tx::default());
+    let HostCommand::FetchView { id, .. } = rx0.try_recv().unwrap() else {
+        panic!("expected FetchView");
+    };
+    // Suppose w-later actually appeared in h0-s while h0-unloaded loaded empty.
+    ws.hosts[0].model.views.insert(
+        "h0-unloaded".into(),
+        serde_json::from_value(json!({"revision": 1, "windows": []})).unwrap(),
+    );
+    ws.hosts[0]
+        .model
+        .views
+        .get_mut("h0-s")
+        .unwrap()
+        .windows
+        .push(
+            serde_json::from_value(json!({
+                "window_id": "w-later",
+                "label": "w-later",
+                "focused_block_id": "b-later",
+                "layers": [{"kind": "tiled", "layout": {"block_id": "b-later"},
+                    "blocks": [{"block_id": "b-later"}]}]
+            }))
+            .unwrap(),
+        );
+    ws.hosts[0]
+        .model
+        .view_fetches
+        .push((id, ViewFetchOutcome::Loaded));
+    assert!(ws.poll_remote_mutes(Instant::now()));
+    code(reply(&rx0), "refused");
+    assert!(!ws.tab_muted(0, "w-later"));
+
+    // (e) ViewFetchOutcome::Failed (session listed -> internal) vs ViewFetchOutcome::NotFound
+    // (or session removed -> not_found).
+    for (outcome, drop_session, expected) in [
+        (ViewFetchOutcome::Failed, false, "internal"),
+        (ViewFetchOutcome::NotFound, false, "not_found"),
+        (ViewFetchOutcome::Failed, true, "not_found"),
+    ] {
+        let (mut ws, rx0, _rx1) = two_host_mute_workspace();
+        ws.hosts[0].model.sessions.push(session("h0-new"));
+        ws.remote_perform(
+            0,
+            pending(
+                "client.tab.mute",
+                json!({"session_id": "h0-new", "window_id": "w-new", "muted": true}),
+            ),
+            &mut rune::Tx::default(),
+        );
+        let HostCommand::FetchView { id, .. } = rx0.try_recv().unwrap() else {
+            panic!("expected FetchView");
+        };
+        if drop_session {
+            ws.hosts[0]
+                .model
+                .sessions
+                .retain(|s| s.session_id != "h0-new");
+        }
+        ws.hosts[0].model.view_fetches.push((id, outcome));
+        assert!(ws.poll_remote_mutes(Instant::now()));
+        code(reply(&rx0), expected);
+    }
+
+    // (f1) Host removed mid-fetch -> dropped cleanly by HostId without panic or reply.
+    let (mut ws, rx0, rx1) = two_host_mute_workspace();
+    ws.hosts[1].model.sessions.push(session("h1-new"));
+    ws.remote_perform(
+        1,
+        pending(
+            "client.tab.mute",
+            json!({"session_id": "h1-new", "window_id": "w-new", "muted": true}),
+        ),
+        &mut rune::Tx::default(),
+    );
+    rx1.drain();
+    ws.hosts.remove(1);
+    ws.settings.hosts.remove(1);
+    assert!(ws.poll_remote_mutes(Instant::now()));
+    assert!(ws.remote_mutes.is_empty());
+    assert!(rx0.is_empty());
+
+    // (f2) Host reordered mid-fetch -> still replies on the original host's channel and mutes it.
+    let (mut ws, rx0, rx1) = two_host_mute_workspace();
+    ws.hosts[1].model.sessions.push(session("h1-new"));
+    ws.remote_perform(
+        1,
+        pending(
+            "client.tab.mute",
+            json!({"session_id": "h1-new", "window_id": "w-new", "muted": true}),
+        ),
+        &mut rune::Tx::default(),
+    );
+    let HostCommand::FetchView { id, .. } = rx1.try_recv().unwrap() else {
+        panic!("expected FetchView on host 1");
+    };
+    ws.hosts.swap(0, 1);
+    ws.settings.hosts.swap(0, 1);
+    // Original host 1 is now at index 0.
+    ws.hosts[0]
+        .model
+        .views
+        .insert("h1-new".into(), unloaded_view("h1-new", "w-new", "b-new"));
+    ws.hosts[0]
+        .model
+        .view_fetches
+        .push((id, ViewFetchOutcome::Loaded));
+    assert!(ws.poll_remote_mutes(Instant::now()));
+    assert_eq!(reply(&rx1), Outcome::Performed);
+    assert!(rx0.is_empty());
+    assert!(ws.tab_muted(0, "w-new"));
+    assert!(!ws.tab_muted(1, "w-new"));
 }

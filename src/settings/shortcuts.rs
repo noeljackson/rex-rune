@@ -156,28 +156,23 @@ mod tests {
     use crate::{keymap, settings::Settings};
     use serde_json::json;
 
-    struct Fixture(PathBuf);
+    /// A folder of the test's own, made new and removed with the settings, shortcuts and lock
+    /// files in it when the test ends.
+    struct Fixture(tempfile::TempDir);
     impl Fixture {
         fn new() -> Self {
-            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "rex-shortcuts-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
+            Self(
+                tempfile::Builder::new()
+                    .prefix("rex-shortcuts-")
+                    .tempdir()
+                    .unwrap(),
+            )
         }
         fn workspace(&self) -> PathBuf {
-            self.0.join("workspace.json")
+            self.0.path().join("workspace.json")
         }
         fn shortcuts(&self) -> PathBuf {
             Shortcuts::path(&self.workspace())
-        }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
         }
     }
 
@@ -223,12 +218,12 @@ mod tests {
             Settings::path().with_file_name("shortcuts.json")
         );
         assert_eq!(
-            Shortcuts::path(&fixture.0.join("demo.json")),
-            fixture.0.join("demo.shortcuts.json")
+            Shortcuts::path(&fixture.0.path().join("demo.json")),
+            fixture.0.path().join("demo.shortcuts.json")
         );
         assert_eq!(
-            Shortcuts::path(&fixture.0.join("other.json")),
-            fixture.0.join("other.shortcuts.json")
+            Shortcuts::path(&fixture.0.path().join("other.json")),
+            fixture.0.path().join("other.shortcuts.json")
         );
     }
 

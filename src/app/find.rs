@@ -14,15 +14,15 @@
 //! text searched in that terminal, without taking the keyboard from the program.
 use super::{
     input::search_key,
-    pane_header::{self, BUTTON, Placement, UNAVAILABLE},
-    term::{self, Term},
+    pane_header::{self, Placement, UNAVAILABLE},
+    term::Term,
     theme::*,
     widgets::glyph,
     workspace::{HostId, Workspace},
 };
-use rex_linux::connection::Command;
+use rex_rune::connection::Command;
 use rexrs::api::session::Window;
-use rune::{Cursor, El, Icon, KeyEvent, TextEdit, Tx, el, row, text};
+use rune::{Color, Cursor, El, Icon, KeyEvent, TextEdit, Tx, el, row, text};
 use rune_kit::TextInput;
 use serde_json::Value;
 
@@ -30,8 +30,9 @@ pub const NEXT: &str = "client.search.next";
 pub const PREVIOUS: &str = "client.search.previous";
 
 /// The bar: at most this wide, narrower in a pane that is.
-pub const WIDTH: f32 = 320.;
-pub const HEIGHT: f32 = 34.;
+pub const WIDTH: f32 = 328.;
+pub const HEIGHT: f32 = 36.;
+const BUTTON: f32 = 28.;
 /// From the bar to the terminal's left or right edge.
 pub const INSET: f32 = 6.;
 /// The least the apron shows around the bar, above, below and on its open side.
@@ -166,10 +167,46 @@ impl Pane {
     }
 }
 
-/// Whether `block`'s exception strip floats in its top-right corner: a terminal that is not
-/// live, in a pane with no header row to hold the strip.
-pub fn lowered(s: &Workspace, window: &Window, block: &str, t: &Term) -> bool {
-    !t.status().live && pane_header::placement(s, window, block) != Placement::Row
+/// Match the strip's placement when choosing a corner for the selected match.
+fn lowered_in(
+    s: &Workspace,
+    cx: super::slots::SlotCtx<'_>,
+    window: &Window,
+    block: &str,
+    t: &Term,
+) -> bool {
+    !t.status().live
+        && match pane_header::placement_in(s, cx, window, block) {
+            Placement::Slot => false,
+            Placement::Row => {
+                use rex_rune::{layers, layout};
+                let Some(pane) = layout::placements(window, None)
+                    .0
+                    .into_iter()
+                    .find(|p| p.block == block)
+                else {
+                    return false;
+                };
+                let bleed = pane_header::placement_full_bleed(s, window, &pane);
+                let width = if bleed {
+                    cx.area[2]
+                } else {
+                    super::panes::placement_rect(s, cx.area, window, &pane)[2]
+                };
+                let flat = bleed
+                    || (cx.id.is_some() && !layers::floating(&window.layers[pane.layer_index]));
+                let word = super::panes::pane_word_of(s, cx.model, block);
+                let extras = pane_header::extras(
+                    word.as_ref().map(|(word, _)| word.as_ref()),
+                    layout::is_zoomed(window, block),
+                    true,
+                    width,
+                );
+                pane_header::retry_below(width, pane_header::lead(s, flat), extras)
+            }
+            Placement::Title => super::title_row::retry_floats(s),
+            Placement::Floating | Placement::None => true,
+        }
 }
 
 impl Term {
@@ -218,6 +255,12 @@ impl Workspace {
             Some(_) => term.send(Command::SearchStep(older)),
             None if term.find.last.is_empty() => self.open_search(),
             None => {
+                self.cancel_slot_drag();
+                self.cancel_layer_drag();
+                self.cancel_rearrange();
+                let Some(term) = self.active_terminal_mut() else {
+                    return;
+                };
                 let needle = term.find.last.clone();
                 term.search = Some(TextEdit::new(needle.as_str()));
                 term.send(Command::Search(needle));
@@ -235,13 +278,21 @@ impl Workspace {
         if self.terminals.get(key).is_none_or(|t| t.search.is_none()) {
             return;
         }
-        let cell = term::metrics(self.settings.font_size).cell;
+        let cell = self.metrics().cell;
         // Only a pane of the tab on screen has a strip to stay under.
-        let lowered = *key == self.term_key(&key.1)
-            && self.model().window().is_some_and(|window| {
-                self.terminals
-                    .get(key)
-                    .is_some_and(|t| lowered(self, window, &key.1, t))
+        let lowered = self
+            .slot_ctx(if self.slots.in_workspace() {
+                Some(self.slots.focused)
+            } else {
+                None
+            })
+            .filter(|cx| cx.host_id == key.0)
+            .is_some_and(|cx| {
+                cx.window.is_some_and(|window| {
+                    self.terminals
+                        .get(key)
+                        .is_some_and(|t| lowered_in(self, cx, window, &key.1, t))
+                })
             });
         if let Some(term) = self.terminals.get_mut(key) {
             term.settle_find(cell, lowered);
@@ -271,30 +322,48 @@ fn button(key: String, icon: &'static Icon, label: &str, help: String, run: Opti
         return b.child(glyph(icon, ICON, rgb(muted())).opacity(UNAVAILABLE));
     };
     b.cursor(Cursor::Pointer)
-        .hover(white(0.09))
-        .press(white(0.13))
-        .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| run(s, tx))
+        .hover(tint(0.09))
+        .press(tint(0.13))
+        .on_press(move |s: &mut Workspace, tx: &mut Tx| run(s, tx))
         .child(glyph(icon, ICON, rgb(muted())).group_color(rgb(ink())))
 }
 
-/// The apron behind `block`'s bar, a child of the pane's card drawn under the bar: the bar's
+/// The apron behind `block`'s bar, in the same layout box as the grid: the bar's
 /// whole rows and columns in `fill`, the terminal's own background. It is terminal area, not
 /// chrome, so it changes corner at once while the bar springs, and a press on it is the
-/// terminal's. `inset` is from the card's left and top edges to the grid.
-pub fn apron(block: &str, t: &Term, pane: Pane, inset: (f32, f32), fill: u32) -> El {
+/// terminal's. Pin the outside edges to the grid even when its layout is fractional. Under a
+/// translucent window (`opacity` below 1) it is `fill` at that opacity, as the terminal's
+/// background is: it erases what is drawn there (`DstOut`) and lays the fill back behind
+/// (`DstOver`), so no glyph or cell background shows through and none stacks on the ground.
+pub fn apron(block: &str, t: &Term, pane: Pane, fill: u32, opacity: f32) -> El {
     let corner = t.find.corner;
     let [x, y, width, height] = pane.apron(corner);
-    el().key(format!("find-apron:{block}:{corner:?}"))
-        .absolute(inset.0 + x, inset.1 + y)
-        .size(width, height)
-        .fill(rgb(fill))
-        .inert()
-        .motion(STILL)
-        .transition(no_presence())
+    let span = corner.right() || width == pane.size.0;
+    let e = el().key(format!("find-apron:{block}:{corner:?}")).pin(
+        Some(x),
+        Some(y),
+        span.then_some(0.),
+        (!corner.top()).then_some(0.),
+    );
+    // Layout ignores opposing insets when that dimension is explicit.
+    let e = if span { e } else { e.w(width) };
+    let e = if corner.top() { e.h(height) } else { e };
+    let e = if opacity < 1. {
+        let layer = |colour: Color, mode| {
+            el().pin(Some(0.), Some(0.), Some(0.), Some(0.))
+                .fill(colour)
+                .blend_mode(mode)
+                .motion(STILL)
+        };
+        e.child(layer(rgb(fill), rune::BlendMode::DstOut))
+            .child(layer(rgb(fill).alpha(opacity), rune::BlendMode::DstOver))
+    } else {
+        e.fill(rgb(fill))
+    };
+    e.inert().motion(STILL).transition(no_presence())
 }
 
-/// The bar over `block`'s terminal, a child of the pane's card. `pane` is the terminal's grid,
-/// and `inset` is from the card's edges to that grid, as (left and right, top, bottom).
+/// The bar over `block`'s terminal, a sibling of the grid.
 pub fn bar(
     s: &Workspace,
     block: &str,
@@ -302,17 +371,16 @@ pub fn bar(
     edit: &TextEdit,
     t: &Term,
     pane: Pane,
-    inset: (f32, f32, f32),
 ) -> El {
     let results = t.frame.as_ref().and_then(|f| f.search.as_ref());
     let total = results.map_or(0, |r| r.total);
     // Nothing while the field is empty or the first pass is still running.
     let count = match results {
         Some(_) if edit.text.is_empty() => None,
-        Some(r) if r.total == 0 => Some(("No matches".to_owned(), danger())),
+        Some(r) if r.total == 0 => Some(("No matches".to_owned(), chip_ink(danger()))),
         Some(r) => Some((
             format!("{}/{}", r.index.map_or(0, |i| i + 1), r.total),
-            muted(),
+            muted_on_popover(),
         )),
         None => None,
     };
@@ -345,20 +413,27 @@ pub fn bar(
     let (k1, k2, k3, k4) = (key.clone(), key.clone(), key.clone(), key.clone());
     let corner = t.find.corner;
     let [_, y, width, _] = pane.bar(corner);
-    let (side, top, bottom) = inset;
     let (above, below) = if corner.top() {
-        (Some(top + y), None)
+        (Some(y), None)
     } else {
-        (None, Some(bottom + (pane.size.1 - y - HEIGHT).max(0.)))
+        (None, Some((pane.size.1 - y - HEIGHT).max(0.)))
     };
     let (left, right) = if corner.right() {
-        (None, Some(side + INSET))
+        (None, Some(INSET))
     } else {
-        (Some(side + INSET), None)
+        (Some(INSET), None)
     };
-    row()
-        .key(format!("search:{block}"))
-        .w(width)
+    let bar = if width < WIDTH {
+        row().pin(Some(INSET), above, Some(INSET), below)
+    } else {
+        row().w(width).pin(left, above, right, below)
+    };
+    let border = if results.is_some() && total == 0 && !edit.text.is_empty() {
+        chip_ink(danger())
+    } else {
+        palette().focus_border
+    };
+    bar.key(format!("search:{block}"))
         .h(HEIGHT)
         .pl(2.)
         .pr(5.)
@@ -366,10 +441,11 @@ pub fn bar(
         .radius(8.)
         .continuous_corners()
         .fill(rgb(popover()))
-        .border(1., white(0.12))
-        .box_shadow(shadow(0., 4., 16., black(0.45)))
-        .pin(left, above, right, below)
+        .border(1., border_strong())
+        .focus_within_ring(1.5, -1.5, rgb(border))
+        .box_shadow(shadow(0., 6., 18., drop_shadow(0.34)))
         // The bar is chrome: it springs to another corner. It comes and goes at once.
+        .animated_changes()
         .motion(SNAPPY)
         .transition(no_presence())
         // A press on the bar is the bar's: it neither reaches the terminal under it nor
@@ -394,12 +470,12 @@ pub fn bar(
                     search_key(s, &k3, ev, tx)
                 })
                 .width(None)
-                .build(kit())
+                .build(palette().kit())
                 .key(format!("search-field:{block}"))
                 .grow(1.)
                 .min_w(0.),
         )
-        .child(el().w(1.).h(16.).mx(4.).fill(white(0.09)))
+        .child(el().w(1.).h(16.).mx(4.).fill(tint(0.09)))
         .child(button(
             format!("find-next:{block}"),
             &STEP_UP,
@@ -441,9 +517,9 @@ mod tests {
     #[test]
     fn the_bar_keeps_its_corner_until_the_selected_match_is_under_it() {
         let pane = pane();
-        assert_eq!(pane.bar(Corner::TopRight), [314., 3., 320., 34.]);
+        assert_eq!(pane.bar(Corner::TopRight), [306., 12., 328., 36.]);
         // Nothing selected on screen, a match at the left, and one below the bar's rows.
-        for pieces in [vec![], vec![(0, 0, 5)], vec![(2, 70, 75)]] {
+        for pieces in [vec![], vec![(0, 0, 5)], vec![(3, 70, 75)]] {
             assert_eq!(
                 pane.settle(Corner::TopRight, &pieces),
                 Corner::TopRight,
@@ -453,12 +529,14 @@ mod tests {
         // On the first row at the right: under the bar, so the bar goes below.
         let under = [(0, 60, 63)];
         assert_eq!(pane.settle(Corner::TopRight, &under), Corner::BottomRight);
-        assert_eq!(pane.bar(Corner::BottomRight), [314., 443., 320., 34.]);
-        // The second row is the bar's too, though the bar ends 3 pt short of its bottom.
-        assert_eq!(
-            pane.settle(Corner::TopRight, &[(1, 60, 63)]),
-            Corner::BottomRight
-        );
+        assert_eq!(pane.bar(Corner::BottomRight), [306., 432., 328., 36.]);
+        // With 3 pt clearance on either side, the 36 pt bar now needs three rows.
+        for row in [1, 2] {
+            assert_eq!(
+                pane.settle(Corner::TopRight, &[(row, 60, 63)]),
+                Corner::BottomRight
+            );
+        }
         // It stays below while matches there are clear of it, wherever the next match is.
         for pieces in [vec![(0, 60, 63)], vec![(5, 0, 3)], vec![]] {
             assert_eq!(
@@ -475,11 +553,11 @@ mod tests {
 
     #[test]
     fn the_bar_takes_whole_rows_and_columns() {
-        // 8 by 20 pt cells: two rows hold the 34 pt bar, from a column boundary to the edge.
+        // 8 by 20 pt cells: three rows hold the 36 pt bar, from a column boundary to the edge.
         let pane = pane();
-        assert_eq!(pane.apron(Corner::TopRight), [304., 0., 336., 40.]);
-        assert_eq!(pane.apron(Corner::TopLeft), [0., 0., 336., 40.]);
-        assert_eq!(pane.apron(Corner::BottomRight), [304., 440., 336., 40.]);
+        assert_eq!(pane.apron(Corner::TopRight), [296., 0., 344., 60.]);
+        assert_eq!(pane.apron(Corner::TopLeft), [0., 0., 344., 60.]);
+        assert_eq!(pane.apron(Corner::BottomRight), [296., 420., 344., 60.]);
         // Cells that don't divide the pane: the apron still starts on a row and a column, a
         // bottom one runs past the last whole row to the pane's edge, and the bar sits
         // inside it with room on every side.
@@ -522,13 +600,13 @@ mod tests {
 
     #[test]
     fn a_match_that_wraps_or_a_short_pane_sends_the_bar_elsewhere() {
-        // Three rows: the two right corners share the middle one.
+        // The two three-row aprons share the middle row of a five-row pane.
         let short = Pane {
-            size: (640., 60.),
+            size: (640., 100.),
             ..pane()
         };
         assert_eq!(
-            short.settle(Corner::TopRight, &[(1, 60, 63)]),
+            short.settle(Corner::TopRight, &[(2, 60, 63)]),
             Corner::TopLeft
         );
         // A match from the end of row 0 onto row 1 is clear of neither top corner.
@@ -542,11 +620,21 @@ mod tests {
             Corner::BottomRight
         );
         // With every corner over the match the bar stays where it is.
-        let everywhere = [(1, 0, 79)];
+        let everywhere = [(2, 0, 79)];
         assert_eq!(
             short.settle(Corner::TopRight, &everywhere),
             Corner::TopRight
         );
+        // In just three rows there is no vertical escape, even for a wrapped match.
+        let tiny = Pane {
+            size: (640., 60.),
+            ..pane()
+        };
+        assert_eq!(
+            tiny.settle(Corner::TopRight, &[(1, 60, 63)]),
+            Corner::TopLeft
+        );
+        assert_eq!(tiny.settle(Corner::TopRight, &wrapped), Corner::TopRight);
     }
 
     #[test]
@@ -555,16 +643,16 @@ mod tests {
             size: (200., 480.),
             ..pane()
         };
-        assert_eq!(narrow.bar(Corner::TopRight), [6., 3., 188., 34.]);
-        assert_eq!(narrow.bar(Corner::TopLeft), [6., 3., 188., 34.]);
-        assert_eq!(narrow.apron(Corner::TopRight), [0., 0., 200., 40.]);
+        assert_eq!(narrow.bar(Corner::TopRight), [6., 12., 188., 36.]);
+        assert_eq!(narrow.bar(Corner::TopLeft), [6., 12., 188., 36.]);
+        assert_eq!(narrow.apron(Corner::TopRight), [0., 0., 200., 60.]);
         let lowered = Pane {
             lowered: true,
             ..pane()
         };
         // The first row boundary under the strip is at 40 pt.
-        assert_eq!(lowered.apron(Corner::TopRight), [304., 40., 336., 40.]);
-        assert_eq!(lowered.bar(Corner::TopRight), [314., 43., 320., 34.]);
+        assert_eq!(lowered.apron(Corner::TopRight), [296., 40., 344., 60.]);
+        assert_eq!(lowered.bar(Corner::TopRight), [306., 52., 328., 36.]);
         // Row 0 is clear of a lowered bar; row 2 (40 to 60 pt) is under it.
         assert_eq!(
             lowered.settle(Corner::TopRight, &[(0, 60, 63)]),

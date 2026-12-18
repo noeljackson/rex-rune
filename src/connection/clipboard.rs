@@ -26,7 +26,11 @@ pub fn is_copy(payload: &Value) -> bool {
 /// Only the terminal the user is interacting with may change the clipboard. The UI
 /// checks window focus again when it consumes the result, after any asynchronous read.
 pub fn accepts(model: &HostModel, session: &str, block: &str) -> bool {
-    model.visible && model.selected.as_deref() == Some(session) && model.focused() == Some(block)
+    model.visible
+        && !model.clipboard_background
+        && model.selected.as_deref() == Some(session)
+        && model.focused() == Some(block)
+        && (model.visible_windows.is_empty() || model.block_on_screen(session, block))
 }
 
 pub async fn read(control: &mut Client, session: &str, payload: &Value) -> Result<ClipboardCopy> {

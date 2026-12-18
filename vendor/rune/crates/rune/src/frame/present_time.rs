@@ -8,48 +8,137 @@
 //! `present_ms`, with `present_dt_ms` from the previous presented frame. Other platforms
 //! have no reliable source and write neither.
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use std::collections::VecDeque;
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use std::fmt::Write as _;
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+use crate::machine::Effects;
 use crate::time::Instant;
 
 /// A drawable's sequence number and when it reached the screen, or `None` when the system
 /// skipped it.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) type Presented = (u64, Option<Instant>);
 
 /// Where present times come from. Implementations are filled from another thread.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) trait Source: Send + Sync {
     fn take(&self, out: &mut Vec<Presented>);
 }
 
 /// A frame whose present time hasn't arrived after this many later frames is written
 /// without one. Presentation runs two or three frames behind submission.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 const WAIT_FRAMES: u32 = 32;
 
 /// Trace lines held until their frame's present time is known, so each frame's line carries
 /// it. Lines stay in submission order.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) struct Presents {
     source: Arc<dyn Source>,
     start: Instant,
     pending: VecDeque<Pending>,
-    last_present: Option<f64>,
+    cadence: Cadence,
     scratch: Vec<Presented>,
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 struct Pending {
     /// The line without its closing brace.
     line: String,
-    seq: Option<u64>,
-    /// `Some(None)`: Metal skipped the drawable.
-    present: Option<Option<f64>>,
+    present: Present,
     /// The previous traced frame asked for this one right away, so the gap between their
     /// presents is cadence, not idle time.
     continuous: bool,
     age: u32,
 }
 
+/// Where a queued frame stands with its present time.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Present {
+    /// The frame presented no drawable the source tracks.
+    NoDrawable,
+    /// Drawable `seq` hasn't reported yet.
+    Waiting { seq: u64 },
+    /// Drawable `seq` reached the screen `at` ms after the trace's start.
+    Landed { seq: u64, at: f64 },
+    /// Metal skipped drawable `seq`.
+    Skipped { seq: u64 },
+}
+
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+impl Present {
+    fn new(seq: Option<u64>) -> Present {
+        seq.map_or(Present::NoDrawable, |seq| Present::Waiting { seq })
+    }
+
+    fn seq(self) -> Option<u64> {
+        match self {
+            Present::NoDrawable => None,
+            Present::Waiting { seq } | Present::Landed { seq, .. } | Present::Skipped { seq } => Some(seq),
+        }
+    }
+}
+
+/// Whether the next written line's present starts an interval.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cadence {
+    /// The last written frame didn't reach the screen, or none was written.
+    Broken,
+    /// The last written frame reached the screen `at` ms in.
+    After(f64),
+}
+
+/// A line leaves the queue: its frame's present, and whether it was drawn right after the frame
+/// before.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+#[derive(Clone, Copy, Debug)]
+struct Written {
+    present: Present,
+    continuous: bool,
+}
+
+/// What a written line carries.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Field {
+    /// `present_ms`, and `present_dt_ms` when the frame before was presented back to back.
+    At { at: f64, dt: Option<f64> },
+    /// `present_ms: null`: Metal skipped the drawable.
+    Null,
+}
+
+/// An interval spans only frames drawn back to back that both reached the screen.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+fn step(cadence: &mut Cadence, event: Written) -> Effects<Field> {
+    let last = match *cadence {
+        Cadence::After(last) if event.continuous => Some(last),
+        _ => None,
+    };
+    match event.present {
+        Present::Landed { at, .. } => {
+            *cadence = Cadence::After(at);
+            Effects::one(Field::At { at, dt: last.map(|last| r3(at - last)) })
+        }
+        Present::Skipped { .. } => {
+            *cadence = Cadence::Broken;
+            Effects::one(Field::Null)
+        }
+        Present::NoDrawable | Present::Waiting { .. } => {
+            *cadence = Cadence::Broken;
+            Effects::none()
+        }
+    }
+}
+
 /// Milliseconds from `start`, rounded like the trace's `t`, negative before it.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) fn ms_since(start: Instant, at: Instant) -> f64 {
     let ms = match at.checked_duration_since(start) {
         Some(d) => d.as_secs_f64() * 1000.0,
@@ -58,28 +147,31 @@ pub(crate) fn ms_since(start: Instant, at: Instant) -> f64 {
     r3(ms)
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 fn r3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl Presents {
     pub(crate) fn new(source: Arc<dyn Source>, start: Instant) -> Self {
-        Self { source, start, pending: VecDeque::new(), last_present: None, scratch: Vec::new() }
+        Self { source, start, pending: VecDeque::new(), cadence: Cadence::Broken, scratch: Vec::new() }
     }
 
     /// Queues a frame's line (without its closing brace) and writes every line now complete.
     /// `seq`: the drawable the frame presented, if the source tracks it.
     pub(crate) fn push(&mut self, line: String, seq: Option<u64>, continuous: bool, out: &mut impl std::io::Write) {
         for p in &mut self.pending { p.age += 1; }
-        self.pending.push_back(Pending { line, seq, present: None, continuous, age: 0 });
+        self.pending.push_back(Pending { line, present: Present::new(seq), continuous, age: 0 });
         self.poll();
         self.write_ready(out, false);
     }
 
     /// Whether any line still waits for its present time.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn waiting(&mut self) -> bool {
         self.poll();
-        self.pending.iter().any(|p| p.seq.is_some() && p.present.is_none())
+        self.pending.iter().any(|p| matches!(p.present, Present::Waiting { .. }))
     }
 
     /// Writes every queued line, with or without its present time.
@@ -91,45 +183,42 @@ impl Presents {
     fn poll(&mut self) {
         self.source.take(&mut self.scratch);
         for (seq, at) in self.scratch.drain(..) {
-            if let Some(p) = self.pending.iter_mut().find(|p| p.seq == Some(seq)) {
-                p.present = Some(at.map(|at| ms_since(self.start, at)));
+            if let Some(p) = self.pending.iter_mut().find(|p| p.present.seq() == Some(seq)) {
+                p.present = match at {
+                    Some(at) => Present::Landed { seq, at: ms_since(self.start, at) },
+                    None => Present::Skipped { seq },
+                };
             }
         }
     }
 
     fn write_ready(&mut self, out: &mut impl std::io::Write, all: bool) {
         while let Some(p) = self.pending.front() {
-            if !(all || p.seq.is_none() || p.present.is_some() || p.age >= WAIT_FRAMES) { break; }
+            if !(all || !matches!(p.present, Present::Waiting { .. }) || p.age >= WAIT_FRAMES) { break; }
             let p = self.pending.pop_front().unwrap();
             let line = self.finish(p);
-            let _ = writeln!(out, "{line}");
+            writeln!(out, "{line}").ok();
         }
     }
 
     fn finish(&mut self, p: Pending) -> String {
         let mut line = p.line;
-        // An interval spans only frames drawn back to back that both reached the screen.
-        if !p.continuous { self.last_present = None; }
-        match (p.seq, p.present) {
-            (Some(_), Some(Some(at))) => {
-                let _ = write!(line, r#","present_ms":{at}"#);
-                if let Some(last) = self.last_present {
-                    let _ = write!(line, r#","present_dt_ms":{}"#, r3(at - last));
+        for field in step(&mut self.cadence, Written { present: p.present, continuous: p.continuous }) {
+            match field {
+                Field::At { at, dt } => {
+                    write!(line, r#","present_ms":{at}"#).ok();
+                    if let Some(dt) = dt { write!(line, r#","present_dt_ms":{dt}"#).ok(); }
                 }
-                self.last_present = Some(at);
+                Field::Null => line.push_str(r#","present_ms":null"#),
             }
-            (Some(_), Some(None)) => {
-                line.push_str(r#","present_ms":null"#);
-                self.last_present = None;
-            }
-            _ => self.last_present = None,
         }
         line.push('}');
         line
     }
 }
 
-/// Percentiles of a sample, nearest rank.
+/// Percentiles of a sample, nearest rank, selected in O(n) without a full sort.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Spread {
     pub p50: f64,
@@ -137,16 +226,20 @@ pub(crate) struct Spread {
     pub max: f64,
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl Spread {
     fn of(mut values: Vec<f64>) -> Option<Spread> {
-        if values.is_empty() { return None; }
-        values.sort_by(f64::total_cmp);
-        let rank = |p: f64| values[((p * values.len() as f64).ceil() as usize).clamp(1, values.len()) - 1];
-        Some(Spread { p50: rank(0.5), p95: rank(0.95), max: values[values.len() - 1] })
+        let n = values.len();
+        if n == 0 { return None; }
+        let rank = |p: f64| ((p * n as f64).ceil() as usize).clamp(1, n) - 1;
+        let (k50, (low, &mut p95, high)) = (rank(0.5), values.select_nth_unstable_by(rank(0.95), f64::total_cmp));
+        let p50 = if k50 < low.len() { *low.select_nth_unstable_by(k50, f64::total_cmp).1 } else { p95 };
+        Some(Spread { p50, p95, max: high.iter().copied().max_by(f64::total_cmp).unwrap_or(p95) })
     }
 }
 
 /// Present cadence over a trace.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Summary {
     pub hz: f64,
@@ -165,19 +258,24 @@ pub(crate) struct Summary {
     pub lag: Option<Spread>,
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) const BUNCHED_MS: f64 = 2.0;
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl Summary {
     /// Summarizes a trace's text. `None` for traces without present times, including every
     /// trace written before they existed.
     pub(crate) fn of_trace(text: &str) -> Option<Summary> {
         let mut lines = text.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok());
         let header = lines.next()?;
-        let hz = header["hz"].as_f64().filter(|hz| *hz > 0.0).unwrap_or(60.0);
+        let mut hz = header["hz"].as_f64().filter(|hz| hz.is_finite() && *hz > 0.0).unwrap_or(60.0);
         let (mut frames, mut presented, mut skipped, mut timed) = (0, 0, 0, false);
         let (mut intervals, mut lags) = (Vec::new(), Vec::new());
         for frame in lines.filter(|l| l.get("t").is_some()) {
             frames += 1;
+            if let Some(rate) = frame["hz"].as_f64().filter(|hz| hz.is_finite() && *hz > 0.0) {
+                hz = rate;
+            }
             let Some(present) = frame.get("present_ms") else { continue };
             timed = true;
             let Some(present) = present.as_f64() else { skipped += 1; continue };
@@ -197,37 +295,109 @@ impl Summary {
     }
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl std::fmt::Display for Summary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let spread = |s: Option<Spread>| s.map_or("none".into(), |s| format!("p50 {:.2} p95 {:.2} max {:.2} ms", s.p50, s.p95, s.max));
-        write!(f, "present: {} frames, {} presented, {} skipped at {:.0} Hz; interval {}; {} bunched (<{} ms), {} missed (>{:.2} ms); lag {}",
-            self.frames, self.presented, self.skipped, self.hz, spread(self.interval), self.bunched, BUNCHED_MS,
-            self.missed, 1.5 * 1000.0 / self.hz, spread(self.lag))
+        struct OptSpread(Option<Spread>);
+        impl std::fmt::Display for OptSpread {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match self.0 {
+                    Some(s) => write!(f, "p50 {:.2} p95 {:.2} max {:.2} ms", s.p50, s.p95, s.max),
+                    None => f.write_str("none"),
+                }
+            }
+        }
+        write!(
+            f,
+            "present: {} frames, {} presented, {} skipped at {:.0} Hz; interval {}; {} bunched (<{} ms), {} missed (>{:.2} ms); lag {}",
+            self.frames, self.presented, self.skipped, self.hz, OptSpread(self.interval), self.bunched, BUNCHED_MS,
+            self.missed, 1.5 * 1000.0 / self.hz, OptSpread(self.lag),
+        )
     }
 }
 
 /// How long a finished trace waits for its last frames' present times.
+#[cfg_attr(
+    not(any(target_os = "windows", feature = "json", target_arch = "wasm32", test)),
+    allow(dead_code)
+)]
 pub(crate) const SETTLE: Duration = Duration::from_millis(150);
 
+/// The instant of host time `media` (`CACurrentMediaTime` seconds), given both clocks now.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) fn instant_at(now: Instant, media_now: f64, media: f64) -> Instant {
+    let delta = Duration::from_secs_f64((media - media_now).abs());
+    if media >= media_now { now + delta } else { now.checked_sub(delta).unwrap_or(now) }
+}
+
+/// Converts a raw Metal `MTLDrawable.presentedTime` (host seconds; `0.0` when Metal skipped the
+/// drawable) into an optional scanout [`Instant`], returning `None` for skipped (`<= 0.0` or
+/// non-finite) drawables.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) fn metal_presented_instant(
+    now: Instant,
+    media_now: f64,
+    presented_time: f64,
+) -> Option<Instant> {
+    (presented_time.is_finite() && presented_time > 0.0)
+        .then(|| instant_at(now, media_now, presented_time))
+}
+
+/// Converts a macOS Metal drawable completion (`Some(at)` when `presentedTime > 0.0`, `None`
+/// when Metal skipped the drawable with `presentedTime == 0.0`) into [`crate::PresentedOutcome`].
+///
+/// Unlike clockless platforms where `Presented(None)` means presentation was confirmed without a
+/// scanout clock, a Metal `presentedTime` of `0.0` means the drawable was never displayed, so it
+/// maps to [`crate::PresentedOutcome::Discarded`].
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) fn metal_drawable_outcome(presented_at: Option<Instant>) -> crate::PresentedOutcome {
+    match presented_at {
+        Some(at) => crate::PresentedOutcome::Presented(Some(at)),
+        None => crate::PresentedOutcome::Discarded,
+    }
+}
+
+/// Converts a raw Metal `MTLDrawable.presentedTime` directly into [`crate::PresentedOutcome`]:
+/// positive timestamps become `Presented(Some(at))`, whereas `0.0` (skipped) becomes `Discarded`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn metal_presented_outcome(
+    now: Instant,
+    media_now: f64,
+    presented_time: f64,
+) -> crate::PresentedOutcome {
+    metal_drawable_outcome(metal_presented_instant(now, media_now, presented_time))
+}
+
+/// Pure-Rust Metal drawable completion log shared by macOS (`metal::Log`) and host-runnable unit
+/// tests (clock-injected instead of calling `CACurrentMediaTime` directly).
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
+pub(crate) mod metal_log;
+
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 pub(crate) mod metal {
     //! Present times from a CAMetalLayer. wgpu acquires and presents the drawable itself and
-    //! exposes neither, so the traced window's layer becomes an instance of a subclass of its
-    //! own class whose `nextDrawable` adds a Metal presented handler to each drawable it
-    //! returns. Only that layer changes, only while tracing or while a transparent window with
-    //! a shadow needs to know when its frames land (`macos_window_shape`), and it gets its
-    //! class back when the hook drops.
+    //! exposes neither, so the window's layer becomes an instance of a subclass of its own class
+    //! whose `nextDrawable` adds a Metal presented handler to each drawable it returns. Only that
+    //! layer changes, while tracing, while `App::on_frame_presented` or `Tx::after_presented` is
+    //! active, while a transparent window with a shadow needs to know when its frames land
+    //! (`macos_window_shape`), or briefly at launch until the first drawable reaches the display
+    //! (`frame.first.on_display` and launch recovery), and it gets its class back when the hook
+    //! drops.
 
+    #[cfg(test)]
+    pub(crate) use super::instant_at;
+    pub(crate) use super::metal_log::Log;
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     use super::{Presented, Source};
     use objc2_metal::MTLDrawable;
-    use objc2_video::rc::Retained;
-    use objc2_video::runtime::{AnyClass, AnyObject, ClassBuilder, ProtocolObject, Sel};
-    use objc2_video::{Message, msg_send, sel};
-    use std::ptr::NonNull;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, ProtocolObject, Sel};
+    use objc2::{Message, msg_send, sel};
     use std::ffi::CString;
+    use std::ptr::NonNull;
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     #[link(name = "QuartzCore", kind = "framework")]
     unsafe extern "C" { fn CACurrentMediaTime() -> f64; }
@@ -238,59 +408,50 @@ pub(crate) mod metal {
         fn CFRunLoopWakeUp(run_loop: *mut std::ffi::c_void);
     }
 
+    fn media_clock() -> (Instant, f64) {
+        // SAFETY: CACurrentMediaTime has no preconditions.
+        (crate::time::now(), unsafe { CACurrentMediaTime() })
+    }
+
     /// Wakes the main run loop for another turn. Callable from any thread.
     pub(crate) fn wake_main() {
         // SAFETY: CFRunLoopWakeUp is thread-safe; the main run loop lives as long as the process.
         unsafe { CFRunLoopWakeUp(CFRunLoopGetMain()) }
     }
 
-    /// Drawables acquired and presented on a hooked layer.
-    #[derive(Default)]
-    pub(crate) struct Log {
-        next: AtomicU64,
-        acquired: AtomicU64,
-        /// `(seq, presentedTime)`: host seconds, 0 for a skipped drawable. Kept only while tracing.
-        presented: Mutex<Vec<(u64, f64)>>,
-        untraced: bool,
-        /// The newest drawable that reached the screen.
-        on_screen: AtomicU64,
-        /// Wake the main run loop when a drawable reaches the screen.
-        watch: AtomicBool,
-    }
-
     impl Log {
-        /// A log that only tracks which drawable is on screen, for a window that isn't traced.
-        pub(crate) fn untraced() -> Self { Log { untraced: true, ..Default::default() } }
-
-        /// The drawable the last `nextDrawable` returned, once.
-        pub(crate) fn acquired(&self) -> Option<u64> {
-            Some(self.acquired.swap(0, Ordering::AcqRel)).filter(|seq| *seq != 0)
+        /// Records one completed drawable `(seq, presentedTime)` and returns whether the main
+        /// run loop should be woken (`wake_main`).
+        pub(crate) fn record_presented(&self, seq: u64, at: f64) -> bool {
+            self.record_presented_with(seq, at, media_clock)
         }
 
-        /// The drawable the last `nextDrawable` returned (0 before the first).
-        pub(crate) fn last_acquired(&self) -> u64 { self.next.load(Ordering::Acquire) }
+        /// Drains callback completions into `out` and updates `watch`.
+        pub(crate) fn poll_callbacks(&self, out: &mut Vec<(u64, Option<Instant>)>, watch: bool) {
+            self.poll_and_watch_with(out, watch, media_clock);
+        }
 
-        /// The newest drawable Metal reported on screen (0 before the first).
-        pub(crate) fn on_screen(&self) -> u64 { self.on_screen.load(Ordering::Acquire) }
-
-        /// While on, each drawable that reaches the screen wakes the main run loop.
-        pub(crate) fn watch(&self, on: bool) { self.watch.store(on, Ordering::Release); }
+        /// Drains recent `(drawable_seq, presented_at)` completions for display-link queue draining.
+        pub(crate) fn poll_pacing(&self, on_entry: impl FnMut(u64, Option<Instant>)) {
+            self.poll_pacing_with(on_entry, media_clock);
+        }
     }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     impl Source for Log {
         fn take(&self, out: &mut Vec<Presented>) {
-            let mut presented = self.presented.lock().unwrap();
-            if presented.is_empty() { return; }
-            // SAFETY: CACurrentMediaTime has no preconditions.
-            let (now, media_now) = (Instant::now(), unsafe { CACurrentMediaTime() });
-            out.extend(presented.drain(..).map(|(seq, at)| (seq, (at > 0.0).then(|| instant_at(now, media_now, at)))));
+            self.take_with(out, media_clock);
         }
     }
 
-    /// The instant of host time `media` (CACurrentMediaTime seconds), given both clocks now.
-    pub(crate) fn instant_at(now: Instant, media_now: f64, media: f64) -> Instant {
-        let delta = Duration::from_secs_f64((media - media_now).abs());
-        if media >= media_now { now + delta } else { now.checked_sub(delta).unwrap_or(now) }
+    impl crate::frame::presented::PresentSource for Log {
+        fn poll_and_watch(&self, out: &mut Vec<(u64, Option<Instant>)>, watch: bool) {
+            self.poll_and_watch_with(out, watch, media_clock);
+        }
+
+        fn set_watch(&self, watch: bool) {
+            self.set_callback_watch(watch);
+        }
     }
 
     /// A hooked layer: its address, original class and log.
@@ -310,22 +471,17 @@ pub(crate) mod metal {
         // SAFETY: `base` is the layer's original CAMetalLayer class; the result is +0.
         let drawable: *mut AnyObject = unsafe { msg_send![super(this, base), nextDrawable] };
         if let (Some((_, log)), Some(raw)) = (hooked, NonNull::new(drawable)) {
-            let seq = log.next.fetch_add(1, Ordering::Relaxed) + 1;
-            log.acquired.store(seq, Ordering::Release);
-            let handler = block2_metal::RcBlock::new(move |d: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+            let seq = log.claim_drawable();
+            let handler = block2::RcBlock::new(move |d: NonNull<ProtocolObject<dyn MTLDrawable>>| {
                 // SAFETY: Metal passes the presented drawable for the handler's duration.
                 let at = unsafe { d.as_ref() }.presentedTime();
-                if !log.untraced { log.presented.lock().unwrap().push((seq, at)); }
-                if at > 0.0 {
-                    log.on_screen.fetch_max(seq, Ordering::AcqRel);
-                    if log.watch.load(Ordering::Acquire) { wake_main(); }
-                }
+                if log.record_presented(seq, at) { wake_main(); }
             });
             // SAFETY: nextDrawable returns a CAMetalDrawable, which conforms to MTLDrawable;
             // Metal copies the block.
             unsafe {
                 let drawable = raw.cast::<ProtocolObject<dyn MTLDrawable>>().as_ref();
-                drawable.addPresentedHandler(block2_metal::RcBlock::as_ptr(&handler));
+                drawable.addPresentedHandler(block2::RcBlock::as_ptr(&handler));
             }
         }
         drawable
@@ -381,14 +537,28 @@ pub(crate) mod metal {
 
         fn hook(layer: Retained<AnyObject>, log: Arc<Log>) -> Option<Self> {
             let metal = AnyClass::get(c"CAMetalLayer")?;
-            let base = layer.class();
             // SAFETY: isKindOfClass: takes any class.
             let is_metal: bool = unsafe { msg_send![&*layer, isKindOfClass: metal] };
             if !is_metal { return None; }
-            let class = hooked_class(base)?;
+            Self::hook_instance(layer, log)
+        }
+
+        pub(super) fn hook_instance(layer: Retained<AnyObject>, log: Arc<Log>) -> Option<Self> {
+            // SAFETY: `layer` is a live ObjC object; never place a subclass above KVO's.
+            if unsafe { crate::platform::macos::kvo_observed(&layer) } { return None; }
+            let (base, class) = if crate::platform::macos::has_subclass(&layer, HOOKED_PREFIX.as_bytes()) {
+                let top = layer.class();
+                (original_class(top), top)
+            } else {
+                let base = layer.class();
+                let class = hooked_class(base)?;
+                (base, class)
+            };
             LAYERS.lock().unwrap().push(Hooked { addr: Retained::as_ptr(&layer) as usize, base, log });
-            // SAFETY: the subclass adds no ivars, so the instance layout is unchanged.
-            unsafe { AnyObject::set_class(&layer, class) };
+            if !std::ptr::eq(layer.class(), class) {
+                // SAFETY: the subclass adds no ivars, so the instance layout is unchanged.
+                unsafe { AnyObject::set_class(&layer, class) };
+            }
             Some(LayerHook { layer, base, class })
         }
     }
@@ -408,165 +578,16 @@ pub(crate) mod metal {
     #[cfg(test)]
     #[test]
     fn host_time_maps_onto_instants() {
-        let now = Instant::now();
-        assert_eq!(instant_at(now, 100.0, 100.008), now + Duration::from_millis(8));
-        assert_eq!(instant_at(now, 100.0, 99.992), now - Duration::from_millis(8));
+        let now = crate::time::now();
+        assert_eq!(instant_at(now, 100.0, 100.008), now + std::time::Duration::from_millis(8));
+        assert_eq!(instant_at(now, 100.0, 99.992), now - std::time::Duration::from_millis(8));
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Mutex;
+#[path = "present_time_tests.rs"]
+mod tests;
 
-    #[derive(Default)]
-    struct Fake(Mutex<Vec<Presented>>);
-    impl Source for Fake {
-        fn take(&self, out: &mut Vec<Presented>) { out.append(&mut self.0.lock().unwrap()); }
-    }
-
-    fn written(out: &[u8]) -> Vec<serde_json::Value> {
-        String::from_utf8_lossy(out).lines().map(|l| serde_json::from_str(l).unwrap()).collect()
-    }
-
-    #[test]
-    fn lines_wait_for_their_present_time_and_keep_their_order() {
-        let start = Instant::now();
-        let ms = |n: u64| start + Duration::from_micros(n);
-        let fake = Arc::new(Fake::default());
-        let mut presents = Presents::new(fake.clone(), start);
-        let mut out = Vec::new();
-        presents.push(r#"{"t":1"#.into(), Some(1), false, &mut out);
-        presents.push(r#"{"t":2"#.into(), Some(2), true, &mut out);
-        assert!(out.is_empty(), "no line before its present time");
-        // Frame 2's present arrives first; frame 1 still holds it back.
-        fake.0.lock().unwrap().push((2, Some(ms(33_333))));
-        presents.push(r#"{"t":3"#.into(), None, true, &mut out);
-        assert!(out.is_empty() && presents.waiting());
-        fake.0.lock().unwrap().extend([(1, Some(ms(25_000)))]);
-        presents.push(r#"{"t":4"#.into(), Some(3), true, &mut out);
-        let lines = written(&out);
-        assert_eq!(lines.len(), 3, "frames 1–3 complete in order: {lines:?}");
-        assert_eq!(lines[0]["present_ms"], 25.0);
-        assert!(lines[0].get("present_dt_ms").is_none(), "the first present has no interval");
-        assert_eq!(lines[1]["present_ms"], 33.333);
-        assert_eq!(lines[1]["present_dt_ms"], 8.333);
-        assert!(lines[2].get("present_ms").is_none(), "a frame without a drawable has no present field");
-        fake.0.lock().unwrap().push((3, None));
-        presents.flush(&mut out);
-        let lines = written(&out);
-        assert_eq!(lines[3]["t"], 4);
-        assert!(lines[3]["present_ms"].is_null(), "a skipped drawable is null");
-    }
-
-    #[test]
-    fn idle_gaps_and_lost_presents_do_not_count_as_intervals() {
-        let start = Instant::now();
-        let fake = Arc::new(Fake::default());
-        let mut presents = Presents::new(fake.clone(), start);
-        let mut out = Vec::new();
-        presents.push(r#"{"t":0"#.into(), Some(1), false, &mut out);
-        fake.0.lock().unwrap().push((1, Some(start)));
-        // After idle: presented 500 ms later, no interval.
-        presents.push(r#"{"t":500"#.into(), Some(2), false, &mut out);
-        fake.0.lock().unwrap().push((2, Some(start + Duration::from_millis(500))));
-        // Never reported: written without a present after WAIT_FRAMES later frames.
-        presents.push(r#"{"t":508"#.into(), Some(3), true, &mut out);
-        for k in 0..WAIT_FRAMES { presents.push(format!(r#"{{"t":{}"#, 600 + k), None, true, &mut out); }
-        let lines = written(&out);
-        assert_eq!(lines.len(), 3 + WAIT_FRAMES as usize);
-        assert!(lines[1].get("present_dt_ms").is_none(), "an idle gap is not cadence");
-        assert!(lines[2].get("present_ms").is_none(), "a present that never came is left out, not faked");
-    }
-
-    /// Frames `(seq, continuous, present ms)` around a gap; `None` present: never reported.
-    /// Returns the last line, which presented 508 ms in, right after the frame before it.
-    fn after_gap(frames: &[(Option<u64>, bool, Option<Option<u64>>)]) -> serde_json::Value {
-        let start = Instant::now();
-        let fake = Arc::new(Fake::default());
-        let mut presents = Presents::new(fake.clone(), start);
-        let mut out = Vec::new();
-        presents.push(r#"{"t":0"#.into(), Some(100), true, &mut out);
-        fake.0.lock().unwrap().push((100, Some(start)));
-        for (k, &(seq, continuous, present)) in frames.iter().enumerate() {
-            presents.push(format!(r#"{{"t":{}"#, k + 1), seq, continuous, &mut out);
-            if let (Some(seq), Some(at)) = (seq, present) {
-                fake.0.lock().unwrap().push((seq, at.map(|ms| start + Duration::from_millis(ms))));
-            }
-        }
-        presents.push(r#"{"t":"last""#.into(), Some(200), true, &mut out);
-        fake.0.lock().unwrap().push((200, Some(start + Duration::from_millis(508))));
-        presents.flush(&mut out);
-        let last = written(&out).pop().unwrap();
-        assert_eq!((last["t"].as_str(), last["present_ms"].as_f64()), (Some("last"), Some(508.0)));
-        last
-    }
-
-    #[test]
-    fn a_skipped_first_frame_after_idle_starts_no_interval() {
-        let last = after_gap(&[(Some(1), false, Some(None))]);
-        assert!(last.get("present_dt_ms").is_none(), "the idle gap is not cadence: {last}");
-    }
-
-    #[test]
-    fn a_frame_without_a_drawable_breaks_the_interval() {
-        let last = after_gap(&[(None, true, None)]);
-        assert!(last.get("present_dt_ms").is_none(), "{last}");
-    }
-
-    #[test]
-    fn a_present_that_never_came_breaks_the_interval() {
-        let last = after_gap(&[(Some(1), true, None)]);
-        assert!(last.get("present_dt_ms").is_none(), "{last}");
-        // The interval still spans two presented frames drawn back to back.
-        assert_eq!(after_gap(&[(Some(1), true, Some(Some(500)))])["present_dt_ms"], 8.0);
-    }
-
-    const HEADER: &str = r#"{"type":"header","launch":"rune","width":480,"height":120,"hz":120.0,"scale":2,"clock":"wall"}"#;
-
-    #[test]
-    fn summary_counts_bunched_and_missed_intervals_and_lag() {
-        let mut trace = vec![HEADER.to_owned()];
-        // target, present, interval
-        let frames: [(f64, Option<f64>, Option<f64>); 7] = [
-            (8.0, Some(25.0), None),
-            (16.4, Some(33.3), Some(8.3)),
-            (24.7, Some(33.8), Some(0.5)), // bunched
-            (33.0, Some(34.6), Some(0.8)), // bunched
-            (41.4, Some(58.3), Some(23.7)), // missed (> 12.5 ms)
-            (49.7, None, None), // skipped
-            (58.0, Some(66.7), Some(8.4)),
-        ];
-        for (k, (target, present, dt)) in frames.into_iter().enumerate() {
-            let mut line = serde_json::json!({ "t": k, "n": 1, "target_ms": target });
-            line["present_ms"] = present.into();
-            if let Some(dt) = dt { line["present_dt_ms"] = dt.into(); }
-            trace.push(line.to_string());
-        }
-        let s = Summary::of_trace(&trace.join("\n")).unwrap();
-        assert_eq!((s.frames, s.presented, s.skipped, s.bunched, s.missed), (7, 6, 1, 2, 1));
-        let i = s.interval.unwrap();
-        assert_eq!((i.p50, i.p95, i.max), (8.3, 23.7, 23.7));
-        let lag = s.lag.unwrap();
-        assert!((lag.p50 - 9.1).abs() < 1e-9 && (lag.max - 17.0).abs() < 1e-9, "{lag:?}");
-        assert!(s.to_string().contains("2 bunched (<2 ms), 1 missed (>12.50 ms)"), "{s}");
-    }
-
-    #[test]
-    fn traces_without_present_times_have_no_summary() {
-        let old = [HEADER, r#"{"t":0,"n":1,"quality":{"cpu_ms":0.2}}"#, r#"{"t":8.33,"n":1,"e":[[1,0,0,10,10,1,0,0]]}"#].join("\n");
-        assert_eq!(Summary::of_trace(&old), None);
-        // A trace with targets but no present source (another platform) has none either.
-        let targets = [HEADER, r#"{"t":0,"n":1,"target_ms":8.0}"#].join("\n");
-        assert_eq!(Summary::of_trace(&targets), None);
-        assert_eq!(Summary::of_trace(""), None);
-    }
-
-    #[test]
-    fn spread_uses_nearest_rank() {
-        let s = Spread::of((1..=20).map(f64::from).collect()).unwrap();
-        assert_eq!((s.p50, s.p95, s.max), (10.0, 19.0, 20.0));
-        assert_eq!(Spread::of(vec![4.0]), Some(Spread { p50: 4.0, p95: 4.0, max: 4.0 }));
-        assert_eq!(Spread::of(Vec::new()), None);
-    }
-}
+#[cfg(test)]
+#[path = "present_time_walk_tests.rs"]
+mod walk_tests;

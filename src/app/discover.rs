@@ -2,11 +2,12 @@
 //! Rex server answers over the tailnet (built-in Tailscale, `tailscale serve`, or a listener on
 //! its tailnet address) is attached to directly; any other is reached by forwarding its Rex
 //! socket over SSH as a user you name (Tailscale SSH needs no keys).
+use super::matching;
 use super::panel::{Entry, Form, Intent, PanelKind};
 use super::theme::*;
 use super::workspace::Workspace;
-use rex_linux::settings::Host;
-use rex_linux::tailnet::{self, ListenerDescription, Machine, Probe};
+use rex_rune::settings::Host;
+use rex_rune::tailnet::{self, ListenerDescription, Machine, Probe};
 use rune::{El, Span, Tx, el, row, text};
 use std::time::{Duration, Instant};
 
@@ -201,7 +202,12 @@ impl Workspace {
             }
         }
         self.discovery.started = None;
-        self.query_changed();
+        // A rescan keeps the machine the keyboard is on; a first list selects its top row.
+        if self.panel.as_ref().is_some_and(|p| p.row.is_some()) {
+            self.restore_row_selection();
+        } else {
+            self.query_changed();
+        }
     }
 
     pub fn apply_probe(&mut self, generation: u64, address: &str, probe: Probe) {
@@ -216,6 +222,8 @@ impl Workspace {
         {
             c.probe = Some(probe);
         }
+        // A check that moves a machine into Rex servers moves the highlight with its row.
+        self.restore_row_selection();
     }
 
     /// The saved hosts that reach `machine`, by their endpoints' host names.
@@ -227,7 +235,7 @@ impl Workspace {
             .iter()
             .enumerate()
             .filter(|(_, h)| {
-                let host = rex_linux::settings::endpoint_label(&h.endpoint).to_lowercase();
+                let host = rex_rune::settings::endpoint_label(&h.endpoint).to_lowercase();
                 host == address || host == short
             })
             .map(|(i, _)| i)
@@ -311,12 +319,14 @@ impl Workspace {
         let (Intent::AddMachine(index) | Intent::MachineForm(index)) = action else {
             return None;
         };
-        let words = self.machine_words(self.discovery.candidates.get(*index)?);
-        let tone = if selected {
-            rgb(ink()).alpha(0.75)
+        let candidate = self.discovery.candidates.get(*index)?;
+        let words = self.machine_words(candidate);
+        let listeners = matches!(&candidate.probe, Some(Probe::Rex { reason: None, listeners, .. }) if !listeners.is_empty());
+        let tone = rgb(if selected {
+            muted_on_selected()
         } else {
-            rgb(muted())
-        };
+            muted_on_popover()
+        });
         // What the machine calls itself gets only the room the other columns leave, and
         // fades out rather than ending in an ellipsis that would read as the status's.
         let mut columns = row().grow(1.).shrink().gap(8.).center_y().child(
@@ -332,7 +342,12 @@ impl Workspace {
         // The group's heading already says a machine is offline.
         let mut line = String::new();
         let mut trouble = Vec::new();
-        for (word, is_trouble) in words.status.iter().filter(|_| words.group != OFFLINE) {
+        for (word, is_trouble) in words
+            .status
+            .iter()
+            .take(if listeners { 1 } else { words.status.len() })
+            .filter(|_| words.group != OFFLINE)
+        {
             if !line.is_empty() {
                 line.push_str(" · ");
             }
@@ -352,6 +367,18 @@ impl Workspace {
                     .help_when_truncated(line),
             );
         }
+        if listeners {
+            columns = columns.child(
+                row()
+                    .key(format!("machine-listeners:{index}"))
+                    .h(18.)
+                    .px(6.)
+                    .center()
+                    .radius(6.)
+                    .fill(tint(0.08))
+                    .child(text("Listeners").font(medium(10.5)).color(rgb(ink()))),
+            );
+        }
         columns = columns.child(
             row()
                 .w(OS_COLUMN)
@@ -367,7 +394,7 @@ impl Workspace {
                         .center()
                         .radius(6.)
                         .continuous_corners()
-                        .fill(white(0.08))
+                        .fill(tint(0.08))
                         .help(added)
                         .child(text("Added").font(medium(10.5)).color(tone))
                 }),
@@ -379,7 +406,7 @@ impl Workspace {
     /// The Add host list: Rex servers first, then the rest of the tailnet, then machines that
     /// are offline, each group under its icon; the footer takes an endpoint by hand. A machine
     /// already added stays listed, marked, so another login to it can be added.
-    pub fn discovery_entries(&self, lower: &str) -> Vec<Entry> {
+    pub fn discovery_entries(&self, query: &str) -> Vec<Entry> {
         let mut rex = Vec::new();
         let mut online = Vec::new();
         let mut offline = Vec::new();
@@ -387,17 +414,6 @@ impl Workspace {
             let m = &c.machine;
             // This machine's Rex is the local socket; iPhones and iPads run no Rex or sshd.
             if m.this_machine || m.is_ios() {
-                continue;
-            }
-            if !format!(
-                "{} {} {}",
-                m.name,
-                m.address,
-                m.host_name.as_deref().unwrap_or("")
-            )
-            .to_lowercase()
-            .contains(lower)
-            {
                 continue;
             }
             let words = self.machine_words(c);
@@ -416,6 +432,16 @@ impl Workspace {
                 _ => &MOON,
             });
             e.current = !words.added.is_empty();
+            // The machine's identity: a rescan that reorders or drops machines never hands
+            // Enter another one.
+            e.id = Some(format!("machine:{}", m.address).into());
+            // By its name, or by its address or DNS name as typed: letters scattered through
+            // an address are not a search for it.
+            let address = format!("{} {}", m.address, m.host_name.as_deref().unwrap_or(""));
+            let Some(key) = matching::label_or_fields(query, &mut e, &address) else {
+                continue;
+            };
+            let e = (e, key);
             match words.group {
                 REX_SERVERS => rex.push(e),
                 TAILNET => online.push(e),
@@ -425,6 +451,7 @@ impl Workspace {
         let mut entries = rex;
         entries.extend(online);
         entries.extend(offline);
+        let mut entries = matching::rank_in_groups(entries);
         let mut manual = Entry::new("Enter an endpoint…", "", "", Intent::AddHostManually);
         manual.footer = true;
         entries.push(manual);
@@ -436,6 +463,9 @@ impl Workspace {
         match &self.discovery.scan {
             Scan::Idle | Scan::Scanning => "Looking at your tailnet…".into(),
             Scan::Unavailable(words) => words.clone(),
+            Scan::Ready if self.query().is_empty() => {
+                "No other machines found on your tailnet.".into()
+            }
             Scan::Ready => "No machine by that name on your tailnet.".into(),
         }
     }
@@ -477,9 +507,10 @@ impl Workspace {
             label: c.machine.name.clone(),
             endpoint: endpoint.to_owned(),
             remote_control: false,
-            workspace_control: false,
+            prompts: true,
             collapsed: false,
             shell: None,
+            shared: None,
         };
         let back = self.settings_back();
         self.close_panel(tx);
@@ -582,7 +613,7 @@ impl Workspace {
         } else {
             match self.discovery.candidates.get(index) {
                 None => Some("That machine is no longer listed".to_owned()),
-                Some(c) => rex_linux::ssh::Target::parse(&c.machine.ssh_endpoint(user, socket))
+                Some(c) => rex_rune::ssh::Target::parse(&c.machine.ssh_endpoint(user, socket))
                     .err()
                     .map(|e| e.to_string()),
             }
@@ -592,6 +623,15 @@ impl Workspace {
     /// Save `host`, make it the active one and connect. Nothing happens for an endpoint the
     /// workspace already has; it is selected instead.
     pub fn add_host(&mut self, host: Host, tx: &mut Tx) {
+        // The host a person adds is shown in one server's view, never behind a workspace
+        // slot that shows another host.
+        self.leave_for_server(tx);
+        self.add_host_as(host, true, tx);
+    }
+
+    /// Saves and connects `host`, and puts it in front when `show`; a passive addition (a
+    /// shared host's write finishing under an open workspace) keeps the focused slot's host.
+    pub(super) fn add_host_as(&mut self, host: Host, show: bool, tx: &mut Tx) {
         self.navigation.cancel();
         if let Some(existing) = self
             .settings
@@ -599,11 +639,16 @@ impl Workspace {
             .iter()
             .position(|h| h.endpoint == host.endpoint)
         {
-            self.active = existing;
+            if show {
+                self.active = existing;
+            }
         } else {
             self.settings.hosts.push(host);
-            self.active = self.settings.hosts.len() - 1;
-            self.connect_host(self.active, false);
+            let index = self.settings.hosts.len() - 1;
+            self.connect_host(index, false);
+            if show {
+                self.active = index;
+            }
         }
         self.update_visibility();
         self.save();

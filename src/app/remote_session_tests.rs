@@ -1,7 +1,7 @@
 use super::remote_tests::{code, pending, reply};
 use super::*;
 use crate::app::actions;
-use rex_linux::connection::perform::Outcome;
+use rex_rune::connection::perform::Outcome;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -173,7 +173,7 @@ fn session_select_refuses_while_typing_and_with_panel_open_even_on_another_host(
         if panel {
             ws.perform(Intent::Settings, &mut rune::Tx::default());
         } else {
-            ws.last_keypress = Some(Instant::now());
+            ws.last_terminal_input = Some(Instant::now());
         }
         rx.drain();
         ws.remote_perform(
@@ -183,7 +183,7 @@ fn session_select_refuses_while_typing_and_with_panel_open_even_on_another_host(
         );
         code(reply(&rx), "refused");
         assert_eq!(ws.active, 0);
-        ws.last_keypress = None;
+        ws.last_terminal_input = None;
     }
 }
 

@@ -16,13 +16,15 @@ use std::{mem, panic, ptr};
 
 use crate::utils::Lazy;
 
-use windows_sys::Win32::Devices::HumanInterfaceDevice::MOUSE_MOVE_RELATIVE;
+use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{
     GetLastError, FALSE, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WPARAM,
 };
+use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, RedrawWindow, ScreenToClient,
-    ValidateRect, MONITORINFO, MONITOR_DEFAULTTONULL, RDW_INTERNALPAINT, SC_SCREENSAVE,
+    ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, RDW_INTERNALPAINT,
+    SC_SCREENSAVE,
 };
 use windows_sys::Win32::System::Ole::RevokeDragDrop;
 use windows_sys::Win32::System::Threading::{
@@ -30,36 +32,41 @@ use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
 };
 use windows_sys::Win32::UI::Controls::{HOVER_DEFAULT, WM_MOUSELEAVE};
-use windows_sys::Win32::UI::Input::Ime::{GCS_COMPSTR, GCS_RESULTSTR, ISC_SHOWUICOMPOSITIONWINDOW};
+use windows_sys::Win32::UI::Input::Ime::{GCS_RESULTSTR, ISC_SHOWUICOMPOSITIONWINDOW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_F4,
 };
 use windows_sys::Win32::UI::Input::Pointer::{
     POINTER_FLAG_DOWN, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
 };
 use windows_sys::Win32::UI::Input::Touch::{
-    CloseTouchInputHandle, GetTouchInputInfo, TOUCHEVENTF_DOWN, TOUCHEVENTF_MOVE, TOUCHEVENTF_UP,
-    TOUCHINPUT,
+    CloseTouchInputHandle, GetTouchInputInfo, HTOUCHINPUT, TOUCHEVENTF_DOWN, TOUCHEVENTF_MOVE,
+    TOUCHEVENTF_UP, TOUCHINPUT,
 };
-use windows_sys::Win32::UI::Input::{RAWINPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
+use windows_sys::Win32::UI::Input::{
+    MOUSE_MOVE_RELATIVE, RAWINPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMenu, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
+    GetMenu, IsZoomed, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
     RegisterClassExW, RegisterWindowMessageA, SetCursor, SetWindowPos, TranslateMessage,
     CREATESTRUCTW, GIDC_ARRIVAL, GIDC_REMOVAL, GWL_STYLE, GWL_USERDATA, HTCAPTION, HTCLIENT,
     MINMAXINFO, MNC_CLOSE, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, PT_PEN,
     PT_TOUCH, QS_ALLINPUT, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, SC_MINIMIZE, SC_RESTORE,
-    SIZE_MAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WHEEL_DELTA, WINDOWPOS,
+    SIZE_MAXIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    WHEEL_DELTA, WINDOWPOS,
     WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
-    WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN,
-    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MENUCHAR, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_POINTERDOWN, WM_POINTERUP,
-    WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE,
-    WM_SIZE, WM_SIZING, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TOUCH, WM_WINDOWPOSCHANGED,
-    WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
+    WM_IME_NOTIFY, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE,
+    WM_KEYDOWN,
+    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MENUCHAR, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SIZING, WM_SYSCOMMAND,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TOUCH, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+    WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
 };
 
@@ -75,7 +82,9 @@ use crate::platform_impl::platform::dark_mode::try_theme;
 use crate::platform_impl::platform::dpi::{become_dpi_aware, dpi_to_scale_factor};
 use crate::platform_impl::platform::drop_handler::FileDropHandler;
 use crate::platform_impl::platform::icon::WinCursor;
-use crate::platform_impl::platform::ime::ImeContext;
+use crate::platform_impl::platform::ime::{
+    has_preedit_update_flags, should_emit_preedit, ImeContext,
+};
 use crate::platform_impl::platform::keyboard::KeyEventBuilder;
 use crate::platform_impl::platform::keyboard_layout::LAYOUT_CACHE;
 use crate::platform_impl::platform::monitor::{self, MonitorHandle};
@@ -405,7 +414,7 @@ impl<T: 'static> EventLoop<T> {
 
         loop {
             unsafe {
-                if PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) == false.into() {
+                if PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) == false.into() {
                     break;
                 }
 
@@ -457,7 +466,7 @@ impl ActiveEventLoop {
         let inner = match WinCursor::new(&source.inner.0) {
             Ok(cursor) => cursor,
             Err(err) => {
-                tracing::warn!("Failed to create custom cursor: {err}");
+                crate::tracing::warn!("Failed to create custom cursor: {err}");
                 WinCursor::Failed
             },
         };
@@ -645,10 +654,10 @@ fn create_high_resolution_timer() -> Option<OwnedHandle> {
         // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION is supported only after
         // Win10 1803 but it is already default option for rustc
         // (std uses it to implement `std::thread::sleep`).
-        if handle == 0 {
+        if handle.is_null() {
             None
         } else {
-            Some(OwnedHandle::from_raw_handle(handle as *mut c_void))
+            Some(OwnedHandle::from_raw_handle(handle))
         }
     }
 }
@@ -670,7 +679,7 @@ unsafe fn set_high_resolution_timer(timer: RawHandle, timeout: Duration) -> Resu
     // Use negative time to indicate relative time.
     let due_time: i64 = -(intervals_to_wait as i64);
     unsafe {
-        let set_result = SetWaitableTimer(timer as HANDLE, &due_time, 0, None, ptr::null(), FALSE);
+        let set_result = SetWaitableTimer(timer, &due_time, 0, None, ptr::null(), FALSE);
         if set_result != FALSE {
             Ok(())
         } else {
@@ -729,7 +738,7 @@ fn wait_for_messages_impl(
         if let Err(error_code) = res {
             // We successfully got timer but failed to set it?
             // Should be some bug in our code.
-            tracing::trace!("Failed to set high resolution timer: last error {}", error_code);
+            crate::tracing::trace!("Failed to set high resolution timer: last error {}", error_code);
             use_timer = false;
         } else {
             use_timer = true;
@@ -758,7 +767,7 @@ fn wait_for_messages_impl(
         if result == WAIT_FAILED {
             // Well, nothing smart to do in such case.
             // Treat it as spurious wake up.
-            tracing::warn!("Failed to MsgWaitForMultipleObjectsEx: error code {}", GetLastError(),);
+            crate::tracing::warn!("Failed to MsgWaitForMultipleObjectsEx: error code {}", GetLastError(),);
         }
     }
 }
@@ -818,6 +827,7 @@ pub struct EventLoopProxy<T: 'static> {
     event_send: Sender<T>,
 }
 unsafe impl<T: Send + 'static> Send for EventLoopProxy<T> {}
+unsafe impl<T: Send + 'static> Sync for EventLoopProxy<T> {}
 
 impl<T: 'static> Clone for EventLoopProxy<T> {
     fn clone(&self) -> Self {
@@ -917,12 +927,12 @@ fn create_event_target_window() -> HWND {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: util::get_instance_handle(),
-            hIcon: 0,
-            hCursor: 0, // must be null in order for cursor state to work properly
-            hbrBackground: 0,
+            hIcon: ptr::null_mut(),
+            hCursor: ptr::null_mut(), // must be null in order for cursor state to work properly
+            hbrBackground: ptr::null_mut(),
             lpszMenuName: ptr::null(),
             lpszClassName: THREAD_EVENT_TARGET_WINDOW_CLASS.as_ptr(),
-            hIconSm: 0,
+            hIconSm: ptr::null_mut(),
         };
 
         RegisterClassExW(&class);
@@ -945,10 +955,21 @@ fn create_event_target_window() -> HWND {
             0,
             0,
             0,
-            0,
-            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
             util::get_instance_handle(),
             ptr::null(),
+        );
+        // Rune: cloaked before it's made visible, so what walks the desktop's windows never meets
+        // it: UI Automation (screen readers) listed it as an unnamed 22x22 pane at 0,0, and window
+        // pickers that skip cloaked windows skip it. A cloaked window still gets WM_PAINT; a
+        // message-only or hidden one doesn't.
+        let cloak: BOOL = 1;
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_CLOAK as u32,
+            &cloak as *const BOOL as *const c_void,
+            mem::size_of::<BOOL>() as u32,
         );
 
         super::set_window_long(
@@ -1137,8 +1158,17 @@ unsafe fn public_window_callback_inner(
 
     let keyboard_callback = || {
         use crate::event::WindowEvent::KeyboardInput;
-        let events =
-            userdata.key_event_builder.process_message(window, msg, wparam, lparam, &mut result);
+        // Rune: a bare WM_CHAR is dropped while an input method's composition is open.
+        let ime_composing =
+            msg == WM_CHAR && userdata.window_state_lock().ime_state != ImeState::Disabled;
+        let events = userdata.key_event_builder.process_message(
+            window,
+            msg,
+            wparam,
+            lparam,
+            ime_composing,
+            &mut result,
+        );
         for event in events {
             userdata.send_event(Event::WindowEvent {
                 window_id: RootWindowId(WindowId(window)),
@@ -1163,6 +1193,13 @@ unsafe fn public_window_callback_inner(
             let window_flags = userdata.window_state_lock().window_flags;
             if wparam == 0 || window_flags.contains(WindowFlags::MARKER_DECORATIONS) {
                 result = ProcResult::DefWindowProc(wparam);
+                return;
+            }
+            if window_flags.intersects(
+                WindowFlags::MARKER_BORDERLESS_FULLSCREEN
+                    | WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
+            ) {
+                result = ProcResult::Value(0);
                 return;
             }
 
@@ -1217,35 +1254,47 @@ unsafe fn public_window_callback_inner(
         },
 
         WM_NCLBUTTONDOWN => {
-            if wparam == HTCAPTION as _ {
-                // Prevent the user event loop from pausing when left clicking the title bar.
-                //
-                // When the user interacts with the title bar, Windows enters the modal event
-                // loop. Currently, a left click causes a pause for about 500ms. Sending a dummy
-                // mouse-move event seems to cancel the modal loop early, preventing the pause.
-                // The application will never see this dummy event.
-                //
-                // The mouse coordinates are encoded into the lparam value, however the WM_MOUSEMOVE
-                // event is not using the same coordinate system of the WM_NCLBUTTONDOWN event.
-                // One uses client-area coordinates and the other is screen-coordinates. In any
-                // case, passing the lparam as-is with the dummy event does not seem the cancel
-                // the modal loop.
-                //
-                // However, passing in a value of 0 has been observed to always cancel the pause.
-                //
-                // Other notes:
-                //
-                // For some unknown reason, the cursor will blink when clicking the title bar.
-                // Cancelling the modal loop early causes the blink to happen *immediately*.
-                // Otherwise, the blank happens *after* the pause.
-                //
-                // When right-click the title bar, the system window menu is presented to the user,
-                // and the modal event loop begins. This dummy event does *not* prevent the freeze
-                // in the main event loop caused by that popup menu.
-                let lparam = 0;
-                unsafe { PostMessageW(window, WM_MOUSEMOVE, 0, lparam) };
+            if userdata.window_state_lock().dragging {
+                let res = unsafe { DefWindowProcW(window, msg, wparam, lparam) };
+                let mut state = userdata.window_state_lock();
+                if state.dragging {
+                    state.dragging = false;
+                    if !userdata.userdata_removed.get() {
+                        unsafe { PostMessageW(window, WM_LBUTTONUP, 0, lparam) };
+                    }
+                }
+                result = ProcResult::Value(res);
+            } else {
+                if wparam == HTCAPTION as _ {
+                    // Prevent the user event loop from pausing when left clicking the title bar.
+                    //
+                    // When the user interacts with the title bar, Windows enters the modal event
+                    // loop. Currently, a left click causes a pause for about 500ms. Sending a dummy
+                    // mouse-move event seems to cancel the modal loop early, preventing the pause.
+                    // The application will never see this dummy event.
+                    //
+                    // The mouse coordinates are encoded into the lparam value, however the WM_MOUSEMOVE
+                    // event is not using the same coordinate system of the WM_NCLBUTTONDOWN event.
+                    // One uses client-area coordinates and the other is screen-coordinates. In any
+                    // case, passing the lparam as-is with the dummy event does not seem the cancel
+                    // the modal loop.
+                    //
+                    // However, passing in a value of 0 has been observed to always cancel the pause.
+                    //
+                    // Other notes:
+                    //
+                    // For some unknown reason, the cursor will blink when clicking the title bar.
+                    // Cancelling the modal loop early causes the blink to happen *immediately*.
+                    // Otherwise, the blank happens *after* the pause.
+                    //
+                    // When right-click the title bar, the system window menu is presented to the user,
+                    // and the modal event loop begins. This dummy event does *not* prevent the freeze
+                    // in the main event loop caused by that popup menu.
+                    let lparam = 0;
+                    unsafe { PostMessageW(window, WM_MOUSEMOVE, 0, lparam) };
+                }
+                result = ProcResult::DefWindowProc(wparam);
             }
-            result = ProcResult::DefWindowProc(wparam);
         },
 
         WM_CLOSE => {
@@ -1268,6 +1317,7 @@ unsafe fn public_window_callback_inner(
         },
 
         WM_NCDESTROY => {
+            ImeContext::remove_window_state(window);
             unsafe { super::set_window_long(window, GWL_USERDATA, 0) };
             userdata.userdata_removed.set(true);
             result = ProcResult::Value(0);
@@ -1293,7 +1343,7 @@ unsafe fn public_window_callback_inner(
             // after marking `WM_PAINT` as handled.
             result = ProcResult::Value(unsafe { DefWindowProcW(window, msg, wparam, lparam) });
             if std::mem::take(&mut userdata.window_state_lock().redraw_requested) {
-                unsafe { RedrawWindow(window, ptr::null(), 0, RDW_INTERNALPAINT) };
+                unsafe { RedrawWindow(window, ptr::null(), ptr::null_mut(), RDW_INTERNALPAINT) };
             }
         },
         WM_WINDOWPOSCHANGING => {
@@ -1342,10 +1392,10 @@ unsafe fn public_window_callback_inner(
                     let new_monitor = unsafe { MonitorFromRect(&new_rect, MONITOR_DEFAULTTONULL) };
                     match fullscreen {
                         Fullscreen::Borderless(ref mut fullscreen_monitor) => {
-                            if new_monitor != 0
+                            if !new_monitor.is_null()
                                 && fullscreen_monitor
                                     .as_ref()
-                                    .map(|monitor| new_monitor != monitor.hmonitor())
+                                    .map(|monitor| new_monitor != monitor.raw_hmonitor())
                                     .unwrap_or(true)
                             {
                                 if let Ok(new_monitor_info) = monitor::get_monitor_info(new_monitor)
@@ -1360,7 +1410,7 @@ unsafe fn public_window_callback_inner(
                             }
                         },
                         Fullscreen::Exclusive(ref video_mode) => {
-                            let old_monitor = video_mode.monitor.hmonitor();
+                            let old_monitor = video_mode.monitor.raw_hmonitor();
                             if let Ok(old_monitor_info) = monitor::get_monitor_info(old_monitor) {
                                 let old_monitor_rect = old_monitor_info.monitorInfo.rcMonitor;
                                 window_pos.x = old_monitor_rect.left;
@@ -1543,8 +1593,10 @@ unsafe fn public_window_callback_inner(
 
                 // Google Japanese Input and ATOK have both flags, so
                 // first, receive composing result if exist.
+                let mut committed = false;
                 if (lparam as u32 & GCS_RESULTSTR) != 0 {
                     if let Some(text) = unsafe { ime_context.get_composed_text() } {
+                        committed = true;
                         userdata.window_state_lock().ime_state = ImeState::Enabled;
 
                         userdata.send_event(Event::WindowEvent {
@@ -1559,17 +1611,21 @@ unsafe fn public_window_callback_inner(
                 }
 
                 // Next, receive preedit range for next composing if exist.
-                if (lparam as u32 & GCS_COMPSTR) != 0 {
+                // Also re-query on cursor/attribute/clause-only updates (caret navigation or
+                // active target-clause switches inside an existing preedit).
+                if has_preedit_update_flags(lparam) {
                     if let Some((text, first, last)) =
                         unsafe { ime_context.get_composing_text_and_cursor() }
                     {
-                        userdata.window_state_lock().ime_state = ImeState::Preedit;
-                        let cursor_range = first.map(|f| (f, last.unwrap_or(f)));
+                        if should_emit_preedit(lparam, committed, text.is_empty()) {
+                            userdata.window_state_lock().ime_state = ImeState::Preedit;
+                            let cursor_range = first.map(|f| (f, last.unwrap_or(f)));
 
-                        userdata.send_event(Event::WindowEvent {
-                            window_id: RootWindowId(WindowId(window)),
-                            event: WindowEvent::Ime(Ime::Preedit(text, cursor_range)),
-                        });
+                            userdata.send_event(Event::WindowEvent {
+                                window_id: RootWindowId(WindowId(window)),
+                                event: WindowEvent::Ime(Ime::Preedit(text, cursor_range)),
+                            });
+                        }
                     }
                 }
             }
@@ -1579,6 +1635,7 @@ unsafe fn public_window_callback_inner(
         },
 
         WM_IME_ENDCOMPOSITION => {
+            ImeContext::on_end_composition(window);
             let ime_allowed_or_composing = {
                 let w = userdata.window_state_lock();
                 w.ime_allowed || w.ime_state != ImeState::Disabled
@@ -1608,6 +1665,19 @@ unsafe fn public_window_callback_inner(
                 });
             }
 
+            result = ProcResult::DefWindowProc(wparam);
+        },
+
+        WM_IME_NOTIFY => {
+            let (ime_allowed, scale_factor) = {
+                let w = userdata.window_state_lock();
+                (w.ime_allowed, w.scale_factor)
+            };
+            if ime_allowed {
+                unsafe {
+                    ImeContext::handle_ime_notify(window, wparam as u32, lparam, scale_factor);
+                }
+            }
             result = ProcResult::DefWindowProc(wparam);
         },
 
@@ -1765,20 +1835,20 @@ unsafe fn public_window_callback_inner(
         },
 
         WM_KEYDOWN | WM_SYSKEYDOWN => {
-            if msg == WM_SYSKEYDOWN {
+            if msg == WM_SYSKEYDOWN && should_def_window_proc_syskeydown(wparam) {
                 result = ProcResult::DefWindowProc(wparam);
             }
         },
 
         WM_KEYUP | WM_SYSKEYUP => {
-            if msg == WM_SYSKEYUP && unsafe { GetMenu(window) != 0 } {
+            if msg == WM_SYSKEYUP && unsafe { !GetMenu(window).is_null() } {
                 // let Windows handle event if the window has a native menu, a modal event loop
                 // is started here on Alt key up.
                 result = ProcResult::DefWindowProc(wparam);
             }
         },
 
-        WM_LBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             use crate::event::ElementState::Pressed;
             use crate::event::MouseButton::Left;
             use crate::event::WindowEvent::MouseInput;
@@ -1810,7 +1880,7 @@ unsafe fn public_window_callback_inner(
             result = ProcResult::Value(0);
         },
 
-        WM_RBUTTONDOWN => {
+        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => {
             use crate::event::ElementState::Pressed;
             use crate::event::MouseButton::Right;
             use crate::event::WindowEvent::MouseInput;
@@ -1842,7 +1912,7 @@ unsafe fn public_window_callback_inner(
             result = ProcResult::Value(0);
         },
 
-        WM_MBUTTONDOWN => {
+        WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
             use crate::event::ElementState::Pressed;
             use crate::event::MouseButton::Middle;
             use crate::event::WindowEvent::MouseInput;
@@ -1874,7 +1944,7 @@ unsafe fn public_window_callback_inner(
             result = ProcResult::Value(0);
         },
 
-        WM_XBUTTONDOWN => {
+        WM_XBUTTONDOWN | WM_XBUTTONDBLCLK => {
             use crate::event::ElementState::Pressed;
             use crate::event::MouseButton::{Back, Forward, Other};
             use crate::event::WindowEvent::MouseInput;
@@ -1929,7 +1999,7 @@ unsafe fn public_window_callback_inner(
             // If it is the same as our window, then we're essentially retaining the capture. This
             // can happen if `SetCapture` is called on our window when it already has the mouse
             // capture.
-            if lparam != window {
+            if lparam as HWND != window {
                 userdata.window_state_lock().mouse.capture_count = 0;
             }
             result = ProcResult::Value(0);
@@ -1938,7 +2008,7 @@ unsafe fn public_window_callback_inner(
         WM_TOUCH => {
             let pcount = super::loword(wparam as u32) as usize;
             let mut inputs = Vec::with_capacity(pcount);
-            let htouch = lparam;
+            let htouch = lparam as HTOUCHINPUT;
             if unsafe {
                 GetTouchInputInfo(
                     htouch,
@@ -2176,7 +2246,7 @@ unsafe fn public_window_callback_inner(
                 Some(selected_cursor) => {
                     let hcursor = match selected_cursor {
                         SelectedCursor::Named(cursor_icon) => unsafe {
-                            LoadCursorW(0, util::to_windows_cursor(cursor_icon))
+                            LoadCursorW(ptr::null_mut(), util::to_windows_cursor(cursor_icon))
                         },
                         SelectedCursor::Custom(cursor) => cursor.as_raw_handle(),
                     };
@@ -2235,7 +2305,8 @@ unsafe fn public_window_callback_inner(
                 }
 
                 let allow_resize = window_state.fullscreen.is_none()
-                    && !window_state.window_flags().contains(WindowFlags::MAXIMIZED);
+                    && !window_state.window_flags().contains(WindowFlags::MAXIMIZED)
+                    && unsafe { IsZoomed(window) } == 0;
 
                 (allow_resize, window_state.window_flags)
             };
@@ -2292,21 +2363,50 @@ unsafe fn public_window_callback_inner(
             drop(new_inner_size);
 
             let dragging_window: bool;
+            let still_maximized: bool;
 
             {
                 let window_state = userdata.window_state_lock();
-                dragging_window =
-                    window_state.window_flags().contains(WindowFlags::MARKER_IN_SIZE_MOVE);
+                let flags = window_state.window_flags();
+                dragging_window = flags.contains(WindowFlags::MARKER_IN_SIZE_MOVE);
+                let in_fullscreen = window_state.fullscreen.is_some();
                 // Unset maximized if we're changing the window's size.
                 if new_physical_inner_size != old_physical_inner_size {
                     WindowState::set_window_flags(window_state, window, |f| {
                         f.set(WindowFlags::MAXIMIZED, false)
                     });
+                    still_maximized = false;
+                } else {
+                    still_maximized = should_refit_maximized_on_dpi_change(
+                        flags,
+                        in_fullscreen,
+                        unsafe { IsZoomed(window) } != 0,
+                        false,
+                    );
                 }
             }
 
-            let new_outer_rect: RECT;
-            {
+            let (new_outer_rect, swp_flags) = if still_maximized {
+                let mut target_monitor =
+                    unsafe { MonitorFromRect(&suggested_rect, MONITOR_DEFAULTTONEAREST) };
+                if target_monitor.is_null() {
+                    target_monitor =
+                        unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+                }
+                let mut monitor_info = MONITORINFO {
+                    cbSize: mem::size_of::<MONITORINFO>() as _,
+                    ..unsafe { mem::zeroed() }
+                };
+                let rect = if !target_monitor.is_null()
+                    && unsafe { GetMonitorInfoW(target_monitor, &mut monitor_info) } != 0
+                {
+                    let (fx, fy) = util::maximized_frame_overhang(new_dpi_x);
+                    util::maximized_outer_rect(monitor_info.rcWork, fx, fy)
+                } else {
+                    suggested_rect
+                };
+                (rect, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+            } else {
                 let suggested_ul =
                     (suggested_rect.left + margin_left, suggested_rect.top + margin_top);
 
@@ -2349,7 +2449,7 @@ unsafe fn public_window_callback_inner(
                 let new_dpi_monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
                 let conservative_rect_monitor =
                     unsafe { MonitorFromRect(&conservative_rect, MONITOR_DEFAULTTONULL) };
-                new_outer_rect = if conservative_rect_monitor == new_dpi_monitor {
+                let rect = if conservative_rect_monitor == new_dpi_monitor {
                     conservative_rect
                 } else {
                     let get_monitor_rect = |monitor| {
@@ -2403,17 +2503,18 @@ unsafe fn public_window_callback_inner(
 
                     conservative_rect
                 };
-            }
+                (rect, SWP_NOZORDER | SWP_NOACTIVATE)
+            };
 
             unsafe {
                 SetWindowPos(
                     window,
-                    0,
+                    ptr::null_mut(),
                     new_outer_rect.left,
                     new_outer_rect.top,
                     new_outer_rect.right - new_outer_rect.left,
                     new_outer_rect.bottom - new_outer_rect.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
+                    swp_flags,
                 )
             };
 
@@ -2488,7 +2589,7 @@ unsafe extern "system" fn thread_event_target_callback(
     let userdata = unsafe { Box::from_raw(userdata_ptr) };
 
     if msg != WM_PAINT {
-        unsafe { RedrawWindow(window, ptr::null(), 0, RDW_INTERNALPAINT) };
+        unsafe { RedrawWindow(window, ptr::null(), ptr::null_mut(), RDW_INTERNALPAINT) };
     }
 
     let mut userdata_removed = false;
@@ -2561,12 +2662,12 @@ unsafe fn handle_raw_input(userdata: &ThreadMsgTargetData, data: RAWINPUT) {
     use crate::event::ElementState::{Pressed, Released};
     use crate::event::MouseScrollDelta::LineDelta;
 
-    let device_id = wrap_device_id(data.header.hDevice as _);
+    let device_id = wrap_device_id(data.header.hDevice as usize as u32);
 
     if data.header.dwType == RIM_TYPEMOUSE {
         let mouse = unsafe { data.data.mouse };
 
-        if util::has_flag(mouse.usFlags as u32, MOUSE_MOVE_RELATIVE) {
+        if util::has_flag(mouse.usFlags, MOUSE_MOVE_RELATIVE) {
             let x = mouse.lLastX as f64;
             let y = mouse.lLastY as f64;
 
@@ -2673,4 +2774,245 @@ fn get_pointer_move_kind(
     } else {
         PointerMoveKind::None
     }
+}
+
+/// Rune: Alt+F4 (`WM_SYSKEYDOWN` + `VK_F4`) is dispatched as `WindowEvent::KeyboardInput` so
+/// the application can offer it to focused elements (`KeyFallback::Close`) and close only if
+/// unhandled; skip `DefWindowProcW` here so Windows does not unconditionally turn it into
+/// `WM_SYSCOMMAND(SC_CLOSE)` -> `WM_CLOSE`.
+#[inline]
+fn should_def_window_proc_syskeydown(wparam: WPARAM) -> bool {
+    wparam as VIRTUAL_KEY != VK_F4
+}
+
+#[cfg(test)]
+mod mouse_dblclk_tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::event::{ElementState, MouseButton};
+    use crate::window::WindowAttributes;
+
+    struct ClearHandlerGuard<'a>(&'a EventLoopRunner<UserEventPlaceholder>);
+
+    impl Drop for ClearHandlerGuard<'_> {
+        fn drop(&mut self) {
+            self.0.clear_event_handler();
+        }
+    }
+
+    fn test_window_data() -> (WindowData, Rc<RefCell<Vec<(ElementState, MouseButton)>>>) {
+        let runner = Rc::new(EventLoopRunner::new(ptr::null_mut()));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let userdata = WindowData {
+            window_state: Arc::new(Mutex::new(WindowState::new(
+                &WindowAttributes::default(),
+                1.0,
+                Theme::Light,
+                None,
+            ))),
+            event_loop_runner: runner,
+            key_event_builder: KeyEventBuilder::default(),
+            _file_drop_handler: None,
+            userdata_removed: Cell::new(false),
+            recurse_depth: Cell::new(0),
+        };
+        (userdata, events)
+    }
+
+    #[test]
+    fn double_click_messages_emit_pressed_and_capture_mouse() {
+        let (userdata, events) = test_window_data();
+        let captured = Rc::clone(&events);
+        unsafe {
+            userdata.event_loop_runner.set_event_handler(move |event| {
+                if let Event::WindowEvent {
+                    event: WindowEvent::MouseInput { state, button, .. },
+                    ..
+                } = event
+                {
+                    captured.borrow_mut().push((state, button));
+                }
+            });
+        }
+        let _guard = ClearHandlerGuard(&userdata.event_loop_runner);
+
+        let cases = [
+            (WM_LBUTTONDBLCLK, WM_LBUTTONUP, 0usize, MouseButton::Left),
+            (WM_RBUTTONDBLCLK, WM_RBUTTONUP, 0usize, MouseButton::Right),
+            (WM_MBUTTONDBLCLK, WM_MBUTTONUP, 0usize, MouseButton::Middle),
+            (WM_XBUTTONDBLCLK, WM_XBUTTONUP, 1usize << 16, MouseButton::Back),
+            (WM_XBUTTONDBLCLK, WM_XBUTTONUP, 2usize << 16, MouseButton::Forward),
+            (WM_XBUTTONDBLCLK, WM_XBUTTONUP, 3usize << 16, MouseButton::Other(3)),
+        ];
+
+        for (dblclk_msg, up_msg, wparam, expected_button) in cases {
+            events.borrow_mut().clear();
+
+            let down_res = unsafe {
+                public_window_callback_inner(ptr::null_mut(), dblclk_msg, wparam, 0, &userdata)
+            };
+            assert_eq!(down_res, 0);
+            assert_eq!(userdata.window_state_lock().mouse.capture_count, 1);
+            assert_eq!(*events.borrow(), vec![(ElementState::Pressed, expected_button)]);
+
+            let up_res = unsafe {
+                public_window_callback_inner(ptr::null_mut(), up_msg, wparam, 0, &userdata)
+            };
+            assert_eq!(up_res, 0);
+            assert_eq!(userdata.window_state_lock().mouse.capture_count, 0);
+            assert_eq!(
+                *events.borrow(),
+                vec![
+                    (ElementState::Pressed, expected_button),
+                    (ElementState::Released, expected_button),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn cs_dblclks_triple_click_sequence_produces_three_balanced_pairs() {
+        let (userdata, events) = test_window_data();
+        let captured = Rc::clone(&events);
+        unsafe {
+            userdata.event_loop_runner.set_event_handler(move |event| {
+                if let Event::WindowEvent {
+                    event: WindowEvent::MouseInput { state, button, .. },
+                    ..
+                } = event
+                {
+                    captured.borrow_mut().push((state, button));
+                }
+            });
+        }
+        let _guard = ClearHandlerGuard(&userdata.event_loop_runner);
+
+        let sequence = [
+            (WM_LBUTTONDOWN, 1u32),
+            (WM_LBUTTONUP, 0u32),
+            (WM_LBUTTONDBLCLK, 1u32),
+            (WM_LBUTTONUP, 0u32),
+            (WM_LBUTTONDOWN, 1u32),
+            (WM_LBUTTONUP, 0u32),
+        ];
+
+        for (msg, expected_capture) in sequence {
+            let res =
+                unsafe { public_window_callback_inner(ptr::null_mut(), msg, 0, 0, &userdata) };
+            assert_eq!(res, 0);
+            assert_eq!(userdata.window_state_lock().mouse.capture_count, expected_capture);
+        }
+
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                (ElementState::Pressed, MouseButton::Left),
+                (ElementState::Released, MouseButton::Left),
+                (ElementState::Pressed, MouseButton::Left),
+                (ElementState::Released, MouseButton::Left),
+                (ElementState::Pressed, MouseButton::Left),
+                (ElementState::Released, MouseButton::Left),
+            ]
+        );
+    }
+
+    #[test]
+    fn syskeydown_alt_f4_emits_keyboard_input_without_def_window_proc_and_preserves_wm_close() {
+        use crate::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F10, VK_MENU, VK_SPACE};
+
+        assert!(!should_def_window_proc_syskeydown(VK_F4 as WPARAM));
+        assert!(should_def_window_proc_syskeydown(VK_SPACE as WPARAM));
+        assert!(should_def_window_proc_syskeydown(VK_F10 as WPARAM));
+        assert!(should_def_window_proc_syskeydown(VK_MENU as WPARAM));
+
+        let (userdata, _) = test_window_data();
+        let seen = Rc::new(RefCell::new(Vec::<(&'static str, Option<(ElementState, PhysicalKey, Key, bool)>)>::new()));
+        let captured = Rc::clone(&seen);
+        unsafe {
+            userdata.event_loop_runner.set_event_handler(move |event| match event {
+                Event::WindowEvent { event: WindowEvent::KeyboardInput { event, is_synthetic: false, .. }, .. } => {
+                    captured.borrow_mut().push((
+                        "key",
+                        Some((event.state, event.physical_key, event.logical_key, event.repeat)),
+                    ));
+                },
+                Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                    captured.borrow_mut().push(("close", None));
+                },
+                _ => {},
+            });
+        }
+        let _guard = ClearHandlerGuard(&userdata.event_loop_runner);
+
+        const SC_F4: isize = 0x3E;
+        const KF_ALTDOWN: isize = 1 << 29;
+        const KF_REPEAT: isize = 1 << 30;
+        const KF_UP: isize = 1 << 31;
+
+        let down_res = unsafe {
+            public_window_callback_inner(ptr::null_mut(), WM_SYSKEYDOWN, VK_F4 as WPARAM, (SC_F4 << 16) | KF_ALTDOWN | 1, &userdata)
+        };
+        assert_eq!(down_res, 0);
+
+        let up_res = unsafe {
+            public_window_callback_inner(ptr::null_mut(), WM_SYSKEYUP, VK_F4 as WPARAM, (SC_F4 << 16) | KF_ALTDOWN | KF_REPEAT | KF_UP | 1, &userdata)
+        };
+        assert_eq!(up_res, 0);
+
+        let close_res = unsafe { public_window_callback_inner(ptr::null_mut(), WM_CLOSE, 0, 0, &userdata) };
+        assert_eq!(close_res, 0);
+
+        assert_eq!(
+            *seen.borrow(),
+            vec![
+                ("key", Some((ElementState::Pressed, PhysicalKey::Code(KeyCode::F4), Key::Named(NamedKey::F4), false))),
+                ("key", Some((ElementState::Released, PhysicalKey::Code(KeyCode::F4), Key::Named(NamedKey::F4), false))),
+                ("close", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn maximized_dpi_refit_excludes_fullscreen_windows() {
+        let maximized = WindowFlags::VISIBLE | WindowFlags::MAXIMIZED;
+        assert!(should_refit_maximized_on_dpi_change(maximized, false, true, false));
+        assert!(should_refit_maximized_on_dpi_change(WindowFlags::VISIBLE, false, true, false));
+        assert!(!should_refit_maximized_on_dpi_change(WindowFlags::VISIBLE, false, false, false));
+        assert!(!should_refit_maximized_on_dpi_change(maximized, false, true, true));
+
+        // A maximized window in borderless or exclusive fullscreen retains MAXIMIZED and must not
+        // be resized to rcWork on WM_DPICHANGED.
+        assert!(!should_refit_maximized_on_dpi_change(
+            maximized | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
+            false,
+            true,
+            false,
+        ));
+        assert!(!should_refit_maximized_on_dpi_change(
+            maximized | WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
+            false,
+            true,
+            false,
+        ));
+        assert!(!should_refit_maximized_on_dpi_change(maximized, true, true, false));
+    }
+}
+
+fn should_refit_maximized_on_dpi_change(
+    window_flags: WindowFlags,
+    in_fullscreen: bool,
+    is_zoomed: bool,
+    size_changed: bool,
+) -> bool {
+    if size_changed || in_fullscreen {
+        return false;
+    }
+    if window_flags.intersects(
+        WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
+    ) {
+        return false;
+    }
+    window_flags.contains(WindowFlags::MAXIMIZED) || is_zoomed
 }

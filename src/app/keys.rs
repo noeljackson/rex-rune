@@ -1,4 +1,4 @@
-//! Rune key events → Rex `client.key` payloads (Ghostty key names, by physical position).
+//! Rune key events → Rex `client.key` payloads (Ghostty key names).
 use rune::{Key, KeyEvent, Mods, PhysicalKeyCode};
 use serde_json::{Value, json};
 
@@ -35,8 +35,7 @@ pub fn wire_code_name(debug: &str) -> String {
     out
 }
 
-/// A logical key without a physical origin (tests, scripts) still needs a Rex name.
-fn logical_name(key: &Key) -> Option<String> {
+fn named_logical_name(key: &Key) -> Option<String> {
     Some(
         match key {
             Key::Enter => "enter",
@@ -52,20 +51,24 @@ fn logical_name(key: &Key) -> Option<String> {
             Key::PageDown => "page_down",
             Key::Escape => "escape",
             Key::Tab => "tab",
+            // Named after what the key does, not where it sits: with `caps:swapescape` the
+            // Escape key switches Caps Lock and must never reach a program as Escape.
+            Key::CapsLock => "caps_lock",
+            Key::NumLock => "num_lock",
             Key::Function(n) => return Some(format!("f{n}")),
-            Key::Text(t) if t == " " => "space",
-            Key::Command(c) => return char_name(*c),
-            Key::Text(t) => {
-                return t
-                    .chars()
-                    .next()
-                    .filter(|_| t.chars().count() == 1)
-                    .and_then(char_name);
-            }
             _ => return None,
         }
         .to_owned(),
     )
+}
+
+/// A logical key without a physical origin (tests, scripts) still needs a Rex name.
+fn logical_name(key: &Key) -> Option<String> {
+    match key {
+        Key::Command(c) => char_name(*c),
+        Key::Text(t) if t.chars().count() == 1 => t.chars().next().and_then(char_name),
+        _ => named_logical_name(key),
+    }
 }
 
 fn char_name(c: char) -> Option<String> {
@@ -90,7 +93,7 @@ fn char_name(c: char) -> Option<String> {
 }
 
 pub fn mods(m: Mods) -> String {
-    let ctrl = m.ctrl || (m.cmd && !cfg!(target_os = "macos"));
+    let ctrl = super::platform::keys::control(m);
     [
         (m.shift, "shift"),
         (ctrl, "ctrl"),
@@ -104,7 +107,7 @@ pub fn mods(m: Mods) -> String {
 }
 
 /// Text a key types into the terminal: what the server expects (Enter `\n`, Tab `\t`, no text
-/// with Ctrl/Alt/Super).
+/// with Ctrl/Super). A Control chord's character is added by `payload` (`control_text`).
 fn text(ev: &KeyEvent) -> String {
     let m = ev.mods;
     let plain = !(m.ctrl || m.cmd || m.logo);
@@ -113,6 +116,67 @@ fn text(ev: &KeyEvent) -> String {
         Key::Enter if plain && !m.alt => "\n".into(),
         Key::Tab if plain && !m.alt => "\t".into(),
         _ => String::new(),
+    }
+}
+
+/// The character a Control chord's key types under the active layout and Shift, before
+/// Control turns it into a control byte: `c` for Ctrl+C wherever the layout puts C, `_` for
+/// Ctrl+Shift+-, `!` for Ctrl+Shift+1. Without it Ghostty's encoder falls back to the
+/// physical key, so Colemak's Ctrl+C would send ^X, and most shifted or punctuation chords
+/// would send nothing at all. Ghostty itself hands the encoder this character too.
+///
+/// Rune's logical key already carries it on every desktop platform (`Command('c')` off macOS,
+/// lowercased; `Text("C")` under Control on macOS), so no physical-input text is needed. It
+/// is trusted only where it agrees with `base`, the key's unmodified character:
+/// - A key whose layout types no ASCII character (Ctrl+С, Ctrl+Ö) arrives as Rune's US
+///   stand-in at that position, which is not what the layout types: no text, as before.
+/// - Higher XKB layout levels (AltGr / Mod3) that disagree with `base` are left without text.
+/// - On a letter key the logical key is that letter, preserving `Text`'s own case (macOS) or
+///   using Shift's case for lowercased `Command`.
+/// - Elsewhere Shift must change the character and its absence must not, and a shifted
+///   `Key::Command` matching Rune's US stand-in for `physical` is rejected: German Shift+3
+///   (`§` -> `'3'`), French AZERTY Shift+* (`µ` on Backslash -> `'\\'`), Swiss Shift+$
+///   (`£` on Backslash -> `'\\'`), and French Shift+$ (`£` on BracketRight -> `']'`) would
+///   otherwise encode Escape, SIGQUIT (`0x1c`), or Ctrl+] (`0x1d`).
+///
+/// Physical-less events (scripts, `pane.send_key`) are named after their character already.
+fn control_text(
+    ev: &KeyEvent,
+    physical: Option<PhysicalKeyCode>,
+    base: Option<char>,
+) -> Option<char> {
+    let m = ev.mods;
+    let physical = physical?;
+    if !super::platform::keys::control(m) || m.logo {
+        return None;
+    }
+    let (c, has_case) = match &ev.key {
+        Key::Command(c) => (*c, false),
+        Key::Text(t) => {
+            let mut chars = t.chars();
+            (chars.next().filter(|_| chars.next().is_none())?, true)
+        }
+        _ => return None,
+    };
+    let base = base.filter(char::is_ascii)?;
+    if !c.is_ascii_graphic() {
+        return None;
+    }
+    if base.is_ascii_alphabetic() {
+        let letter = c.eq_ignore_ascii_case(&base).then_some(c)?;
+        Some(if has_case {
+            letter
+        } else if m.shift {
+            letter.to_ascii_uppercase()
+        } else {
+            letter.to_ascii_lowercase()
+        })
+    } else if m.shift {
+        let us_remap =
+            matches!(ev.key, Key::Command(_)) && super::bindings::us_character(physical) == Some(c);
+        (c != base && !us_remap).then_some(c)
+    } else {
+        (c == base).then_some(c)
     }
 }
 
@@ -151,20 +215,34 @@ pub fn payload(
     base: Option<char>,
     action: Action,
 ) -> Option<Value> {
-    let name = physical.map(code_name).or_else(|| logical_name(&ev.key))?;
+    let name = match (physical, &ev.key) {
+        // Keep distinct keypad keys when the layout hasn't remapped their function.
+        (Some(PhysicalKeyCode::NumpadEnter), Key::Enter) => "numpad_enter".into(),
+        (Some(PhysicalKeyCode::NumpadBackspace), Key::Backspace) => "numpad_backspace".into(),
+        (Some(code), key) => named_logical_name(key).unwrap_or_else(|| code_name(code)),
+        (None, key) => logical_name(key)?,
+    };
     let action = match action {
         Action::Press => "press",
         Action::Repeat => "repeat",
         Action::Release => "release",
     };
     let typed = text(ev);
+    // Shift stays unconsumed on a Control chord, so Ctrl+Shift+C is not Ctrl+C.
     let consumed = shift_consumed(ev, &typed, base);
     let text = if action == "release" {
         String::new()
+    } else if typed.is_empty()
+        && let Some(c) = control_text(ev, physical, base)
+    {
+        c.to_string()
     } else {
         typed
     };
+    // A lock key types nothing, whatever character its physical key would type alone.
+    let lock = matches!(ev.key, Key::CapsLock | Key::NumLock);
     let unshifted = base
+        .filter(|_| !lock)
         .or_else(|| match &ev.key {
             Key::Command(c) => Some(c.to_ascii_lowercase()),
             Key::Text(t) if t.chars().count() == 1 && !ev.mods.shift => t.chars().next(),
@@ -177,15 +255,38 @@ pub fn payload(
         "consumed_mods": if consumed { "shift" } else { "" },
         "text": text,
         "unshifted_codepoint": unshifted,
-        "composing": matches!(ev.key, Key::Dead(_)),
+        "composing": false,
         "action": action,
     }))
 }
 
-/// Explicit, layout-free pane.send_key: use the regular payload builder for both edges,
+/// Option can compose text only when neither Control nor Command is held.
+pub fn is_option_text(ev: &KeyEvent) -> bool {
+    let m = ev.mods;
+    m.alt && !(m.ctrl || m.cmd || m.logo) && matches!(&ev.key, Key::Text(t) if !t.is_empty())
+}
+
+/// Mark Alt consumed on both edges of a key whose press composed a character.
+/// A release still carries no text.
+pub fn option_composed(payload: &mut Value) {
+    let consumed = payload["consumed_mods"].as_str().unwrap_or_default();
+    payload["consumed_mods"] = json!(if consumed.is_empty() {
+        "alt".to_owned()
+    } else {
+        format!("{consumed}+alt")
+    });
+}
+
+/// Whether a key payload is Caps Lock's or Num Lock's, typed or spelled `[CapsLock]` or
+/// `[NumLock]` for `pane.send_key`. Switching a lock is not typing.
+pub fn is_lock(payload: &Value) -> bool {
+    matches!(payload["key"].as_str(), Some("caps_lock" | "num_lock"))
+}
+
+/// Layout-free key press and release: use the regular payload builder for both edges,
 /// never a US shifted-character table. Physical spellings carry no invented text.
 pub fn synthesize(spelling: &str) -> Option<[Value; 2]> {
-    use rex_linux::keymap::{Chord, Key as K};
+    use rex_rune::keymap::{Chord, Key as K};
     let chord = Chord::parse(spelling).ok()?;
     let mods = Mods {
         ctrl: chord.modifiers.ctrl,

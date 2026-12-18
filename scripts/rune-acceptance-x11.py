@@ -10,7 +10,7 @@ Covers:
       a second) stays within one 60 Hz frame;
   grid: a Nerd glyph / CJK / box-drawing / right-aligned prompt capture for the grid check.
 
-Environment: REX_BIN is the client to test (default target/debug/rex-linux). REX_SERVER must name a
+Environment: REX_BIN is the client to test (default target/debug/rex-rune). REX_SERVER must name a
 disposable Rex server (a unix:// socket you started yourself); nothing here starts, stops or
 autostarts one, and the script refuses to run without it. It creates and destroys only its own Rex
 sessions. Writes captures to REX_CAPTURE_OUT (default in the system temporary directory). The
@@ -20,25 +20,38 @@ if the images will be shared.
 The scripts that import this module share its helpers: `api`, `Desktop` (Xvfb, openbox and a
 `tailscale` that finds no tailnet, so the Add host list never shows or probes a real one) and
 `grid_origin`, the pointer position of a terminal's first cell, which every script that selects
-text or clicks in the grid uses instead of a hard-coded offset. Pin `pane_padding` in the
-private workspace.json (`pin_layout`) so the origin does not move when the default does.
+text or clicks in the grid uses instead of a hard-coded offset. Pin `pane_padding` and
+`pane_header` in the private workspace.json (`pin_layout`) so the origin does not move when a
+default does.
 """
 import json, os, re, shlex, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-BIN = os.environ.get("REX_BIN", str(ROOT / "target/debug/rex-linux"))
+# Callers such as tests/private/session-bus-loss-x11.py load this file by path.
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+from private_xvfb import start_xvfb
+
+ROOT = SCRIPTS.parent
+BIN = os.environ.get("REX_BIN", str(ROOT / "target/debug/rex-rune"))
 OUT = Path(os.environ.get("REX_CAPTURE_OUT", Path(tempfile.gettempdir()) / "rex-rune-acceptance"))
 SHELL = {"block": {"flavor": "com.superlogical.terminal.shell"}}
 
 
 # Layout that pointer scripts depend on, pinned into each private workspace.json instead of
-# inherited from the app's defaults: the toolbar is 52 pt tall and a single pane has no card edge,
-# so the grid starts PANE_PADDING in from the left and PANE_PADDING below the toolbar.
+# inherited from the app's defaults: a single pane has no card edge
+# and (pinned here; by default it has one) no header row, so the grid starts PANE_PADDING in from
+# the left and PANE_PADDING below the toolbar.
 PANE_PADDING = 8
-TOOLBAR_HEIGHT = 52
-# JetBrainsMono at font_size 15: 9 px per column and 20 px per row at scale 1.
-FONT_SIZE = 15
+TOOLBAR_HEIGHT = 40
+# The 1024 pt tab fixtures have a 112 pt identity, no status chips and Close alone.
+# Leave room for the 48 pt drag area and three app buttons after the scrolling rail.
+TAB_Y = TOOLBAR_HEIGHT // 2
+PREVIOUS_TAB_ARROW = 8 + 28 + 6 + 112 + 6 + 15
+NEXT_TAB_ARROW = 1024 - 44 - 13 - 3 * 34 - 6 - 48 - 6 - 15
+# At scale 1, JetBrainsMono at 11.25 pt renders at 15 px and gives 9 x 21 px cells.
+FONT_SIZE = 11.25
 CELL = (9, 21)
 
 
@@ -46,7 +59,8 @@ def pin_layout(config, **settings):
     """Write (or update) a private workspace.json with the layout the pointer scripts assume."""
     config = Path(config)
     data = json.loads(config.read_text()) if config.exists() else {}
-    data.update(pane_padding=PANE_PADDING, font_size=FONT_SIZE, **settings)
+    data.update(pane_padding=PANE_PADDING, font_size=FONT_SIZE, font_size_unit="pt", pane_header="hidden")
+    data.update(settings)
     config.write_text(json.dumps(data))
     return config
 
@@ -79,7 +93,7 @@ results = []
 
 def check(name, ok, detail=""):
     results.append(ok)
-    print(("PASS " if ok else "FAIL ") + name + (f" — {detail}" if detail else ""), flush=True)
+    print(("PASS " if ok else "FAIL ") + name + (f": {detail}" if detail else ""), flush=True)
 
 
 # A btop-like dashboard: panels of box drawing, block-element meters and braille graphs,
@@ -139,30 +153,46 @@ def wait_text(sid, block, needle, timeout=6):
     return terminal_text(sid, block)
 
 
+def stop_owned(process, timeout=10):
+    """End one process this run started: terminate, wait a bounded time, then kill and wait.
+
+    Every process a fixture owns is reaped through here before its files are removed, so no
+    child outlives the workspace it logs into.
+    """
+    if process is None:
+        return
+    if process.poll() is None:
+        process.terminate()
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=timeout)
+
+
 class Desktop:
     def __init__(self, size="1920x1200"):
-        read_fd, write_fd = os.pipe()
-        self.server = subprocess.Popen(["Xvfb", "-displayfd", str(write_fd), "-screen", "0", f"{size}x24", "-nolisten", "tcp"],
-                                       pass_fds=(write_fd,), stderr=subprocess.DEVNULL)
-        os.close(write_fd)
-        with os.fdopen(read_fd) as pipe:
-            self.display = ":" + pipe.readline().strip()
-        self.env = dict(os.environ, DISPLAY=self.display, REX_LINUX_NO_UPDATE_CHECK="1")
-        self.env.pop("WAYLAND_DISPLAY", None)
-        # The Add host list runs `tailscale status`: give the client one that finds no tailnet.
-        cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-        cache.mkdir(parents=True, exist_ok=True)
-        # The stub must be executable even on workstations with a noexec /tmp;
-        # execvp could otherwise skip it and run the real tailscale farther on PATH.
-        self.stub = tempfile.mkdtemp(prefix=f"cwt-rex-x11-{os.getpid()}-", dir=cache)
-        (Path(self.stub) / "OWNER").write_text(f"Private X11 acceptance helper, PID {os.getpid()}\n")
-        stub = Path(self.stub) / "tailscale"
-        stub.write_text("#!/bin/sh\nexit 1\n")
-        stub.chmod(0o755)
-        self.env["PATH"] = f"{self.stub}{os.pathsep}{self.env.get('PATH', '')}"
-        self.wm = subprocess.Popen(["openbox"], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(0.8)
+        # Registered before the first allocation, so a failure partway through this constructor
+        # releases whatever it already started instead of leaking it.
         self.apps = []
+        self.server = None
+        self.wm = None
+        self.stub = None
+        try:
+            self.server, self.display = start_xvfb(f"{size}x24", stderr=subprocess.DEVNULL)
+            self.env = dict(os.environ, DISPLAY=self.display, REX_RUNE_NO_UPDATE_CHECK="1")
+            self.env.pop("WAYLAND_DISPLAY", None)
+            # The Add host list runs `tailscale status`: give the client one that finds no tailnet.
+            self.stub = tempfile.mkdtemp(prefix="rex-no-tailscale-")
+            stub = Path(self.stub) / "tailscale"
+            stub.write_text("#!/bin/sh\nexit 1\n")
+            stub.chmod(0o755)
+            self.env["PATH"] = f"{self.stub}{os.pathsep}{self.env.get('PATH', '')}"
+            self.wm = subprocess.Popen(["openbox"], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.8)
+        except BaseException:
+            self.close()
+            raise
 
     def x(self, *args):
         return subprocess.check_output(["xdotool", *map(str, args)], env=self.env, text=True, timeout=15).strip()
@@ -195,15 +225,15 @@ class Desktop:
         subprocess.run(["import", "-window", window, str(OUT / f"{name}.png")], env=self.env, check=True)
 
     def close(self):
+        # Terminate every child this run owns, then wait for each (bounded, then a kill) before
+        # the caller removes the files they were writing to. The handles stay here afterwards,
+        # already reaped: the scripts that import this helper wait on them again in their own
+        # finally, and a second close is harmless.
         for p in [*self.apps, self.wm, self.server]:
-            if p.poll() is None:
-                p.terminate()
-            try:
-                p.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait(timeout=5)
-        shutil.rmtree(self.stub, ignore_errors=True)
+            stop_owned(p)
+        if self.stub is not None:
+            shutil.rmtree(self.stub, ignore_errors=True)
+            self.stub = None
 
 
 def session(label):
@@ -281,7 +311,8 @@ def run():
         log_path = Path(tmp.name) / "perf.log"
         pattern = r"p50=([\d.]+)ms p95=([\d.]+)ms max=([\d.]+)ms"
         with open(log_path, "w") as log:
-            app2, window2 = desk.launch(sid2, Path(tmp.name) / "perf.json", "1917x1147", {"REX_FRAME_STATS": "1"}, log)
+            app2, window2 = desk.launch(sid2, Path(tmp.name) / "perf.json", "1917x1147",
+                                        {"REX_FRAME_STATS": "1", "RUNE_GPU_LOG": "1"}, log)
             desk.x("windowsize", window2, 1917, 1147)
             time.sleep(1)
             desk.type("btop")
@@ -293,6 +324,7 @@ def run():
             btop = [tuple(map(float, m)) for m in re.findall(pattern, log_path.read_text()[mark:])]
             desk.key("q")
             time.sleep(1)
+            grid = api("com.superlogical.terminal.size", session_id=sid2, block_id=block2)
             tui = Path(tmp.name) / "dashboard.py"
             tui.write_text(TUI)
             desk.type(f"python3 {shlex.quote(str(tui))}")
@@ -303,16 +335,20 @@ def run():
             desk.capture(window2, "perf-tui")
             time.sleep(4)
             stress = [tuple(map(float, m)) for m in re.findall(pattern, log_path.read_text()[mark:])]
+        stats = log_path.read_text()
         if os.environ.get("REX_ACCEPT_LOG"):
-            print(log_path.read_text()[-3000:])
-        build = f"{Path(BIN).parent.name} build, Xvfb/lavapipe"
+            print(stats[-3000:])
+        # Xvfb can present a real GPU or a software renderer. Only name a reported adapter.
+        adapters = re.findall(r"^rune: a surface draws with (.+)$", stats, re.MULTILINE)
+        display = f"Xvfb, {adapters[-1]}" if adapters else "Xvfb"
+        build = f"{Path(BIN).parent.name} build, {display}"
         if btop:
             check(f"btop scrolling at 1917x1147: p95 frame CPU < 8 ms ({build})", max(x[1] for x in btop) < 8,
                   f"p95s {[x[1] for x in btop]}")
         else:
             check("btop frame stats collected", False, "no REX_FRAME_STATS output (is btop installed?)")
         if stress:
-            check(f"stress dashboard (all {1917 // 9}x{1147 // 21} cells recoloured per frame): p95 < 16.7 ms ({build})",
+            check(f"stress dashboard (all {grid['columns']}x{grid['rows']} cells recoloured per frame): p95 < 16.7 ms ({build})",
                   max(x[1] for x in stress) < 16.7, f"p95s {[x[1] for x in stress]}")
         else:
             check("stress frame stats collected", False, "no REX_FRAME_STATS output")

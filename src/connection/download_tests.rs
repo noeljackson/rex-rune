@@ -1413,7 +1413,7 @@ async fn a_failed_data_reference_fails_only_that_transfer() {
     let (wake, _woken) = flume::bounded(1);
     let shared = Shared {
         model: Arc::new(Mutex::new(HostModel::default())),
-        wake,
+        wake: title_wake::HostWake::new(wake),
     };
     let mut downloads = downloads::Downloads::default();
     let id = download::next_id();
@@ -1453,7 +1453,90 @@ fn waiting_for_hosts_waits_for_the_listed_ones_to_end() {
 
 #[tokio::test]
 async fn shutting_a_host_down_deletes_the_partial_files_of_transfers_in_flight() {
-    // What the app does when it exits: drop its hosts, then wait for their threads.
+    // Dropping a host connection sends Shutdown; then wait for its thread.
+    shut_down_during_a_transfer(drop).await;
+}
+
+#[tokio::test]
+async fn the_exits_shutdown_ends_a_host_whose_connection_is_never_dropped() {
+    // A fast exit never drops the workspace: the app's exit hook reaches the host through
+    // `shut_down_hosts` (here only this test's host, so parallel tests keep theirs).
+    let started = Instant::now();
+    shut_down_during_a_transfer(|host| {
+        let address = Arc::as_ptr(&host.model) as usize;
+        shut_down_hosts_where(|other| other == address);
+        // Still alive, as the workspace is at a fast exit.
+        std::mem::forget(host);
+    })
+    .await;
+    // Well inside the app's two-second wait at exit, setup and transfer included.
+    assert!(started.elapsed() < Duration::from_secs(8));
+}
+
+#[test]
+fn shutting_hosts_down_reaches_a_host_that_is_still_connecting() {
+    // Nothing listens there: the host sits in its retry back-off, as one does at a quit.
+    let scratch = tempfile::tempdir().unwrap();
+    let endpoint = format!("unix://{}", scratch.path().join("absent.sock").display());
+    let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+    let address = Arc::as_ptr(&host.model) as usize;
+    let started = Instant::now();
+    shut_down_hosts_where(|other| other == address);
+    assert!(
+        wait_until(Duration::from_secs(2), |hosts| !hosts.contains(&address)),
+        "the host thread ended"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        !host_commands().iter().any(|(other, _)| *other == address),
+        "an ended host is no longer reachable"
+    );
+    drop(host);
+}
+
+#[tokio::test]
+async fn shutdown_ends_the_host_even_when_its_server_goes_at_the_same_moment() {
+    // The connection resets as Shutdown arrives: whichever the worker sees first, closing the
+    // control connection is best effort, and the worker ends without reconnecting.
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    for round in 0..20 {
+        let server = tokio::spawn({
+            let listener = listener.clone();
+            async move { control(&listener, 13).await }
+        });
+        let host = HostConnection::spawn(endpoint.clone(), None, None, None, false, None);
+        let address = Arc::as_ptr(&host.model) as usize;
+        connected(&host).await;
+        let ws = server.await.unwrap();
+        ws.get_ref().set_zero_linger().unwrap();
+        drop(ws);
+        shut_down_hosts_where(|other| other == address);
+        let ended = tokio::time::timeout(Duration::from_secs(2), async {
+            while running_hosts().contains(&address) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(
+            ended.is_ok(),
+            "round {round}: the host thread is still running"
+        );
+        let again = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+        assert!(
+            again.is_err(),
+            "round {round}: the host reconnected after Shutdown"
+        );
+        // As at a fast exit, the connection is never dropped.
+        std::mem::forget(host);
+    }
+}
+
+async fn shut_down_during_a_transfer(end: impl FnOnce(HostConnection)) {
     let f = Fixture::new().await;
     let (id, command) = f.request(f.config());
     let listener = f.listener.clone();
@@ -1492,7 +1575,7 @@ async fn shutting_a_host_down_deletes_the_partial_files_of_transfers_in_flight()
     }
     assert_eq!(f.temp.records().list().len(), 1, "{partial} is recorded");
 
-    drop(host); // sends Shutdown
+    end(host);
     assert!(
         wait_until(Duration::from_secs(8), |hosts| !hosts.contains(&address)),
         "the host thread ended"

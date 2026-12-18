@@ -1,0 +1,11 @@
+#!/bin/sh
+# Stand-in program for tests, never written while tests run. It runs the body
+# beside it with sh, so the file that is executed is this static script and not
+# a per-test body. A sibling test forking while a body is written cannot leave
+# a write descriptor on the executed inode, so exec cannot fail with ETXTBSY.
+case $0 in
+  */*) dir=${0%/*}; [ -n "$dir" ] || dir=/ ;;
+  *) dir=. ;;
+esac
+cd "$dir" || exit 1
+exec /bin/sh "./${0##*/}.body" "$@"

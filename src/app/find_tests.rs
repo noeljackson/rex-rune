@@ -1,9 +1,9 @@
 //! The find bar: its count and buttons, Find next and Find previous with the bar closed, and
 //! the corner it takes so that the selected match stays in view.
-use super::pane_verb_tests::{Camera, rect};
+use super::pane_verb_tests::{Camera, app_fonts, rect};
 use super::*;
 use crate::app::{actions, find, term};
-use rex_linux::{
+use rex_rune::{
     connection::{Command, Connection, Model, TerminalSender},
     terminal::{Renderer, search::Controller},
 };
@@ -150,7 +150,7 @@ fn help(rt: &Runtime<Workspace>, key: &str) -> String {
 /// One pane, `block:a`, showing `output` in a terminal as wide as the pane.
 fn single(output: impl Fn(usize) -> Vec<u8>) -> (Runtime<Workspace>, Searched) {
     let (mut ws, _host) = tabbed_workspace("single");
-    let cols = columns(&ws);
+    let cols = headless_columns(&ws);
     let pane = Searched::new(&mut ws, "block:a", (cols as u16, 24), &output(cols));
     let mut rt = runtime(ws);
     settle(&mut rt);
@@ -159,8 +159,14 @@ fn single(output: impl Fn(usize) -> Vec<u8>) -> (Runtime<Workspace>, Searched) {
 
 /// The columns a single pane has in a 1024 pt window with the sidebar closed.
 fn columns(ws: &Workspace) -> usize {
-    let cell = term::metrics(ws.settings.font_size).cell;
+    let cell = ws.metrics().cell;
     ((1024. - 2. * ws.settings.pane_padding) / cell.0).floor() as usize
+}
+
+fn headless_columns(ws: &Workspace) -> usize {
+    let _fonts =
+        rune::text::with_fonts(rune_theme_opencode::FONTS, crate::app::fonts::TEST_FAMILIES);
+    columns(ws)
 }
 
 fn two_alphas(_: usize) -> Vec<u8> {
@@ -169,12 +175,12 @@ fn two_alphas(_: usize) -> Vec<u8> {
 
 #[test]
 fn the_bar_counts_matches_and_its_buttons_step_and_close() {
-    use crate::app::theme::{danger, muted, rgb};
+    use crate::app::theme::{chip_ink, danger, muted, rgb};
     let (mut rt, mut pane) = single(two_alphas);
     ctrl_shift(&mut rt, 'f');
     assert!(field_focused(&rt));
 
-    // Field, Find next, Find previous, Close: three 24 pt buttons inside the bar, in order.
+    // Field, Find next, Find previous, Close: three 28 pt buttons inside the bar, in order.
     let bar = rect(&rt, "search:block:a");
     assert_eq!((bar[2], bar[3]), (find::WIDTH, find::HEIGHT));
     let mut left = rect(&rt, "search-field:block:a")[0];
@@ -187,7 +193,7 @@ fn the_bar_counts_matches_and_its_buttons_step_and_close() {
         assert_eq!(button.role, "button");
         assert_eq!(button.label.as_deref(), Some(label));
         let [x, y, w, h] = button.rect;
-        assert_eq!((w, h), (24., 24.), "{key}: a 24 pt target");
+        assert_eq!((w, h), (28., 28.), "{key}: a 28 pt target");
         assert!(x > left, "{key} follows what is before it");
         assert!(
             y >= bar[1] && y + h <= bar[1] + bar[3] && x + w <= bar[0] + bar[2],
@@ -233,7 +239,10 @@ fn the_bar_counts_matches_and_its_buttons_step_and_close() {
     // No matches: said in DANGER, the arrows wait, and Close is still there.
     type_text(&mut rt, "x");
     assert_eq!(pane.work(&mut rt), ["search alphax"]);
-    assert_eq!(count(&rt), Some(("No matches".into(), rgb(danger()))));
+    assert_eq!(
+        count(&rt),
+        Some(("No matches".into(), rgb(chip_ink(danger()))))
+    );
     assert_eq!(help(&rt, "find-next:block:a"), "Find next · no matches");
     click(&mut rt, "find-next:block:a");
     click(&mut rt, "find-previous:block:a");
@@ -337,7 +346,7 @@ fn the_find_actions_are_bindable_local_only_and_in_commands() {
     );
     // Neither takes a key from terminal programs by default.
     assert!(
-        rex_linux::keymap::defaults()
+        rex_rune::keymap::defaults()
             .bindings
             .iter()
             .all(|b| b.action != find::NEXT && b.action != find::PREVIOUS)
@@ -369,7 +378,7 @@ fn the_find_actions_are_bindable_local_only_and_in_commands() {
     // step from the terminal and from the field alike.
     rt.update(|s, _| {
         s.settings.shortcut_file.overrides =
-            rex_linux::keymap::Overrides::parse(&serde_json::json!([
+            rex_rune::keymap::Overrides::parse(&serde_json::json!([
                 {"keys": "f3", "action": find::NEXT},
                 {"keys": "shift+f3", "action": find::PREVIOUS}
             ]));
@@ -432,7 +441,7 @@ fn prompt_column(rt: &Runtime<Workspace>) -> usize {
 /// The selected match's rect in the window: `row` of the pane, `cols` wide from `col`.
 fn cells(rt: &Runtime<Workspace>, row: usize, col: usize, cols: usize) -> [f32; 4] {
     let grid = rect(rt, "grid:block:a");
-    let (cw, ch) = term::metrics(rt.state.settings.font_size).cell;
+    let (cw, ch) = rt.state.metrics().cell;
     [
         grid[0] + col as f32 * cw,
         grid[1] + row as f32 * ch,
@@ -455,7 +464,7 @@ fn bar_on_rows(rt: &Runtime<Workspace>, block: &str) -> ([f32; 4], [f32; 4]) {
         rect(rt, &format!("grid:{block}")),
     );
     let apron = rect(rt, &format!("find-apron:{block}:{corner:?}"));
-    let ch = term::metrics(rt.state.settings.font_size).cell.1;
+    let ch = rt.state.metrics().cell.1;
     let whole = |y: f32| {
         let rows = (y - grid[1]) / ch;
         (rows - rows.round()).abs() < 0.01
@@ -474,6 +483,41 @@ fn bar_on_rows(rt: &Runtime<Workspace>, block: &str) -> ([f32; 4], [f32; 4]) {
         "{bar:?} is inside {apron:?}"
     );
     (bar, apron)
+}
+
+#[test]
+fn typography_repositions_find_on_adjusted_cells_without_an_unowned_resize_reply() {
+    let (mut rt, mut pane) = single(two_alphas);
+    ctrl_shift(&mut rt, 'f');
+    type_text(&mut rt, "alpha");
+    pane.work(&mut rt);
+    assert!(!pane.model.lock().unwrap().owner);
+    rt.update(|s, _| {
+        s.edit_typography(|font| {
+            font.line_height = 20;
+            font.spacing_unit = rex_rune::settings::typography::SpacingUnit::Percent;
+            font.spacing = 20;
+        })
+    });
+    settle(&mut rt);
+    assert!(pane.sent.try_iter().all(|c| !matches!(
+        c,
+        HostCommand::Terminal {
+            command: Command::Resize(..),
+            ..
+        }
+    )));
+    bar_on_rows(&rt, "block:a");
+    let selected = rt.state.terminals[&pane.key]
+        .frame
+        .as_ref()
+        .unwrap()
+        .search
+        .as_ref()
+        .unwrap()
+        .selected;
+    assert!(selected.is_some(), "existing search is preserved");
+    std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
 #[test]
@@ -605,7 +649,7 @@ fn a_split_panes_bar_is_under_its_header_and_inside_its_card() {
     let (mut ws, _host) = tabbed_workspace("split");
     let mut left = Searched::new(&mut ws, "block:b", (40, 10), b"alpha left\r\n$ ");
     let _right = Searched::new(&mut ws, "block:c", (40, 10), b"alpha right\r\n$ ");
-    let mut rt = runtime(ws);
+    let mut rt = runtime_at(ws, (1025.5, 700.));
     settle(&mut rt);
     ctrl_shift(&mut rt, 'f');
     type_text(&mut rt, "alpha");
@@ -623,8 +667,11 @@ fn a_split_panes_bar_is_under_its_header_and_inside_its_card() {
     assert!(bar[1] >= header[1] + header[3], "below the header row");
     let (_, apron) = bar_on_rows(&rt, "block:b");
     assert!((apron[1] - grid[1]).abs() < 0.01, "on the first rows");
-    assert!(apron[0] + apron[2] <= grid[0] + grid[2] + 0.01);
-    assert!((bar[0] + bar[2] - (grid[0] + grid[2] - find::INSET)).abs() < 0.01);
+    assert!(
+        (apron[0] + apron[2] - (grid[0] + grid[2])).abs() < 0.05,
+        "{apron:?} meets the grid's edge {grid:?}"
+    );
+    assert!((bar[0] + bar[2] - (grid[0] + grid[2] - find::INSET)).abs() < 0.05);
     assert_eq!(bar[2], find::WIDTH.min(grid[2] - 2. * find::INSET));
     // The match is at the left of the first row, clear of the bar.
     assert_eq!(
@@ -662,22 +709,9 @@ fn a_reconnecting_panes_bar_sits_under_the_floating_strip() {
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
-/// The app's own fonts, for the camera: the terminal's text is then on the grid as in the
-/// app, where a headless runtime sets it in Inter. Loading them changes the cell size for the
-/// whole process, so take the pictures in a run of this test alone.
-fn app_fonts() -> rune::text::TextSystem {
-    let fonts = crate::app::fonts::load("IBM Plex Mono", &[]);
-    rune::text::TextSystem::new(fonts.files, fonts.families)
-}
-
 /// A window at 2×, in the app's fonts while the camera is on.
 fn studio(ws: Workspace, camera: bool) -> Runtime<Workspace> {
-    let (size, env) = ((1024., 700.), Env::new(true, 2.));
-    let mut rt = if camera {
-        Runtime::with_text(ws, view, size, env, app_fonts())
-    } else {
-        Runtime::new(ws, view, size, env)
-    };
+    let mut rt = super::pane_verb_tests::studio(ws, (1024., 700.), Env::new(true, 2.), camera);
     rt.on_key = Some(crate::app::input::on_key);
     settle(&mut rt);
     rt
@@ -699,7 +733,11 @@ fn the_find_bar_draws_its_states() {
         }
     };
     let (mut ws, _host) = tabbed_workspace("single");
-    let cols = columns(&ws);
+    let cols = if on {
+        columns(&ws)
+    } else {
+        headless_columns(&ws)
+    };
     let mut output = right_prompt(cols);
     output.extend_from_slice(
         b"ls -la ~/shuv\r\ntotal 24\r\ndrwxr-xr-x  shuv  staff  notes\r\n-rw-r--r--  shuv  staff  \x1b[34mshuv.toml\x1b[0m\r\n$ ",
@@ -737,4 +775,109 @@ fn the_find_bar_draws_its_states() {
     left.work(&mut rt);
     snap(&mut rt, "find-split");
     std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn notices_follow_the_chosen_edge_and_move_only_for_occupied_corners() {
+    use rex_rune::settings::{NoticePosition, PaneHeader, interface::ToolbarBehavior};
+    for size in [(640., 480.), (1280., 800.)] {
+        let (mut ws, _host) = tabbed_workspace("single");
+        let _pane = Searched::new(&mut ws, "block:a", (80, 24), b"terminal");
+        ws.settings.pane_header = PaneHeader::Always;
+        ws.inform("Copied");
+        let mut rt = runtime_at(ws, size);
+        for toolbar in [ToolbarBehavior::Always, ToolbarBehavior::Hidden] {
+            rt.update(|s, _| s.settings.interface.toolbar = toolbar);
+            settle(&mut rt);
+            let header = rect(&rt, "pane-header:block:a");
+            let home = rect(&rt, "toast-1");
+            assert_eq!(home[1], header[1] + header[3] + 6.);
+            assert_eq!(home[2], 220.);
+            assert_eq!(home[0] + home[2], size.0 - 16.);
+            ctrl_shift(&mut rt, 'f');
+            settle(&mut rt);
+            let find = rect(&rt, "search:block:a");
+            assert!((rect(&rt, "toast-1")[1] - find[1] - find[3] - 6.).abs() < 1.);
+            rt.update(|s, _| s.settings.notice_position = NoticePosition::BottomRight);
+            settle(&mut rt);
+            let bottom = rect(&rt, "toast-1");
+            assert_eq!(bottom[1] + bottom[3], size.1 - 16.);
+            rt.update(|s, _| {
+                s.active_terminal_mut().unwrap().find.corner = find::Corner::BottomRight
+            });
+            settle(&mut rt);
+            let bottom = rect(&rt, "toast-1");
+            assert!((bottom[1] + bottom[3] + 6. - rect(&rt, "search:block:a")[1]).abs() < 1.);
+            rt.update(|s, _| s.settings.notice_position = NoticePosition::TopRight);
+            settle(&mut rt);
+            assert_eq!(rect(&rt, "toast-1"), home);
+            click(&mut rt, "find-close:block:a");
+            settle(&mut rt);
+        }
+    }
+}
+
+#[test]
+fn notices_clear_displaced_retry_before_and_after_opening_find() {
+    use rex_rune::connection::activity::{BlockedKind, ProgramState};
+    let (mut ws, _host) = tabbed_workspace("split");
+    let window = &mut ws.hosts[0].model.views.get_mut("s").unwrap().windows[1];
+    window.focused_block_id = Some("block:c".into());
+    let layout = window.layers[0].layout.as_mut().unwrap();
+    layout.split.as_mut().unwrap().ratio = 0.56;
+    let mut status = record(ProgramState::Blocked, true);
+    status.kind = Some(BlockedKind::Permission);
+    set_activity(&mut ws, "block:c", &[("", status)]);
+    let pane = Searched::new(&mut ws, "block:c", (30, 20), b"terminal");
+    pane.model.lock().unwrap().connected = false;
+    ws.terminals.get_mut(&pane.key).unwrap().refresh();
+    ws.inform("Copied");
+    let mut rt = runtime_at(ws, (640., 480.));
+    settle(&mut rt);
+    let header = rect(&rt, "pane-header:block:c");
+    let retry = rect(&rt, "strip-action:block:c");
+    assert!(retry[1] >= header[1] + header[3]);
+    assert!(rect(&rt, "toast-1")[1] >= retry[1] + retry[3] + 5.5);
+    rt.update(|s, _| s.open_search());
+    settle(&mut rt);
+    let find = rect(&rt, "search:block:c");
+    assert!(find[1] >= retry[1] + retry[3]);
+    assert!(rect(&rt, "toast-1")[1] >= find[1] + find[3] + 5.5);
+}
+
+#[test]
+fn a_long_unbroken_notice_scrolls_below_find() {
+    let (mut ws, _host) = tabbed_workspace("single");
+    let _pane = Searched::new(&mut ws, "block:a", (80, 24), b"terminal");
+    ws.settings.pane_header = rex_rune::settings::PaneHeader::Always;
+    ws.warn("W".repeat(1024));
+    let mut rt = runtime_at(ws, (640., 480.));
+    ctrl_shift(&mut rt, 'f');
+    settle(&mut rt);
+    let find = rect(&rt, "search:block:a");
+    let card = rect(&rt, "toast-1");
+    let region = rect(&rt, "toasts");
+    assert!(card[1] >= find[1] + find[3] + 5.5, "{card:?} {find:?}");
+    assert!(card[3] > region[3], "{card:?} {region:?}");
+    assert!(region[1] + region[3] <= 464.5, "{region:?}");
+}
+
+#[test]
+fn information_warning_and_error_use_distinct_symbols_and_keep_their_lifetimes() {
+    let mut ws = workspace();
+    ws.inform("Copied");
+    ws.warn("Tab unavailable");
+    ws.notify("Could not save preferences");
+    let mut rt = runtime_at(ws, (640., 480.));
+    settle(&mut rt);
+    for (key, sticky, i) in [
+        ("rex-check", false, 0),
+        ("rex-alert", false, 1),
+        ("rex-error", true, 2),
+    ] {
+        let icon = element(&rt, key);
+        assert_eq!(&icon.rect[2..], &[14., 14.]);
+        assert_eq!(icon.fill.a, 0.);
+        assert_eq!(rt.state.notices[i].sticky, sticky);
+    }
 }

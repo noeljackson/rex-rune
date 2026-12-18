@@ -1,7 +1,8 @@
-//! Box-drawing (U+2500–U+257F) and block element (U+2580–U+259F) characters, drawn as
-//! shapes in whole device pixels, as Ghostty's sprites are, rather than from the font. Font
-//! glyphs rarely fill a cell exactly, so their lines and blocks leave seams, gaps or overlaps
-//! between neighbouring cells; these meet their neighbours' edges whatever the font.
+//! Box-drawing (U+2500–U+257F), block element (U+2580–U+259F) and Powerline
+//! (U+E0B0–U+E0BF) characters, drawn as shapes in whole device pixels, as Ghostty's sprites
+//! are, rather than from the font. Font glyphs rarely fill a cell exactly, so their lines,
+//! blocks and Powerline separators leave seams, gaps, vertical steps or overlaps between
+//! neighbouring cells; these meet their neighbours' edges whatever the font or line height.
 use rune::{Color, El, LineCap, Path, Shape, canvas, el};
 
 /// How heavy a box-drawing line from a cell's edge to its centre is.
@@ -58,12 +59,30 @@ pub enum Sprite {
     },
     /// A block element.
     Block(char),
+    /// A Powerline separator (U+E0B0–U+E0BE; diagonal dividers reuse `Diagonal`).
+    Powerline(char),
 }
 
 impl Sprite {
     pub fn of(glyph: char) -> Option<Self> {
         if ('\u{2580}'..='\u{259f}').contains(&glyph) {
             return Some(Self::Block(glyph));
+        }
+        match glyph {
+            '\u{e0b9}' | '\u{e0bf}' => {
+                return Some(Self::Diagonal {
+                    rising: false,
+                    falling: true,
+                });
+            }
+            '\u{e0bb}' | '\u{e0bd}' => {
+                return Some(Self::Diagonal {
+                    rising: true,
+                    falling: false,
+                });
+            }
+            '\u{e0b0}'..='\u{e0be}' => return Some(Self::Powerline(glyph)),
+            _ => {}
         }
         let index = (glyph as u32).checked_sub(0x2500).filter(|&i| i < 0x80)? as usize;
         let dashes = |vertical, heavy, count, gap| Self::Dashes {
@@ -141,6 +160,7 @@ impl Sprite {
             Self::Arc { dx, dy } => cell.arc(row, dx, dy),
             Self::Diagonal { rising, falling } => cell.diagonal(row, rising, falling),
             Self::Block(glyph) => cell.block(row, glyph),
+            Self::Powerline(glyph) => cell.powerline(row, glyph),
         }
     }
 }
@@ -497,5 +517,86 @@ impl SpriteCell {
                 .fold(row, |row, (_, edges)| self.fill(row, edges, self.color))
             }
         }
+    }
+
+    /// Ghostty's Powerline separators (U+E0B0–U+E0BE, with diagonal dividers routed to
+    /// `diagonal`): solid triangles, thin chevrons and rounded half-pills stretched via
+    /// `view_box` to the cell's exact snapped pixel edges so adjacent backgrounds align
+    /// flush at any font, line height or display scale.
+    fn powerline(&self, row: El, glyph: char) -> El {
+        // Quarter-circle cubic Bézier handle factor: 4/3 * (sqrt(2) - 1).
+        const ARC_K: f32 = 0.552_284_8;
+        let (w, h, px, light) = (self.w, self.h, self.px, self.light);
+        // A cell given no room has nothing to draw, and `view_box` cannot scale it.
+        if w <= 0. || h <= 0. {
+            return row;
+        }
+        let stroke = light / px;
+        let half = light / 2.;
+        let mirror = |p: [f32; 2], left: bool| if left { [w - p[0], p[1]] } else { p };
+        let half_pill = |top: f32, bot: f32, r: f32, left: bool| {
+            let k = r * ARC_K;
+            let mut path = Path::new().move_to(mirror([0., top], left)).cubic_to(
+                mirror([k, top], left),
+                mirror([r, top + r - k], left),
+                mirror([r, top + r], left),
+            );
+            if bot - top - 2. * r > 1e-3 {
+                path = path.line_to(mirror([r, bot - r], left));
+            }
+            path.cubic_to(
+                mirror([r, bot - r + k], left),
+                mirror([k, bot], left),
+                mirror([0., bot], left),
+            )
+        };
+
+        let (shape, clip) = match glyph {
+            '\u{e0b0}' | '\u{e0b2}' | '\u{e0b8}' | '\u{e0ba}' | '\u{e0bc}' | '\u{e0be}' => {
+                let tri = match glyph {
+                    '\u{e0b0}' => [[0., 0.], [w, h / 2.], [0., h]],
+                    '\u{e0b2}' => [[w, 0.], [0., h / 2.], [w, h]],
+                    '\u{e0b8}' => [[0., 0.], [w, h], [0., h]],
+                    '\u{e0ba}' => [[w, 0.], [w, h], [0., h]],
+                    '\u{e0bc}' => [[0., 0.], [w, 0.], [0., h]],
+                    _ => [[0., 0.], [w, 0.], [w, h]],
+                };
+                (Shape::new().fill(tri, self.color), false)
+            }
+            '\u{e0b1}' | '\u{e0b3}' => {
+                let left = glyph == '\u{e0b3}';
+                let pts = [
+                    mirror([0., 0.], left),
+                    mirror([(w - half).max(0.), h / 2.], left),
+                    mirror([0., h], left),
+                ];
+                (
+                    Shape::new().stroke_with(pts, false, stroke, LineCap::Round, self.color),
+                    true,
+                )
+            }
+            '\u{e0b4}' | '\u{e0b6}' => {
+                let path = half_pill(0., h, w.min(h / 2.), glyph == '\u{e0b6}').close();
+                (Shape::new().fill_path(&path, self.color), false)
+            }
+            '\u{e0b5}' | '\u{e0b7}' => {
+                let top = half.min(h / 2.);
+                let bot = h - top;
+                let r = (w - half).min((bot - top) / 2.).max(0.);
+                let path = half_pill(top, bot, r, glyph == '\u{e0b7}');
+                (
+                    Shape::new().stroke_path(&path, stroke, LineCap::Butt, self.color),
+                    true,
+                )
+            }
+            _ => return row,
+        };
+        let mut el = canvas(shape.view_box(w, h))
+            .absolute(self.x, 0.)
+            .size(w / px, h / px);
+        if clip {
+            el = el.clip_rounded(0.);
+        }
+        row.child(el)
     }
 }

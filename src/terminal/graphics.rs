@@ -82,8 +82,8 @@ impl Images {
         }
         let screen = terminal.active_screen()? as i32;
         let storage = terminal.kitty_graphics()?;
-        let mut next = HashMap::new();
-        let mut result = Vec::new();
+        let mut next = HashMap::with_capacity(placements.len());
+        let mut result = Vec::with_capacity(placements.len());
         for placement in placements {
             if placement.size.contains(&0) || placement.source[2..].contains(&0) {
                 continue;

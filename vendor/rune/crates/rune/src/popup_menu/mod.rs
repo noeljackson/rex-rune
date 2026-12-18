@@ -14,34 +14,61 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+#[cfg(test)]
+use serde_json::json;
+#[cfg(not(target_arch = "wasm32"))]
 use winit::window::Window;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::runtime::Waker;
-use crate::{PointerPress, Runtime, Shortcut, Tx};
+#[cfg(test)]
+use crate::{Runtime, Shortcut};
+use crate::{PointerPress, Tx};
+
+mod field;
+mod menu;
+mod request;
+mod selection;
+mod style;
+pub use field::{FieldMenuContext, FieldMenuRequest};
+pub use menu::{PopupEntry, PopupItem, PopupMenu};
+pub use request::PopupMenuRequest;
+pub use selection::SelectionMenuContext;
+pub use style::PopupMenuStyle;
 
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 use macos as host;
+#[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
+pub(crate) fn will_suppress_left_mouse_down(event: &objc2_app_kit::NSEvent) -> bool {
+    POPUP_MENU_HOOK
+        .get()
+        .is_some_and(|h| (h.will_suppress_left_mouse_down)(event))
+}
 #[cfg(target_os = "windows")]
 mod win32;
 #[cfg(target_os = "windows")]
 use win32 as host;
 #[cfg(target_os = "windows")]
-pub(crate) use win32::{layout, turns};
+pub(crate) use win32::{Turns, enter_menu_loop, layout, turns};
 
 /// Platforms without native menus: nothing opens, so every request answers `None` at once.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod host {
+    #[cfg(not(target_arch = "wasm32"))]
     use super::{Arc, Rc, Session, Show, Waker, Window};
     pub(super) const SUPPORTED: bool = false;
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) type Tracking = ();
-    pub(super) fn show(_: &Arc<Window>, _: Show, _: Rc<Session>, _: Option<Waker>) -> bool { false }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn show(_: &Arc<Window>, _: Show, _: bool, _: Rc<Session>, _: Option<Waker>) -> bool { false }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn stop(_: Tracking) {}
-    pub(super) fn scheme(_: bool) {}
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn start(_: Waker) {}
 }
 
@@ -50,136 +77,53 @@ mod host {
 /// instead.
 pub fn popup_menu_supported() -> bool { host::SUPPORTED }
 
-/// The event loop starts. `turn` runs its idle turn (due timers, overlays), for a platform whose
-/// menus hold the event loop in a modal loop of their own while they track.
-pub(crate) fn start(turn: Waker) { host::start(turn); }
-
-/// One choice in a [`PopupMenu`]: enabled and unchecked unless set.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PopupItem {
-    pub(crate) id: String,
-    pub(crate) title: String,
-    pub(crate) enabled: bool,
-    pub(crate) checked: bool,
-    pub(crate) key_equivalent: Option<Shortcut>,
-    pub(crate) symbol: Option<String>,
+#[cfg(not(target_arch = "wasm32"))]
+struct PopupMenuHooks {
+    show: fn(&Arc<Window>, Show, bool, Rc<Session>, Option<Waker>) -> bool,
+    stop: fn(host::Tracking),
+    #[cfg(target_os = "macos")]
+    will_suppress_left_mouse_down: fn(&objc2_app_kit::NSEvent) -> bool,
 }
 
-impl PopupItem {
-    pub fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
-        Self { id: id.into(), title: title.into(), enabled: true, checked: false, key_equivalent: None, symbol: None }
-    }
-    pub fn enabled(mut self, enabled: bool) -> Self { self.enabled = enabled; self }
-    /// A checkmark beside the title, as a picker shows its current value.
-    pub fn checked(mut self, checked: bool) -> Self { self.checked = checked; self }
-    /// The shortcut shown beside the title. It is a hint: the menu doesn't register it.
-    pub fn key_equivalent(mut self, shortcut: Shortcut) -> Self { self.key_equivalent = Some(shortcut); self }
-    /// An SF Symbol shown before the title on macOS 11 and later, e.g. `"moon"`. Windows shows
-    /// no symbol.
-    pub fn symbol(mut self, name: impl Into<String>) -> Self { self.symbol = Some(name.into()); self }
+#[cfg(not(target_arch = "wasm32"))]
+static POPUP_MENU_HOOK: crate::runtime::hooks::HookSlot<PopupMenuHooks> =
+    crate::runtime::hooks::HookSlot::new();
 
-    pub fn id(&self) -> &str { &self.id }
-    pub fn title(&self) -> &str { &self.title }
-    pub fn is_enabled(&self) -> bool { self.enabled }
-    pub fn is_checked(&self) -> bool { self.checked }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Entry {
-    Item(PopupItem),
-    Separator,
-    /// A titled submenu, and whether it opens.
-    Submenu(String, PopupMenu, bool),
-}
-
-/// The items of a native pop-up or context menu. Ids must be unique across the menu and its
-/// submenus.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PopupMenu {
-    pub(crate) entries: Vec<Entry>,
-    pub(crate) selected: Option<String>,
-}
-
-impl PopupMenu {
-    pub fn new() -> Self { Self::default() }
-
-    /// A picker's menu: one item per `(id, title)`, with `selected` checked and placed over the
-    /// anchor, as a SwiftUI menu-style `Picker` opens.
-    pub fn picker<I, T>(options: impl IntoIterator<Item = (I, T)>, selected: &str) -> Self
-    where I: Into<String>, T: Into<String> {
-        let items = options.into_iter().map(|(id, title)| {
-            let id = id.into();
-            let checked = id == selected;
-            PopupItem::new(id, title).checked(checked)
-        });
-        Self::new().items(items).selected(selected)
-    }
-
-    pub fn item(mut self, item: PopupItem) -> Self { self.entries.push(Entry::Item(item)); self }
-    pub fn items(mut self, items: impl IntoIterator<Item = PopupItem>) -> Self {
-        self.entries.extend(items.into_iter().map(Entry::Item));
-        self
-    }
-    pub fn separator(mut self) -> Self { self.entries.push(Entry::Separator); self }
-    pub fn submenu(mut self, title: impl Into<String>, menu: PopupMenu) -> Self {
-        self.entries.push(Entry::Submenu(title.into(), menu, true));
-        self
-    }
-    /// A submenu shown greyed out and closed unless nabled.
-    pub fn submenu_enabled(mut self, title: impl Into<String>, menu: PopupMenu, enabled: bool) -> Self {
-        self.entries.push(Entry::Submenu(title.into(), menu, enabled));
-        self
-    }
-    /// The top-level item that opens over an element anchor, like a pop-up button's current
-    /// value. Without one, a menu anchored to an element drops down below it. Over a point
-    /// anchor, this item opens under the point instead of the menu's top-left corner.
-    pub fn selected(mut self, id: impl Into<String>) -> Self { self.selected = Some(id.into()); self }
-
-    /// The item with this id, in this menu or a submenu.
-    pub fn find(&self, id: &str) -> Option<&PopupItem> {
-        self.entries.iter().find_map(|entry| match entry {
-            Entry::Item(item) if item.id == id => Some(item),
-            Entry::Submenu(_, menu, _) => menu.find(id),
-            _ => None,
-        })
-    }
-
-    /// The selected id when it names a top-level item, the only kind AppKit can position.
-    pub(crate) fn positioned(&self) -> Option<&str> {
-        let selected = self.selected.as_deref()?;
-        self.entries.iter().any(|e| matches!(e, Entry::Item(item) if item.id == selected)).then_some(selected)
-    }
-
-    fn validate(&self, ids: &mut std::collections::HashSet<String>) -> Result<(), String> {
-        for entry in &self.entries {
-            match entry {
-                Entry::Item(item) => {
-                    if item.id.is_empty() { return Err("an item has an empty id".into()); }
-                    if !ids.insert(item.id.clone()) { return Err(format!("duplicate item id {:?}", item.id)); }
-                }
-                Entry::Submenu(_, menu, _) => menu.validate(ids)?,
-                Entry::Separator => {}
-            }
+/// Registers the native pop-up menu host hooks on first `PopupMenu` or `Tx::popup_menu*` use.
+#[inline]
+pub(crate) fn register_popup_menu() {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if POPUP_MENU_HOOK.get().is_some() {
+            return;
         }
-        Ok(())
+        register_popup_menu_cold();
     }
+}
 
-    pub(crate) fn to_json(&self) -> Value {
-        let entries: Vec<Value> = self.entries.iter().map(|entry| match entry {
-            Entry::Item(item) => {
-                let mut v = json!({ "id": item.id, "title": item.title, "enabled": item.enabled, "checked": item.checked });
-                if let Some(shortcut) = &item.key_equivalent { v["keyEquivalent"] = shortcut.to_string().into(); }
-                if let Some(symbol) = &item.symbol { v["symbol"] = symbol.clone().into(); }
-                v
-            }
-            Entry::Separator => json!({ "separator": true }),
-            Entry::Submenu(title, menu, true) => json!({ "submenu": title, "menu": menu.to_json() }),
-            Entry::Submenu(title, menu, false) => json!({ "submenu": title, "enabled": false, "menu": menu.to_json() }),
-        }).collect();
-        let mut v = json!({ "items": entries });
-        if let Some(selected) = &self.selected { v["selected"] = selected.clone().into(); }
-        v
-    }
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn register_popup_menu_cold() {
+    POPUP_MENU_HOOK.register(PopupMenuHooks {
+        show: host::show,
+        stop: host::stop,
+        #[cfg(target_os = "macos")]
+        will_suppress_left_mouse_down: macos::will_suppress_left_mouse_down,
+    });
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn popup_menu_hook_registered() -> bool {
+    POPUP_MENU_HOOK.get().is_some()
+}
+
+/// The event loop starts. `turn` runs its idle turn (due timers, overlays), for a platform whose
+/// menus hold the event loop in a modal loop of their own while they track (including Win32
+/// system titlebar menus and native menu bars).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn start(turn: Waker) {
+    host::start(turn);
 }
 
 /// Where a menu opens: over an element (by key, or a key path like `row-3/more`), or at a
@@ -196,7 +140,7 @@ impl From<&String> for PopupAnchor { fn from(key: &String) -> Self { Self::Key(k
 impl From<PointerPress> for PopupAnchor { fn from(p: PointerPress) -> Self { Self::Point(p.x, p.y) } }
 impl From<(f32, f32)> for PopupAnchor { fn from((x, y): (f32, f32)) -> Self { Self::Point(x, y) } }
 
-/// Why [`Runtime::resolve_popup`] could not answer a menu.
+/// Why [`crate::Runtime::resolve_popup`] could not answer a menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PopupMenuError {
     NotOpen,
@@ -223,6 +167,9 @@ pub(crate) struct Request {
     pub on_pick: PickFn,
     /// A text field's own menu, whose picks the runtime acts on.
     pub field: Option<Box<crate::runtime::field_menu::FieldMenu>>,
+    /// True for text-selection menus (a field's menu or selectable text's Copy menu) that a host
+    /// with `host.text_menus` takes through `take_text_menu`.
+    pub text_menu: bool,
 }
 
 impl Request {
@@ -250,13 +197,17 @@ impl Tx {
     /// dismissed or this platform has no native menu ([`popup_menu_supported`]). Exactly one
     /// call per request. A menu asked for while another is open opens after it closes.
     ///
-    /// ```ignore
-    /// .on_press_tx(|_: &mut Settings, tx: &mut Tx| {
+    /// ```
+    /// # use rune::{PopupMenu, Tx, el};
+    /// # struct Settings { theme: String }
+    /// # let _ = el()
+    /// .on_press(|_: &mut Settings, tx: &mut Tx| {
     ///     let menu = PopupMenu::picker([("system", "System"), ("light", "Light"), ("dark", "Dark")], "system");
     ///     tx.popup_menu(menu, "theme-button", |s: &mut Settings, picked, _| {
     ///         if let Some(id) = picked { s.theme = id.into(); }
     ///     });
     /// })
+    /// # ;
     /// ```
     pub fn popup_menu<S: 'static>(
         &mut self,
@@ -264,12 +215,54 @@ impl Tx {
         anchor: impl Into<PopupAnchor>,
         on_pick: impl FnOnce(&mut S, Option<&str>, &mut Tx) + 'static,
     ) {
+        register_popup_menu();
         let on_pick: PickFn = Box::new(move |s, picked, tx| {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() { on_pick(s, picked, tx); }
         });
-        let request = Request { menu, anchor: anchor.into(), on_pick, field: None };
-        self.popups.push(Call(Rc::new(RefCell::new(Some(request)))));
+        let request = Request { menu, anchor: anchor.into(), on_pick, field: None, text_menu: false };
+        self.cold_mut().popups.push(Call(Rc::new(RefCell::new(Some(request)))));
+    }
+
+    /// [`Self::popup_menu`] delivering the active state via [`StateAccess`](crate::StateAccess)
+    /// so non-generic handlers can open native pop-up menus without naming `S`.
+    ///
+    /// Preserves the exact take-once request cell semantics of [`Self::popup_menu`]: `on_pick`
+    /// runs at most once per request, receiving `Some(id)` on pick or `None` on dismissal or when
+    /// the menu cannot open. Call [`StateAccess::cast`](crate::StateAccess::cast) inside
+    /// `on_pick` to skip cleanly if a playground stage has been dropped.
+    pub fn popup_menu_erased(
+        &mut self,
+        menu: PopupMenu,
+        anchor: impl Into<PopupAnchor>,
+        on_pick: impl FnOnce(crate::states::StateAccess<'_>, Option<&str>, &mut Tx) + 'static,
+    ) {
+        register_popup_menu();
+        let on_pick: PickFn = Box::new(move |s, picked, tx| {
+            on_pick(crate::states::StateAccess::new(s), picked, tx);
+        });
+        let request = Request { menu, anchor: anchor.into(), on_pick, field: None, text_menu: false };
+        self.cold_mut().popups.push(Call(Rc::new(RefCell::new(Some(request)))));
+    }
+
+    /// Answers the pending text-field menu delivered to
+    /// [`App::on_field_menu`](crate::App::on_field_menu).
+    ///
+    /// Pass `Some(id)` with the picked [`PopupItem::id`] to run that field action (Cut, Copy,
+    /// Paste, Select All, a spelling suggestion, Learn Spelling, or a spellcheck setting), or
+    /// `None` to dismiss it. Unknown or disabled item ids are ignored, and calls with no
+    /// pending fallback menu do nothing.
+    ///
+    /// ```
+    /// use rune::{Tx, el};
+    ///
+    /// let _copy = el().on_press(|_: &mut (), tx: &mut Tx| {
+    ///     tx.resolve_field_menu(Some("copy"));
+    /// });
+    /// ```
+    pub fn resolve_field_menu(&mut self, id: Option<&str>) {
+        crate::runtime::hooks::register_edit();
+        self.cold_mut().field_menu_resolution = Some(id.map(str::to_owned));
     }
 }
 
@@ -308,6 +301,7 @@ impl Show {
 /// menu is `Opening` until the platform puts it up, `Open` while it tracks, and ends
 /// `Resolved` with its answer, or `Cancelled` when its window goes away first. A cancelled
 /// menu never opens (or stops tracking), and its answer is dropped.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub(crate) enum Phase {
@@ -322,12 +316,14 @@ pub(crate) enum Phase {
 }
 
 /// One native menu, from the host handing it over until its answer is read.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct Session {
     phase: RefCell<Phase>,
 }
 
 // Only macOS and Windows open menus; elsewhere every request answers `None` before a session.
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 impl Session {
     /// `Opening` → `Open`, as the menu comes up. False when it was cancelled first.
@@ -365,6 +361,7 @@ impl Session {
 
     /// The answer of a `Resolved` menu, and where the pointer was, once: the session is
     /// `Cancelled` after.
+    #[allow(clippy::type_complexity)]
     fn take_answer(&self) -> Option<(Option<String>, Option<(f32, f32)>)> {
         let mut phase = self.phase.borrow_mut();
         match std::mem::replace(&mut *phase, Phase::Cancelled) {
@@ -379,12 +376,14 @@ impl Session {
 
 /// One window's native menu: opens what its runtime asks for, and hands the answer back after
 /// `wake` brings the host to its inbox.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct Presenter {
     session: Option<Rc<Session>>,
     wake: Option<Waker>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Presenter {
     pub(crate) fn new(wake: Waker) -> Self { Self { session: None, wake: Some(wake) } }
 
@@ -393,15 +392,27 @@ impl Presenter {
     /// Runs the callback of a menu that closed since the last event. True when one ran. The
     /// pointer the menu released is back where the menu left it, so a click that doesn't move
     /// it first still lands.
+    #[cfg(test)]
+    #[inline(always)]
     pub(crate) fn answer<S: 'static>(&mut self, rt: &mut Runtime<S>) -> bool {
+        let (core, mut app) = rt.split_mut();
+        self.answer_core(core, &mut app)
+    }
+
+    pub(crate) fn answer_core(&mut self, rt: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver) -> bool {
         let Some((picked, pointer)) = self.session.as_ref().and_then(|s| s.take_answer()) else { return false };
         self.session = None;
-        if let Err(error) = rt.resolve_popup(picked.as_deref()) {
+        if let Err(error) = rt.resolve_popup(app, picked.as_deref()) {
             eprintln!("rune: {error}");
-            let _ = rt.resolve_popup(None);
+            rt.resolve_popup(app, None).ok();
         }
-        // In window points; the view's are over its zoom.
-        if let Some((x, y)) = pointer && rt.pointer().is_none() { rt.pointer_move(x / rt.zoom(), y / rt.zoom()); }
+        // In window points; mapped through the optional pointer transform or zoom.
+        if let Some((x, y)) = pointer
+            && rt.pointer().is_none()
+            && let Some((vx, vy)) = rt.map_window_point(app, x, y)
+        {
+            rt.pointer_move(app, vx, vy);
+        }
         true
     }
 
@@ -410,39 +421,80 @@ impl Presenter {
     /// the runtime has changes to commit, so the next frame places it from the new layout.
     /// True when the window should draw: a callback ran, the pointer was released, or a menu
     /// waits for that frame.
+    #[cfg(test)]
+    #[inline(always)]
     pub(crate) fn open<S: 'static>(&mut self, rt: &mut Runtime<S>, window: Option<&Arc<Window>>, paints: bool) -> bool {
+        let (core, mut app) = rt.split_mut();
+        self.open_core(core, &mut app, window, paints)
+    }
+
+    pub(crate) fn open_core(&mut self, rt: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver, window: Option<&Arc<Window>>, paints: bool) -> bool {
+        if rt.popup_menu_fallback_active(app) {
+            if window.is_none() {
+                if rt.popup_menu().is_some() {
+                    rt.cancel_popups(app);
+                    return true;
+                }
+                return false;
+            }
+            if paints && rt.popup_waits_for_layout() { return true; }
+            return rt.deliver_popup_menu_fallback_from_host(app);
+        }
         let mut redraw = false;
         loop {
             if window.is_some() && paints && rt.popup_waits_for_layout() { return true; }
             let Some(show) = rt.take_popup() else { return redraw };
             redraw = true;
             if let (Some(show), Some(window)) = (show, window) {
-                // As dark as what the window draws, which may not be the system's appearance.
-                host::scheme(rt.backdrop_dark().unwrap_or(rt.env.system_dark));
+                // Match an opaque root fill when present; otherwise honor the window's effective ColorScheme.
+                let dark = rt.surface_dark();
                 let session = Rc::new(Session::default());
-                if host::show(window, show, session.clone(), self.wake.clone()) {
-                    self.session = Some(session);
-                    return true;
+                if let Some(h) = POPUP_MENU_HOOK.get() {
+                    if (h.show)(window, show, dark, session.clone(), self.wake.clone()) {
+                        self.session = Some(session);
+                        return true;
+                    }
+                } else {
+                    debug_assert!(false, "PopupMenu shown without popup menu hook registered");
                 }
             }
-            let _ = rt.resolve_popup(None);
+            rt.resolve_popup(app, None).ok();
         }
     }
 
     /// The window is going away (hidden, closed or quitting): the open menu stops tracking and
     /// every request still waiting is answered `None`, while its state is alive. An answer the
     /// cancelled menu gives later is dropped.
+    #[cfg(test)]
+    #[inline(always)]
     pub(crate) fn cancel<S: 'static>(&mut self, rt: &mut Runtime<S>) {
+        let (core, mut app) = rt.split_mut();
+        self.cancel_core(core, &mut app);
+    }
+
+    pub(crate) fn cancel_core(&mut self, rt: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver) {
         self.stop();
-        rt.cancel_popups();
+        rt.cancel_popups(app);
+    }
+
+    /// Stops any active native menu tracking session after the runtime's pending pop-up has
+    /// already been resolved synthetically (for example via `--inspect-socket`).
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
+    pub(crate) fn dismiss(&mut self) {
+        self.stop();
     }
 
     fn stop(&mut self) {
         let Some(session) = self.session.take() else { return };
-        if let Some(menu) = session.cancel() { host::stop(menu); }
+        if let Some(menu) = session.cancel()
+            && let Some(h) = POPUP_MENU_HOOK.get()
+        {
+            (h.stop)(menu);
+        }
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for Presenter {
     fn drop(&mut self) { self.stop(); }
 }

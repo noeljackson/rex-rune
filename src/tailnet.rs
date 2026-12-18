@@ -101,6 +101,7 @@ struct Node {
     os: String,
     #[serde(default)]
     online: bool,
+    tags: Option<Vec<String>>,
     #[serde(default, rename = "sshHostKeys")]
     ssh_host_keys: Vec<String>,
     #[serde(default, rename = "TailscaleIPs")]
@@ -108,6 +109,13 @@ struct Node {
 }
 
 impl Node {
+    fn is_mullvad_exit_node(&self) -> bool {
+        self.tags
+            .iter()
+            .flatten()
+            .any(|tag| tag == "tag:mullvad-exit-node")
+    }
+
     fn machine(self, this_machine: bool) -> Option<Machine> {
         let dns_name = self.dns_name.trim_end_matches('.').to_owned();
         // Without MagicDNS a machine has no name on the tailnet; its IP reaches it (IPv4
@@ -157,6 +165,9 @@ pub fn parse_status(json: &str) -> Result<Vec<Machine>> {
     let mut peers: Vec<Machine> = status
         .peer
         .into_values()
+        // Mullvad's relays are dropped here, before discovery lists or probes anything. A
+        // personal exit node has no such tag and can run Rex, so it stays.
+        .filter(|node| !node.is_mullvad_exit_node())
         .filter_map(|node| node.machine(false))
         .collect();
     peers.sort_by(|a, b| {
@@ -171,7 +182,7 @@ pub fn parse_status(json: &str) -> Result<Vec<Machine>> {
 
 /// Ask the local Tailscale for the tailnet's machines, or words for the user.
 pub fn status() -> std::result::Result<Vec<Machine>, String> {
-    let output = std::process::Command::new("tailscale")
+    let output = std::process::Command::new(crate::platform::tools::program("tailscale"))
         .args(["status", "--json"])
         .stdin(std::process::Stdio::null())
         .output()
@@ -292,7 +303,7 @@ pub async fn probe_endpoint(endpoint: &str) -> Result<Probe> {
     .await
     .context("Rex discovery timed out")??;
     let (listeners, reason) =
-        match crate::transport::control_from_socket(socket, None, "Rex Linux (discovery)").await {
+        match crate::transport::discovery_from_socket(socket, "Rex Rune (discovery)").await {
             Ok(mut control) => {
                 let listeners = listeners(&mut control).await;
                 let _ =
@@ -391,6 +402,23 @@ mod tests {
     }"#;
 
     #[test]
+    fn discovery_skips_mullvad_but_keeps_personal_exit_nodes() {
+        let status = r#"{
+          "Peer": {
+            "n1": {"DNSName": "relay.mullvad.ts.net.", "Online": true, "ExitNodeOption": true,
+                   "Tags": ["tag:other", "tag:mullvad-exit-node"]},
+            "n2": {"DNSName": "home.example.", "Online": true, "ExitNodeOption": true,
+                   "Tags": ["tag:home", "tag:mullvad-exit-node-2"]},
+            "n3": {"DNSName": "laptop.example.", "Tags": null},
+            "n4": {"DNSName": "mullvad-test.example."}
+          }
+        }"#;
+        let machines = parse_status(status).unwrap();
+        let names: Vec<_> = machines.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["home", "laptop", "mullvad-test"]);
+    }
+
+    #[test]
     fn machines_come_from_status_this_one_first_then_by_name() {
         let machines = parse_status(STATUS).unwrap();
         let names: Vec<&str> = machines.iter().map(|m| m.name.as_str()).collect();
@@ -473,46 +501,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_closed_port_on_this_machine_is_nothing_and_a_wrong_server_is_unknown() {
-        // Reserve the port without listening: releasing it before connecting lets another
-        // parallel test take it, which can produce a reset instead of a refusal.
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let port = socket.local_addr().unwrap().port();
-        let machine = Machine {
-            name: "lo".into(),
-            address: "127.0.0.1".into(),
-            host_name: None,
-            os: "linux".into(),
-            online: true,
-            ssh: false,
-            this_machine: false,
-        };
-        // Every endpoint of the machine refuses when 443 and 7297 are closed here; this test
-        // can't bind those, so check the classifier on a single refused endpoint instead.
-        let Err(error) = crate::transport::socket(
-            &format!("http://127.0.0.1:{port}"),
-            "/api/control",
-            "rex.control.v1",
-        )
-        .await
-        else {
-            panic!("nothing listens on {port}");
-        };
-        assert!(super::refused(&error), "{error:#}");
-        assert!(matches!(
-            probe(&machine).await,
-            Probe::Nothing | Probe::Unknown(_)
-        ));
+    async fn a_closed_fixture_port_is_refused() {
+        // A port nothing listens on. Linux refuses a connection to a socket that is bound
+        // and not listening, so the port stays reserved there and no parallel test can take
+        // it. macOS and the BSDs let such a connection time out and refuse only a closed
+        // port, so there it is released first, and a parallel test or another process can
+        // take it before the probe: a port that is not refused there is tried again on a
+        // fresh one, a bounded number of times.
+        const ATTEMPTS: usize = 8;
+        let reserved = cfg!(target_os = "linux");
+        for attempt in 1..=ATTEMPTS {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let port = socket.local_addr().unwrap().port();
+            let _reserved = reserved.then_some(socket);
+            let error = match probe_endpoint(&format!("http://127.0.0.1:{port}")).await {
+                Err(error) if super::refused(&error) => return,
+                Err(error) => format!("{error:#}"),
+                Ok(_) => format!("something answered on {port}"),
+            };
+            assert!(
+                !reserved && attempt < ATTEMPTS,
+                "a closed port is refused: {error}"
+            );
+        }
     }
 
     #[tokio::test]
     #[allow(clippy::result_large_err)] // tungstenite's handshake callback type
-    async fn discovery_reads_only_status_on_revisions_10_through_13() {
+    async fn discovery_reads_only_status_on_supported_revisions() {
         use futures_util::{SinkExt, StreamExt};
         use serde_json::{Value, json};
         use tokio_tungstenite::tungstenite::Message;
+        const FUTURE_REVISION: u32 = crate::transport::API_REVISION + 1;
         for (revision, metadata, expected) in [
+            (0, json!({}), 0),
             (9, json!({}), 0),
             (10, json!({}), 0),
             (11, json!({"listeners":null}), 0),
@@ -526,6 +549,17 @@ mod tests {
                 json!({"listeners":[{"endpoint":"127.0.0.1:0","addresses":["127.0.0.1:4567"],"transport":"tcp","admission":"anonymous"}]}),
                 1,
             ),
+            (
+                21,
+                json!({"listeners":[{"endpoint":"127.0.0.1:0","addresses":["127.0.0.1:4567"],"transport":"tcp","admission":"anonymous"}]}),
+                1,
+            ),
+            (
+                crate::transport::API_REVISION,
+                json!({"listeners":[{"endpoint":"127.0.0.1:0","addresses":["127.0.0.1:4567"],"transport":"tcp","admission":"anonymous"}]}),
+                1,
+            ),
+            (FUTURE_REVISION, json!({}), 0),
             (12, json!({"listeners":[]}), 0),
             (12, json!({"listeners":"invalid"}), 0),
             (
@@ -546,10 +580,11 @@ mod tests {
                     serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap())
                         .unwrap();
                 assert_eq!(hello["type"], "hello");
-                assert_eq!(hello["client"]["name"], "Rex Linux (discovery)");
+                assert_eq!(hello["client"]["name"], "Rex Rune (discovery)");
+                assert_eq!(hello["client"]["kind"], "other");
                 ws.send(Message::Text(json!({"type":"welcome","protocol":"rex.control.v1","api_revision":revision,
                     "limits":{"max_message_bytes":65536},"client":{"id":"client:probe","reconnect_token":"probe"}}).to_string().into())).await.unwrap();
-                if revision == 9 {
+                if revision == FUTURE_REVISION {
                     return;
                 }
                 let request: Value =
@@ -575,7 +610,7 @@ mod tests {
                 panic!("not Rex")
             };
             assert_eq!(found, endpoint);
-            if revision == 9 {
+            if revision == FUTURE_REVISION {
                 assert!(reason.unwrap().contains("revision"));
             } else {
                 assert!(reason.is_none());

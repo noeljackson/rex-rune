@@ -2,13 +2,15 @@ use std::ffi::CString;
 use std::mem::replace;
 use std::os::raw::*;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::{cmp, env};
 
-use tracing::{debug, info, warn};
+use crate::tracing::{debug, info, warn};
 use x11rb::connection::Connection;
 use x11rb::properties::{WmHints, WmSizeHints, WmSizeHintsSpecification};
 use x11rb::protocol::shape::{ConnectionExt as ShapeExt, SK, SO};
+use x11rb::protocol::sync::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, ClipOrdering, ConnectionExt as _, Rectangle};
 use x11rb::protocol::{randr, xinput};
 
@@ -61,8 +63,28 @@ pub struct SharedState {
     pub base_size: Option<Size>,
     pub visibility: Visibility,
     pub has_focus: bool,
+    pub pending_focus: bool,
     // Use `Option` to not apply hittest logic when it was never requested.
     pub cursor_hittest: Option<bool>,
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+enum SyncRequestState {
+    #[default]
+    Idle,
+    /// `_NET_WM_SYNC_REQUEST` arrived; waiting for its paired `ConfigureNotify`.
+    PendingConfigure {
+        value: sync::Int64,
+        waited_turn: bool,
+    },
+    /// `ConfigureNotify` arrived; waiting for post-present ack or end of the redraw turn.
+    ReadyToAck(sync::Int64),
+}
+
+#[derive(Debug)]
+struct SyncCounter {
+    counter: sync::Counter,
+    state: SyncRequestState,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -100,6 +122,7 @@ impl SharedState {
             resize_increments: None,
             base_size: None,
             has_focus: false,
+            pending_focus: window_attributes.visible && window_attributes.active,
             cursor_hittest: None,
         })
     }
@@ -124,6 +147,8 @@ pub struct UnownedWindow {
     pub shared_state: Mutex<SharedState>,
     redraw_sender: WakeSender<WindowId>,
     activation_sender: WakeSender<super::ActivationToken>,
+    wm_state_changed: AtomicBool,
+    sync_counter: Mutex<Option<SyncCounter>>,
 }
 
 macro_rules! leap {
@@ -351,6 +376,8 @@ impl UnownedWindow {
             shared_state: SharedState::new(guessed_monitor, &window_attrs),
             redraw_sender: event_loop.redraw_sender.clone(),
             activation_sender: event_loop.activation_sender.clone(),
+            wm_state_changed: AtomicBool::new(false),
+            sync_counter: Mutex::new(None),
         };
 
         // Title must be set before mapping. Some tiling window managers (i.e. i3) use the window
@@ -474,18 +501,71 @@ impl UnownedWindow {
                 leap!(window.set_icon_inner(icon.inner)).ignore_error();
             }
 
-            // Opt into handling window close
+            // Create an XSync counter for EWMH §6.2 `_NET_WM_SYNC_REQUEST` before mapping when
+            // XSync >= 3.0 is available; otherwise omit the property and protocol atom.
+            let sync_counter = if xconn.sync_supported() {
+                match xconn.xcb_connection().generate_id() {
+                    Ok(counter) => match xconn
+                        .xcb_connection()
+                        .sync_create_counter(counter, sync::Int64 { hi: 0, lo: 0 })
+                    {
+                        Ok(cookie) => {
+                            cookie.ignore_error();
+                            match xconn.xcb_connection().change_property(
+                                xproto::PropMode::REPLACE,
+                                window.xwindow,
+                                atoms[_NET_WM_SYNC_REQUEST_COUNTER],
+                                xproto::AtomEnum::CARDINAL,
+                                32,
+                                1,
+                                bytemuck::cast_slice::<sync::Counter, u8>(&[counter]),
+                            ) {
+                                Ok(prop_cookie) => {
+                                    prop_cookie.ignore_error();
+                                    Some(SyncCounter { counter, state: SyncRequestState::Idle })
+                                },
+                                Err(err) => {
+                                    warn!("Failed to set _NET_WM_SYNC_REQUEST_COUNTER: {err}");
+                                    if let Ok(c) =
+                                        xconn.xcb_connection().sync_destroy_counter(counter)
+                                    {
+                                        c.ignore_error();
+                                    }
+                                    None
+                                },
+                            }
+                        },
+                        Err(err) => {
+                            warn!("Failed to create XSync counter: {err}");
+                            None
+                        },
+                    },
+                    Err(err) => {
+                        warn!("Failed to allocate XSync counter XID: {err}");
+                        None
+                    },
+                }
+            } else {
+                None
+            };
+            let has_sync = sync_counter.is_some();
+            *window.sync_counter.get_mut().unwrap() = sync_counter;
+
+            // Opt into handling window close, ping, and (when available) resize sync.
+            let mut protocols = Vec::with_capacity(3);
+            protocols.push(atoms[WM_DELETE_WINDOW]);
+            protocols.push(atoms[_NET_WM_PING]);
+            if has_sync {
+                protocols.push(atoms[_NET_WM_SYNC_REQUEST]);
+            }
             let result = xconn.xcb_connection().change_property(
                 xproto::PropMode::REPLACE,
                 window.xwindow,
                 atoms[WM_PROTOCOLS],
                 xproto::AtomEnum::ATOM,
                 32,
-                2,
-                bytemuck::cast_slice::<xproto::Atom, u8>(&[
-                    atoms[WM_DELETE_WINDOW],
-                    atoms[_NET_WM_PING],
-                ]),
+                protocols.len() as u32,
+                bytemuck::cast_slice::<xproto::Atom, u8>(&protocols),
             );
             leap!(result).ignore_error();
 
@@ -826,6 +906,110 @@ impl UnownedWindow {
         }
     }
 
+    /// Rune: records that an EWMH/GTK window-manager property changed on this window.
+    #[inline]
+    pub(crate) fn mark_wm_state_changed(&self) {
+        self.wm_state_changed.store(true, Ordering::Release);
+    }
+
+    /// Rune: returns and clears whether an EWMH/GTK window-manager property changed since
+    /// the last check (`WindowExtX11::take_wm_state_changed`).
+    #[inline]
+    pub fn take_wm_state_changed(&self) -> bool {
+        self.wm_state_changed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Rune: records a `_NET_WM_SYNC_REQUEST` value received from the window manager.
+    pub(crate) fn note_sync_request(&self, value: sync::Int64) {
+        if let Some(sync) = self.sync_counter.lock().unwrap().as_mut() {
+            sync.state = SyncRequestState::PendingConfigure { value, waited_turn: false };
+        }
+    }
+
+    /// Rune: marks a pending `_NET_WM_SYNC_REQUEST` ready to acknowledge once its paired
+    /// `ConfigureNotify` has been received.
+    pub(crate) fn note_sync_configure(&self) {
+        let mut guard = self.sync_counter.lock().unwrap();
+        let Some(sync) = guard.as_mut() else {
+            return;
+        };
+        if let SyncRequestState::PendingConfigure { value, .. } = sync.state {
+            sync.state = SyncRequestState::ReadyToAck(value);
+        }
+    }
+
+    /// Rune: acknowledges a configured `_NET_WM_SYNC_REQUEST` immediately after presenting
+    /// the resized frame (`WindowExtX11::ack_sync_request`).
+    pub fn ack_sync_request(&self) -> bool {
+        let ack = {
+            let mut guard = self.sync_counter.lock().unwrap();
+            match guard.as_mut() {
+                Some(sync) => match sync.state {
+                    SyncRequestState::ReadyToAck(value) => {
+                        sync.state = SyncRequestState::Idle;
+                        Some((sync.counter, value))
+                    },
+                    SyncRequestState::Idle | SyncRequestState::PendingConfigure { .. } => None,
+                },
+                None => None,
+            }
+        };
+        match ack {
+            Some((counter, value)) => {
+                self.send_sync_counter(counter, value);
+                true
+            },
+            None => false,
+        }
+    }
+
+    /// Rune: safety net at the end of an event-loop redraw turn so same-size configures,
+    /// skipped/occluded frames, or non-compliant WMs never leave the counter unacknowledged.
+    pub(crate) fn finish_sync_turn(&self) {
+        let ack = {
+            let mut guard = self.sync_counter.lock().unwrap();
+            match guard.as_mut() {
+                Some(sync) => match sync.state {
+                    SyncRequestState::ReadyToAck(value) => {
+                        sync.state = SyncRequestState::Idle;
+                        Some((sync.counter, value))
+                    },
+                    SyncRequestState::PendingConfigure { value, waited_turn: true } => {
+                        sync.state = SyncRequestState::Idle;
+                        Some((sync.counter, value))
+                    },
+                    SyncRequestState::PendingConfigure { value, waited_turn: false } => {
+                        sync.state = SyncRequestState::PendingConfigure { value, waited_turn: true };
+                        None
+                    },
+                    SyncRequestState::Idle => None,
+                },
+                None => None,
+            }
+        };
+        if let Some((counter, value)) = ack {
+            self.send_sync_counter(counter, value);
+        }
+    }
+
+    fn send_sync_counter(&self, counter: sync::Counter, value: sync::Int64) {
+        let xcb = self.xconn.xcb_connection();
+        if let Ok(cookie) = xcb.sync_set_counter(counter, value) {
+            cookie.ignore_error();
+            let _ = xcb.flush();
+        }
+    }
+
+    /// Rune: destroys the window's XSync counter on window teardown.
+    pub(crate) fn destroy_sync_counter(&self) {
+        let Some(counter) = self.sync_counter.lock().unwrap().take().map(|sync| sync.counter) else {
+            return;
+        };
+        if let Ok(cookie) = self.xconn.xcb_connection().sync_destroy_counter(counter) {
+            cookie.ignore_error();
+        }
+    }
+
     // Called by EventProcessor when a VisibilityNotify event is received
     pub(crate) fn visibility_notify(&self) {
         let mut shared_state = self.shared_state_lock();
@@ -836,13 +1020,24 @@ impl UnownedWindow {
                 .xcb_connection()
                 .unmap_window(self.xwindow)
                 .expect_then_ignore_error("Failed to unmap window"),
-            Visibility::Yes => (),
+            Visibility::Yes => {
+                let pending_focus = std::mem::take(&mut shared_state.pending_focus);
+                drop(shared_state);
+                if pending_focus {
+                    self.request_x11_focus();
+                }
+            },
             Visibility::YesWait => {
                 shared_state.visibility = Visibility::Yes;
+                let fullscreen = shared_state.desired_fullscreen.take();
+                let pending_focus = std::mem::take(&mut shared_state.pending_focus);
+                drop(shared_state);
 
-                if let Some(fullscreen) = shared_state.desired_fullscreen.take() {
-                    drop(shared_state);
+                if let Some(fullscreen) = fullscreen {
                     self.set_fullscreen(fullscreen);
+                }
+                if pending_focus {
+                    self.request_x11_focus();
                 }
             },
         }
@@ -1151,6 +1346,7 @@ impl UnownedWindow {
                 .expect_then_ignore_error("Failed to call `xcb_unmap_window`");
             self.xconn.flush_requests().expect("Failed to call XUnmapWindow");
             shared_state.visibility = Visibility::No;
+            shared_state.pending_focus = false;
         }
     }
 
@@ -1381,25 +1577,22 @@ impl UnownedWindow {
         height: u32,
         shared_state: &SharedState,
     ) -> (u32, u32) {
-        let scale_factor = new_scale_factor / old_scale_factor;
+        let hints = dpi_normal_hints(
+            shared_state.max_inner_size,
+            shared_state.min_inner_size,
+            shared_state.resize_increments,
+            shared_state.base_size,
+            new_scale_factor,
+        );
         self.update_normal_hints(|normal_hints| {
-            let dpi_adjuster = |size: Size| -> (i32, i32) { cast_size_to_hint(size, scale_factor) };
-            let max_size = shared_state.max_inner_size.map(dpi_adjuster);
-            let min_size = shared_state.min_inner_size.map(dpi_adjuster);
-            let resize_increments = shared_state.resize_increments.map(dpi_adjuster);
-            let base_size = shared_state.base_size.map(dpi_adjuster);
-
-            normal_hints.max_size = max_size;
-            normal_hints.min_size = min_size;
-            normal_hints.size_increment = resize_increments;
-            normal_hints.base_size = base_size;
+            normal_hints.max_size = hints.max_size;
+            normal_hints.min_size = hints.min_size;
+            normal_hints.size_increment = hints.size_increment;
+            normal_hints.base_size = hints.base_size;
         })
         .expect("Failed to update normal hints");
 
-        let new_width = (width as f64 * scale_factor).round() as u32;
-        let new_height = (height as f64 * scale_factor).round() as u32;
-
-        (new_width, new_height)
+        adjust_size_for_dpi(old_scale_factor, new_scale_factor, width, height)
     }
 
     pub fn set_resizable(&self, resizable: bool) {
@@ -1484,7 +1677,7 @@ impl UnownedWindow {
             },
             #[cfg(wayland_platform)]
             Cursor::Custom(RootCustomCursor { inner: PlatformCustomCursor::Wayland(_) }) => {
-                tracing::error!("passed a Wayland cursor to X11 backend")
+                crate::tracing::error!("passed a Wayland cursor to X11 backend")
             },
         }
     }
@@ -1753,24 +1946,9 @@ impl UnownedWindow {
     #[inline]
     pub fn set_ime_purpose(&self, _purpose: ImePurpose) {}
 
-    #[inline]
-    pub fn focus_window(&self) {
+    pub(crate) fn request_x11_focus(&self) {
         let atoms = self.xconn.atoms();
-        let state_atom = atoms[WM_STATE];
-        let state_type_atom = atoms[CARD32];
-        let is_minimized = if let Ok(state) =
-            self.xconn.get_property::<u32>(self.xwindow, state_atom, state_type_atom)
-        {
-            state.contains(&super::ICONIC_STATE)
-        } else {
-            false
-        };
-        let is_visible = match self.shared_state_lock().visibility {
-            Visibility::Yes => true,
-            Visibility::YesWait | Visibility::No => false,
-        };
-
-        if is_visible && !is_minimized {
+        if util::hint_is_supported(atoms[_NET_ACTIVE_WINDOW]) {
             self.xconn
                 .send_client_msg(
                     self.xwindow,
@@ -1783,12 +1961,58 @@ impl UnownedWindow {
                     [1, x11rb::CURRENT_TIME, 0, 0, 0],
                 )
                 .expect_then_ignore_error("Failed to send client message");
-            if let Err(e) = self.xconn.flush_requests() {
-                tracing::error!(
-                    "`flush` returned an error when focusing the window. Error was: {}",
-                    e
-                );
+        } else {
+            self.xconn
+                .xcb_connection()
+                .set_input_focus(
+                    xproto::InputFocus::POINTER_ROOT,
+                    self.xwindow,
+                    x11rb::CURRENT_TIME,
+                )
+                .expect_then_ignore_error("Failed to set input focus");
+        }
+        if let Err(e) = self.xconn.flush_requests() {
+            crate::tracing::error!(
+                "`flush` returned an error when focusing the window. Error was: {}",
+                e
+            );
+        }
+    }
+
+    #[inline]
+    pub fn focus_window(&self) {
+        let visibility = {
+            let mut shared_state = self.shared_state_lock();
+            match shared_state.visibility {
+                Visibility::YesWait => {
+                    shared_state.pending_focus = true;
+                    return;
+                },
+                Visibility::Yes => {
+                    shared_state.pending_focus = false;
+                    Visibility::Yes
+                },
+                Visibility::No => Visibility::No,
             }
+        };
+
+        if visibility != Visibility::Yes {
+            return;
+        }
+
+        let atoms = self.xconn.atoms();
+        let state_atom = atoms[WM_STATE];
+        let state_type_atom = atoms[CARD32];
+        let is_minimized = if let Ok(state) =
+            self.xconn.get_property::<u32>(self.xwindow, state_atom, state_type_atom)
+        {
+            state.contains(&super::ICONIC_STATE)
+        } else {
+            false
+        };
+
+        if !is_minimized {
+            self.request_x11_focus();
         }
     }
 
@@ -1944,5 +2168,94 @@ fn cast_size_to_hint(size: Size, scale_factor: f64) -> (i32, i32) {
     match size {
         Size::Physical(size) => cast_physical_size_to_hint(size),
         Size::Logical(size) => size.to_physical::<i32>(scale_factor).into(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DpiNormalHints {
+    max_size: Option<(i32, i32)>,
+    min_size: Option<(i32, i32)>,
+    size_increment: Option<(i32, i32)>,
+    base_size: Option<(i32, i32)>,
+}
+
+/// Convert logical/physical size constraints to X11 `WM_NORMAL_HINTS` using the
+/// absolute `new_scale_factor` (not the relative ratio `new / old`).
+fn dpi_normal_hints(
+    max_inner_size: Option<Size>,
+    min_inner_size: Option<Size>,
+    resize_increments: Option<Size>,
+    base_size: Option<Size>,
+    new_scale_factor: f64,
+) -> DpiNormalHints {
+    let dpi_adjuster = |size: Size| -> (i32, i32) { cast_size_to_hint(size, new_scale_factor) };
+    DpiNormalHints {
+        max_size: max_inner_size.map(dpi_adjuster),
+        min_size: min_inner_size.map(dpi_adjuster),
+        size_increment: resize_increments.map(dpi_adjuster),
+        base_size: base_size.map(dpi_adjuster),
+    }
+}
+
+/// Scale physical pixel dimensions by the relative DPI ratio `new / old`.
+fn adjust_size_for_dpi(
+    old_scale_factor: f64,
+    new_scale_factor: f64,
+    width: u32,
+    height: u32,
+) -> (u32, u32) {
+    let relative_scale_factor = new_scale_factor / old_scale_factor;
+    let new_width = (width as f64 * relative_scale_factor).round() as u32;
+    let new_height = (height as f64 * relative_scale_factor).round() as u32;
+    (new_width, new_height)
+}
+
+#[cfg(test)]
+mod dpi_hint_tests {
+    use super::*;
+    use crate::dpi::LogicalSize;
+
+    #[test]
+    fn dpi_normal_hints_uses_absolute_new_scale_factor() {
+        let min = Some(Size::Logical(LogicalSize::new(400.0, 300.0)));
+        let max = Some(Size::Logical(LogicalSize::new(1200.0, 900.0)));
+        let inc = Some(Size::Logical(LogicalSize::new(10.0, 20.0)));
+        let base = Some(Size::Logical(LogicalSize::new(100.0, 50.0)));
+
+        // Stepping down from 2.0 to 1.0 must produce 1x hints, not 0.5x.
+        assert_eq!(
+            dpi_normal_hints(max, min, inc, base, 1.0),
+            DpiNormalHints {
+                max_size: Some((1200, 900)),
+                min_size: Some((400, 300)),
+                size_increment: Some((10, 20)),
+                base_size: Some((100, 50)),
+            }
+        );
+
+        // Moving from 1.5 to 2.0 must produce 2x hints, not (2.0 / 1.5)x.
+        assert_eq!(
+            dpi_normal_hints(max, min, inc, base, 2.0),
+            DpiNormalHints {
+                max_size: Some((2400, 1800)),
+                min_size: Some((800, 600)),
+                size_increment: Some((20, 40)),
+                base_size: Some((200, 100)),
+            }
+        );
+
+        // Physical constraints stay untouched across DPI changes.
+        let phys_min = Some(Size::Physical(PhysicalSize::new(500, 400)));
+        assert_eq!(
+            dpi_normal_hints(None, phys_min, None, None, 2.0).min_size,
+            Some((500, 400))
+        );
+    }
+
+    #[test]
+    fn adjust_size_for_dpi_scales_physical_size_by_relative_ratio() {
+        assert_eq!(adjust_size_for_dpi(1.0, 2.0, 800, 600), (1600, 1200));
+        assert_eq!(adjust_size_for_dpi(2.0, 1.0, 1600, 1200), (800, 600));
+        assert_eq!(adjust_size_for_dpi(1.5, 2.0, 1200, 900), (1600, 1200));
     }
 }

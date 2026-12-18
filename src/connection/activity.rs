@@ -2,7 +2,11 @@
 //! progress, the bell, the foreground process, the terminal title, and OSC 9 / OSC 777 desktop
 //! notifications. All of it arrives as the terminal creator's `block_event`s, or from its
 //! `program_status`, `process` and `title` methods.
+use super::titles::Place;
 use serde_json::Value;
+use std::time::{Instant, SystemTime};
+
+pub mod time;
 
 pub const TERMINAL: &str = "com.superlogical.terminal";
 
@@ -73,10 +77,16 @@ pub struct StatusRecord {
     /// Reported while this client was listening, not read back by a query: only live
     /// changes are news worth a notification.
     pub live: bool,
+    /// Presentation-only age; never used by notification or completion policy.
+    pub age: Option<time::Age>,
 }
 
 impl StatusRecord {
     pub fn parse(value: &Value) -> Self {
+        Self::parse_at(value, Instant::now(), SystemTime::now())
+    }
+
+    pub fn parse_at(value: &Value, now: Instant, wall: SystemTime) -> Self {
         let text = |key: &str| {
             value[key]
                 .as_str()
@@ -99,6 +109,28 @@ impl StatusRecord {
                 .filter(|p| *p <= 100)
                 .map(|p| p as u8),
             live: false,
+            age: value["updated_at"]
+                .as_str()
+                .and_then(|s| time::Age::read_back(s, now, wall)),
+        }
+    }
+
+    /// The client's own clock starts only where it watched the state begin: a live report
+    /// that changes the state of a record it already held, or a first report for a pane
+    /// whose status it had already `read` on this connection and found without this
+    /// record. A live repeat keeps the earlier start, updating only words and progress. A
+    /// first report for a pane not yet read says nothing about when its state began (the
+    /// program may have been in it for hours before this client connected, or before the
+    /// status pass reached the pane), so it keeps the report's own time, qualified as a
+    /// report.
+    pub fn observe_at(&mut self, previous: Option<&Self>, read: bool, now: Instant) {
+        if self.live {
+            self.age = match previous {
+                Some(p) if p.state != self.state => Some(time::Age::live(now)),
+                Some(p) => p.age.or(self.age),
+                None if read => Some(time::Age::live(now)),
+                None => self.age,
+            };
         }
     }
 }
@@ -106,8 +138,26 @@ impl StatusRecord {
 /// The name to show for a foreground process: the basename of the first of `script`,
 /// `argv0` and `name` that is present, without a login shell's leading `-`.
 pub fn program_name(foreground: &Value) -> Option<String> {
-    ["script", "argv0", "name"]
-        .iter()
+    basename_of(foreground, &["script", "argv0", "name"])
+}
+
+/// The executable running a foreground process, for its icon when its name has none (a
+/// script's interpreter): the basename of `name`, else `argv0`.
+pub fn executable_name(foreground: &Value) -> Option<String> {
+    basename_of(foreground, &["name", "argv0"])
+}
+
+/// A foreground script's path as the server gave it, with `/` between its parts, for the
+/// icons of scripts known by where they live (`copilot/npm-loader.js`).
+pub fn script_path(foreground: &Value) -> Option<String> {
+    foreground["script"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('\\', "/"))
+}
+
+fn basename_of(foreground: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
         .filter_map(|key| foreground[*key].as_str())
         .find(|s| !s.is_empty())
         .map(|s| s.rsplit('/').next().unwrap_or(s).trim_start_matches('-'))
@@ -128,7 +178,13 @@ pub enum BlockEvent {
     /// server couldn't tell.
     Process {
         name: Option<String>,
+        /// The executable behind `name`: a script's interpreter, else the same program.
+        executable: Option<String>,
+        /// The script `name` was taken from, as a whole path.
+        script: Option<String>,
         pids: Vec<u64>,
+        /// Foreground directory and the terminal's own shell, for display-only titles.
+        place: Place,
     },
     /// A program set the terminal's title (empty: cleared), with the pid that set it.
     Title {
@@ -202,7 +258,10 @@ pub fn parse_process(body: &Value) -> BlockEvent {
         .collect();
     BlockEvent::Process {
         name: program_name(foreground),
+        executable: executable_name(foreground),
+        script: script_path(foreground),
         pids,
+        place: Place::parse(body),
     }
 }
 

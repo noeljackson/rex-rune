@@ -1,785 +1,720 @@
-use std::borrow::Cow;
-
 use crate::el::ElFlags;
 
 use super::*;
 
-/// An `aspect_fit` element's first layout: it takes the free space along its parent's main axis
-/// and the whole cross side, within its max sizes, as the room its fitted box must fit. Its
-/// content never sizes the room: with no max along the main axis it starts from 0 and grows.
-pub(super) fn fit_room(own: &CompactStyle, parent_row: bool) -> CompactStyle {
-    let raw = own.to_style();
-    let zero = |d: LengthPercentageAuto| if d.is_auto() { length(0.0) } else { d };
-    let main_max = if parent_row { raw.max_size.width } else { raw.max_size.height };
-    CompactStyle::from_style(Style {
-        size: raw.max_size.map(Into::into),
-        min_size: Size { width: zero(raw.min_size.width), height: zero(raw.min_size.height) },
-        flex_grow: 1.0,
-        flex_shrink: 1.0,
-        flex_basis: if main_max.is_auto() { length(0.0) } else { auto() },
-        align_self: Some(AlignSelf::STRETCH),
-        aspect_ratio: None,
-        ..raw
-    })
-}
+mod cold;
+mod node_prep;
+mod plain_reuse;
+mod source;
+mod text_prep;
 
-/// The largest box at `ratio` inside `room`, as the fixed size an `aspect_fit` element lays
-/// out at once its room is known.
-pub(super) fn fitted(ratio: f32, own: &CompactStyle, room: Size<f32>) -> CompactStyle {
-    let w = room.width.min(room.height * ratio).max(0.0);
-    CompactStyle::from_style(Style {
-        size: Size { width: length(w), height: length(w / ratio) },
-        flex_grow: 0.0,
-        flex_shrink: 0.0,
-        flex_basis: auto(),
-        aspect_ratio: None,
-        ..own.to_style()
-    })
-}
+use cold::{pack_cold_owned, pack_cold_ref};
+use node_prep::{inherit_hover_within, resolve_path_and_id, take_foreground};
+use plain_reuse::try_reuse_plain_same_slot;
+use source::{
+    ChildEnv, ColdMeta, FlattenEl, Picture, ScrollXChild, StyleBuf, apply_scroll_x_child,
+    merge_path_handlers, picture_key, picture_side,
+};
+pub(in crate::runtime) use source::{FlattenTarget, Place};
+pub(in crate::runtime) use source::{fit_room, fitted, pixel_ratio};
+use text_prep::{prepare_text, text_measure_key};
 
-/// Width over height of the image in `pixels`, or 0 while it's empty.
-pub(super) fn pixel_ratio(pixels: &crate::Pixels) -> f32 {
-    let (w, h) = pixels.size();
-    if w > 0 && h > 0 { w as f32 / h as f32 } else { 0.0 }
-}
+pub(crate) use super::path::in_scope;
+pub(in crate::runtime) use super::path::node_path;
+use super::path::{push_segment, segment_matches_key};
+#[cfg(test)]
+use super::path::push_usize;
 
-/// How a picture that takes one side from its image's ratio gets the other. Taffy carries an
-/// aspect ratio over from the preferred size before min and max clamp it (`w_full().max_w(176.0)`
-/// at 4.4:1 in a 696-point column came out 176 wide yet reserved 158 tall), so a side in points
-/// is clamped here first. A percentage under a min or max can't be: that picture measures
-/// instead (`Picture::Measured`), its other side from the side it gets, as a browser sizes an
-/// image.
-fn picture_side(style: &mut CompactStyle) -> Picture {
-    use taffy::util::MaybeResolve;
-    let size = style.size();
-    let tall = size.height.is_auto();
-    let (min, max) = (style.min_size(), style.max_size());
-    let (set, min, max) = if tall { (size.width, min.width, max.width) } else { (size.height, min.height, max.height) };
-    if min.is_auto() && max.is_auto() { return Picture::Styled; }
-    let points = |l: LengthPercentageAuto| l.maybe_resolve(None, |_, _| 0.0);
-    let limits_in_points = (min.is_auto() || points(min).is_some()) && (max.is_auto() || points(max).is_some());
-    let Some(v) = set.maybe_resolve(None, |_, _| 0.0).filter(|_| limits_in_points) else { return Picture::Measured };
-    let v = points(max).map_or(v, |m| v.min(m));
-    let v = points(min).map_or(v, |m| v.max(m));
-    let side = taffy::Dimension::length(v);
-    style.set_size(if tall { Size { width: side, height: size.height } } else { Size { width: size.width, height: side } });
-    Picture::Styled
-}
-
-/// How a picture's ratio reaches layout.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Picture {
-    /// As the style's aspect ratio.
-    Styled,
-    /// As its leaf's measure (`text_layout::compute_layout`), keyed by the ratio.
-    Measured,
-}
-
-/// A measured picture's measure key: its ratio, so a new one measures again.
-fn picture_key(ratio: f32) -> u64 { 0x7069_6300_0000_0000 | u64::from(ratio.to_bits()) }
-
-// Build the owned path directly, without cloning a key or formatting an index into a
-// temporary segment first. Measurement and flattening must use the same identity rule.
-/// Whether `path` lies inside an element keyed `scope` (always, without one).
-pub(crate) fn in_scope(path: &str, scope: Option<&str>) -> bool {
-    scope.is_none_or(|s| path.split('/').any(|seg| seg == s))
-}
-
-pub(super) fn node_path(parent: &str, key: Option<&str>, index: usize) -> String {
-    match (parent.is_empty(), key) {
-        (true, Some(key)) => key.to_owned(),
-        (true, None) => format!("#{index}"),
-        // Sized up front: `format!` guesses short and reallocates every deep path, twice a
-        // commit per element.
-        (false, Some(key)) => {
-            let mut path = String::with_capacity(parent.len() + 1 + key.len());
-            path.push_str(parent);
-            path.push('/');
-            path.push_str(key);
-            path
-        }
-        (false, None) => {
-            use std::fmt::Write;
-            let mut path = String::with_capacity(parent.len() + 22);
-            path.push_str(parent);
-            let _ = write!(path, "/#{index}");
-            path
-        }
+pub(in crate::runtime) fn flatten_with_buf(
+    el: El,
+    at: Place,
+    t: &mut FlattenTarget<'_, '_>,
+) -> (SlotId, bool) {
+    if t.path_buf.capacity() < t.path_buf.len() + 128 {
+        t.path_buf.reserve(128);
     }
+    flatten_owned(el, at, t)
+}
+
+// Keep both monomorphizations in this module's codegen unit alongside its private helpers
+// (`push_segment`, `prepare_text`, `take_foreground`, `inherit_hover_within`, `pack_cold_*`)
+// so LLVM retains intra-CGU attributes and layout under `codegen-units = 16, lto = false`.
+#[inline(never)]
+fn flatten_owned(el: El, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
+    rune_taffy::maybe_grow(|| flatten_node(el, at, t))
+}
+
+#[inline(never)]
+fn flatten_ref(el: &El, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
+    rune_taffy::maybe_grow(|| flatten_node(el, at, t))
 }
 
 #[inline(always)]
-fn push_usize(buf: &mut String, mut n: usize) {
-    if n < 10 {
-        buf.push((b'0' + n as u8) as char);
-        return;
+fn flatten_node<E: FlattenEl>(
+    mut el: E,
+    at: Place,
+    t: &mut FlattenTarget<'_, '_>,
+) -> (SlotId, bool) {
+    let Place {
+        parent,
+        index,
+        motion,
+        in_row,
+        parent_row,
+        parent_sx,
+    } = at;
+    let scale = t.scale;
+    let el_ref = el.as_el();
+    if parent.is_some()
+        && parent_sx.is_none()
+        && t.memo_ctx.committing
+        && el_ref.cold.is_empty()
+        && !el_ref.cold.has_memo()
+        && el_ref.key.as_deref().is_some()
+        && let Some(reused) = try_reuse_plain_same_slot(el_ref, at, t)
+    {
+        return reused;
     }
-    let mut digits = [0u8; 20];
-    let mut i = digits.len();
-    while n > 0 {
-        i -= 1;
-        digits[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    // SAFETY: `digits[i..]` contains ASCII `'0'..='9'`.
-    buf.push_str(unsafe { std::str::from_utf8_unchecked(&digits[i..]) });
-}
-
-fn push_segment(path: &mut String, key: Option<&str>, index: usize) {
-    if !path.is_empty() {
-        path.push('/');
-    }
-    match key {
-        Some(k) => path.push_str(k),
-        None => {
-            path.push('#');
-            push_usize(path, index);
+    let sx_eligible = el_ref.cold.list_disc.is_none()
+        && el_ref.vis.pixels.is_none()
+        && el_ref.cold.live.is_empty();
+    let can_memo_sx = parent_sx.is_none() || sx_eligible;
+    let sx_expect = sx_eligible.then(|| match parent_sx {
+        None => memo_reuse::ScrollXRootExpect::from_style(&el_ref.style),
+        Some(sx) => {
+            let mut st = el_ref.style.clone();
+            apply_scroll_x_child(&mut st, sx);
+            memo_reuse::ScrollXRootExpect::from_style(&st)
         }
+    });
+    if can_memo_sx
+        && let Some((slot, dirty)) = memo_reuse::try_reuse_memo(
+            el_ref,
+            parent,
+            t.path_buf,
+            index,
+            motion,
+            in_row,
+            scale,
+            sx_expect,
+            t.taffy,
+            t.nodes,
+            t.memo_ctx,
+        )
+    {
+        return (slot, dirty);
     }
-}
-
-#[inline]
-fn can_take_old_path(old: &Node, path_buf: &str) -> bool {
-    !path_buf.is_empty()
-        && !old.is_moved_stub()
-        && old.path == path_buf
-        && old.input.is_none()
-        && old.focus.get().is_none_or(|f| f.return_to.is_none())
-}
-
-#[inline]
-fn resolve_path_and_id(
-    path_buf: &str,
-    new_idx: usize,
-    memo_ctx: &mut memo_reuse::MemoFlattenCtx<'_>,
-) -> (String, NodeId) {
-    let old_limit = memo_ctx.old_present_len.min(memo_ctx.old_nodes.len());
-    if memo_ctx.committing && memo_ctx.old_cursor < old_limit {
-        let oi = memo_ctx.old_cursor;
-        if can_take_old_path(&memo_ctx.old_nodes[oi], path_buf) {
-            let old = &mut memo_ctx.old_nodes[oi];
-            let id = old.id;
-            let path = std::mem::take(&mut old.path);
-            memo_ctx.taken_paths.push((oi as u32, new_idx as u32));
-            memo_ctx.old_cursor = oi + 1;
-            return (path, id);
-        }
-    }
-    if let Some(&id) = memo_ctx.path_ids.get(path_buf) {
-        if memo_ctx.committing
-            && let Some(&oi) = memo_ctx.old_node_index.get(&id)
-            && oi < old_limit
-            && memo_ctx.old_nodes[oi].id == id
-            && can_take_old_path(&memo_ctx.old_nodes[oi], path_buf)
+    if let crate::el::VirtualFlat::Reuse(list_id) = el_ref.cold.virtual_flat {
+        if can_memo_sx
+            && let Some((slot, dirty)) = memo_reuse::try_reuse_virtual_list(
+                el_ref,
+                list_id.get(),
+                parent,
+                t.path_buf,
+                index,
+                motion,
+                in_row,
+                scale,
+                sx_expect,
+                t.taffy,
+                t.nodes,
+                t.memo_ctx,
+            )
         {
-            let old = &mut memo_ctx.old_nodes[oi];
-            let path = std::mem::take(&mut old.path);
-            memo_ctx.taken_paths.push((oi as u32, new_idx as u32));
-            memo_ctx.old_cursor = oi + 1;
-            return (path, id);
+            return (slot, dirty);
         }
-        return (path_buf.to_owned(), id);
+        t.memo_ctx.missed_virtual_memo = true;
     }
-    let path = path_buf.to_owned();
-    let id = NodeId(*memo_ctx.next_id);
-    *memo_ctx.next_id += 1;
-    memo_ctx.path_ids.insert(path.clone(), id);
-    (path, id)
-}
-
-#[derive(Clone, Copy)]
-enum ScrollXChild {
-    Single { vertical: bool },
-    Many { vertical: bool },
-}
-
-fn apply_scroll_x_child(style: &mut CompactStyle, sx: ScrollXChild) {
-    match sx {
-        ScrollXChild::Single { vertical } => unwrapped_width(style, vertical),
-        ScrollXChild::Many { vertical } => {
-            let w = style.size().width;
-            let w_full = w == Dimension::percent(1.0);
-            if w.is_auto() || w_full {
-                style.set_width(Dimension::max_content());
-                if w_full && style.min_size().width.is_auto() {
-                    style.set_min_width(percent(1.0));
-                }
-            }
-            style.set_flex_shrink(0.0);
-            if vertical && style.align_self().is_none() {
-                style.set_align_self(Some(AlignSelf::FLEX_START));
-            }
+    if el_ref.flags.has(ElFlags::HAS_VIRTUAL) && el_ref.cold.has_memo() {
+        t.memo_ctx.missed_virtual_memo = true;
+    }
+    let (record_built, record_list) = if can_memo_sx {
+        let built_pair = el_ref
+            .memo_built()
+            .filter(|b| b.reusable && memo_reuse::same_root_el(el_ref, b, false))
+            .map(|b| (b.id, false))
+            .or_else(|| {
+                el_ref
+                    .cold
+                    .expanded_memo
+                    .as_ref()
+                    .filter(|b| b.reusable && memo_reuse::same_root_el(el_ref, b, true))
+                    .map(|b| (b.id, true))
+            });
+        let list_id = match el_ref.cold.virtual_flat {
+            crate::el::VirtualFlat::Record(id) => Some(id.get()),
+            _ => None,
+        };
+        if built_pair.is_some() || list_id.is_some() {
+            let (inherited, hover_within) = memo_reuse::inherited_for(
+                parent,
+                t.nodes,
+                t.memo_ctx.tables,
+                motion,
+                in_row,
+                scale,
+                t.memo_ctx.foreground,
+            );
+            (
+                built_pair.map(|(id, expanded)| (id, expanded, inherited, hover_within)),
+                list_id.map(|id| (id, inherited, hover_within)),
+            )
+        } else {
+            (None, None)
         }
-    }
-}
-
-fn prepare_text(
-    text: &mut Option<crate::cold::SharedBox<TextSpec>>,
-    input: Option<&InputSpec>,
-    scale: f32,
-    flow: Option<crate::el::Flow>,
-) -> (Option<u64>, bool) {
-    if let Some(t) = text && t.flow != flow {
-        t.flow = flow;
-        t.shape = None;
-    }
-    if let Some(t) = text && t.redacted {
-        // Rich links carry URLs and can expose them through hover, copy and tree children.
-        use zeroize::Zeroize;
-        let t: &mut TextSpec = t;
-        t.selectable = false;
-        if let Some(cold) = t.cold.get_mut_if_some() {
-            for link in &mut cold.links {
-                link.id.zeroize();
-                if let Some(label) = &mut link.label { label.zeroize(); }
-                if let Some(help) = &mut link.help { help.zeroize(); }
-            }
-            cold.links.clear();
-            cold.rings.clear();
-            cold.advance_in = None;
-            cold.live = None;
-        }
-    }
-    if input.is_some_and(|i| i.edit.is_hidden_multiline()) && let Some(t) = text {
-        // The fixed mask stays one line even in a field narrower than twelve bullets.
-        if t.wrap { t.wrap = false; }
-    } else if input.is_none()
-        && let Some(t) = text
-        && t.redacted
-    {
-        t.case = None;
-        if !t.cold.secure_revealed {
-            t.conceal();
-        }
-    }
-    if let Some(t) = text && t.cold.live.is_some() {
-        assert!(input.is_none() && !t.redacted && !t.wrap && t.spans.is_empty() && t.reveal < 0.0 && !t.truncate,
-            "live_text requires plain single-line text; use truncate_fade for overflow");
-    }
-    if input.is_none()
-        && text.as_ref().is_some_and(|t| t.redacted || t.case.is_some() || !t.cold.rings.is_empty())
-        && let Some(t) = text
-    {
-        t.apply_case();
-    }
-    if text.as_ref().is_some_and(|t| t.redacted || t.shape.is_none_or(|s| s.0 != scale.to_bits()))
-        && let Some(t) = text
-    {
-        t.key_shape(scale);
-    }
-    let measure = text.as_ref().map(|t| t.shape.map_or(0, |s| s.1) ^ u64::from(t.wrap) ^ (u64::from(t.truncate || t.truncate_fade) << 1)
-        ^ ((t.max_lines as u64) << 2)
-        ^ (u64::from(input.is_some_and(|i| i.edit.is_revealed()) || t.cold.secure_revealed) << 3)
-        ^ (u64::from(t.wrap_anywhere) << 4)
-        ^ t.cold.advance_in.as_ref().map_or(0, |(run, at)| run.hash.rotate_left(3) ^ (*at as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
-    // Secure leaves remeasure without retaining a content-derived dictionary oracle.
-    let secure_measure = text.as_ref().is_some_and(|t| t.redacted);
-    let measure = if secure_measure { Some(0) } else { measure };
-    (measure, secure_measure)
-}
-
-/// `El::border_layout`: the border's sides as layout room, each as wide as it draws at `scale`.
-fn lay_out_border(style: &mut CompactStyle, vis: &Visual, scale: f32) {
-    let sides = vis.border_sides.unwrap_or([vis.border_width(); 4]);
-    style.set_border(sides.map(|w| crate::runtime::pixel_snap::line_width(w * scale) / scale));
-}
-
-/// Text, an icon, and a text field's placeholder, caret and selection that weren't given a
-/// colour take the window's foreground ([`Cx::foreground`]), as CSS text takes `color`.
-fn take_foreground(
-    text: &mut Option<crate::cold::SharedBox<TextSpec>>,
-    input: Option<&mut InputSpec>,
-    vis: &mut Visual,
-    foreground: Option<Color>,
-) {
-    let Some(fg) = foreground else { return };
-    if let Some(t) = text && !t.inked && t.color != fg {
-        t.color = fg;
-    }
-    if let Some(i) = input {
-        if !i.placeholder_inked {
-            i.placeholder_color = fg.alpha(0.4);
-        }
-        if !i.caret_inked {
-            i.caret = fg;
-            if i.selection == crate::el::DEFAULT_SELECTION {
-                i.selection = fg.alpha(0.2);
-            }
-        }
-    }
-    if !vis.icon_inked && vis.icon.is_some_and(|(_, c)| c != fg) && let Some((_, c)) = &mut vis.cold_mut().icon {
-        *c = fg;
-    }
-}
-
-/// The `El::hover_motion_within` pair a node goes by: its own, else its anchor's, else its
-/// parent's.
-fn inherit_hover_within(
-    vis: &Visual,
-    above: Option<&crate::el::Anchor>,
-    parent: Option<usize>,
-    nodes: &[Node],
-) -> Option<Rc<(Anim, Anim)>> {
-    vis.hover_within.clone().or_else(|| {
-        above
-            .and_then(|a| nodes.iter().position(|n| n.key.as_ref() == Some(&a.key)))
-            .and_then(|j| nodes[j].hover_within.clone())
-            .or_else(|| parent.and_then(|p| nodes[p].hover_within.clone()))
-    })
-}
-
-#[inline]
-fn node_cold_needed(c: &NodeCold) -> bool {
-    let base = c.trace_name.is_some()
-        || c.trace_namespace.is_some()
-        || c.label.is_some()
-        || !c.live.is_empty()
-        || c.looping.is_some()
-        || c.opacity_motion.is_some()
-        || c.lead.is_some()
-        || c.transition.is_some()
-        || c.matched.is_some()
-        || c.above.is_some()
-        || c.scroll.is_some()
-        || c.scroll_axes != crate::el::ScrollAxes::Y
-        || c.scroll_edges != crate::el::ScrollEdges::default()
-        || c.sticky.is_some()
-        || c.growth.is_some()
-        || c.glide.is_some()
-        || c.a11y != crate::el::A11y::default()
-        || c.pixel_aspect.is_some()
-        || c.aspect_fit.is_some()
-        || c.material.is_some()
-        || c.help.is_some()
-        || c.help_cut
-        || c.help_side.is_some();
-    #[cfg(debug_assertions)]
-    let base = base || c.scroll_source.is_some();
-    base
-}
-
-#[inline]
-fn pack_node_cold(c: NodeCold) -> crate::cold::Cold<NodeCold> {
-    if node_cold_needed(&c) {
-        crate::cold::Cold::from_owned(c)
     } else {
-        crate::cold::Cold::default()
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn flatten_with_buf(
-    el: El,
-    parent: Option<usize>,
-    path_buf: &mut String,
-    index: usize,
-    motion: Spring,
-    in_row: RowLayout,
-    // The parent lays its children out in a row (its main axis is horizontal).
-    parent_row: bool,
-    taffy: &mut LayoutEngine,
-    nodes: &mut Vec<Node>,
-    scale: f32,
-    memo_ctx: &mut memo_reuse::MemoFlattenCtx<'_>,
-) -> (SlotId, bool) {
-    if path_buf.capacity() < path_buf.len() + 128 {
-        path_buf.reserve(128);
-    }
-    flatten_owned(el, parent, path_buf, index, motion, in_row, parent_row, None, taffy, nodes, scale, memo_ctx)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn flatten_owned(
-    el: El,
-    parent: Option<usize>,
-    path_buf: &mut String,
-    index: usize,
-    motion: Spring,
-    in_row: RowLayout,
-    parent_row: bool,
-    parent_sx: Option<ScrollXChild>,
-    taffy: &mut LayoutEngine,
-    nodes: &mut Vec<Node>,
-    scale: f32,
-    memo_ctx: &mut memo_reuse::MemoFlattenCtx<'_>,
-) -> (SlotId, bool) {
-    if parent_sx.is_none()
-        && let Some(slot) = memo_reuse::try_reuse_memo(&el, parent, path_buf, index, motion, in_row, scale, taffy, nodes, memo_ctx)
-    {
-        return (slot, false);
-    }
-    let record_built = parent_sx.is_none().then(|| {
-        let built = el.memo_built().filter(|b| b.reusable && memo_reuse::same_root_el(&el, b))?;
-        let (inherited, hover_within) = memo_reuse::inherited_for(parent, nodes, motion, in_row, scale, memo_ctx.foreground);
-        Some((built.id, inherited, hover_within))
-    }).flatten();
-    let prev_len = path_buf.len();
-    push_segment(path_buf, el.key.as_deref(), index);
-    let me = nodes.len();
-    let (path, id) = resolve_path_and_id(path_buf, me, memo_ctx);
-    let own_motion = el.cold.motion;
-    let motion = own_motion.unwrap_or(motion);
-    let parent_is_stack = parent.is_some_and(|p| nodes[p].growth.is_some());
-    let flags = el.flags;
+        (None, None)
+    };
+    let portal_meta = el_ref
+        .cold
+        .get()
+        .and_then(|c| c.portal.as_deref())
+        .and_then(|p| p.meta.as_ref());
+    let prev_len = t.path_buf.len();
+    let saved_path = if let Some(meta) = portal_meta {
+        let saved = std::mem::take(t.path_buf);
+        super::path::push_portal_root(
+            t.path_buf,
+            &meta.owner_path,
+            meta.slot,
+            el_ref.key.as_deref(),
+        );
+        Some(saved)
+    } else {
+        push_segment(t.path_buf, el_ref.key.as_deref(), index);
+        None
+    };
+    let me = t.nodes.len();
+    let (path, id, old_idx) = resolve_path_and_id(t.path_buf, t.memo_ctx);
+    let old_taffy = old_idx.map(|oi| t.memo_ctx.old_nodes[oi].taffy);
+    let motion = el_ref
+        .cold
+        .motion
+        .or_else(|| portal_meta.and_then(|m| m.owner_motion))
+        .unwrap_or(motion);
+    let parent_is_stack = parent.is_some_and(|p| t.nodes[p].growth.is_some());
+    let flags = el_ref.flags;
     let animate_layout = flags.has(ElFlags::ANIMATE_LAYOUT);
-    let in_row = if el.cold.above.is_some() && (animate_layout || in_row == RowLayout::Horizontal) {
+    let in_row = if (el_ref.cold.above.is_some() || portal_meta.is_some())
+        && (animate_layout || in_row == RowLayout::Horizontal)
+    {
         RowLayout::Free
     } else if animate_layout && in_row == RowLayout::Snaps {
         RowLayout::Horizontal
     } else {
         in_row
     };
-    let instant_changes = flags.has(ElFlags::INSTANT_CHANGES) || parent.is_some_and(|p| nodes[p].instant_changes);
-    let trace_namespace = el.cold.trace_namespace.or_else(|| parent.and_then(|p| nodes[p].trace_namespace));
-    let role = el.role_name();
-    let parent_flow = parent.map_or(crate::el::Flow::Ltr, |p| nodes[p].flow);
-    let (flow, dir_effect) = crate::el::step_direction(parent_flow, crate::el::DirEvent::of(&el));
-    let directed = el.flags.dir().is_some() || parent.is_some_and(|p| nodes[p].directed);
-    let pin = crate::el::Pin::of(&el);
-    let El { handlers, key, mut style, mut vis, vis_flags, mut text, children, memo, mut cold, scale: static_scale, .. } = el;
-    let focus = cold.focus.clone();
-    // Only a text field's element has to own its cold fields here; a memo placeholder shares them.
-    let mut input = if cold.input.is_some() { cold.get_mut_if_some().and_then(|c| c.input.take()) } else { None };
+    let animated_changes = el_ref.cold.animated_changes;
+    let width_leads = el_ref.cold.width_leads;
+    let instant_changes = flags.has(ElFlags::INSTANT_CHANGES)
+        || ((portal_meta.is_some_and(crate::el::PortalMeta::owner_instant_changes)
+            || parent.is_some_and(|p| t.nodes[p].instant_changes()))
+            && !animated_changes);
+    let instant_entrances = el_ref.cold.instant_entrances
+        || portal_meta.is_some_and(crate::el::PortalMeta::owner_instant_entrances)
+        || parent.is_some_and(|p| t.nodes[p].instant_entrances());
+    let trace_namespace = el_ref
+        .cold
+        .trace_namespace
+        .or_else(|| portal_meta.and_then(|m| m.owner_trace_namespace))
+        .or_else(|| parent.and_then(|p| t.nodes[p].trace_namespace));
+    let memo = el_ref
+        .cold
+        .memo_ref()
+        .and_then(|b| b.identity.clone())
+        .or_else(|| {
+            el_ref.cold.get().and_then(|c| {
+                c.expanded_memo
+                    .as_ref()
+                    .and_then(|b| b.identity.clone())
+                    .or_else(|| c.memo_identity.clone())
+            })
+        });
+    let parent_flow = match portal_meta {
+        Some(m) if m.owner_directed() => m.owner_flow,
+        _ => parent.map_or(crate::el::Flow::Ltr, |p| t.nodes[p].flow()),
+    };
+    let (flow, dir_effect) =
+        crate::el::step_direction(parent_flow, crate::el::DirEvent::of(el_ref));
+    let directed = flags.dir().is_some()
+        || portal_meta.is_some_and(crate::el::PortalMeta::owner_directed)
+        || parent.is_some_and(|p| t.nodes[p].directed());
+    let hidden = el_ref.style.is_hidden()
+        || portal_meta.is_some_and(crate::el::PortalMeta::owner_hidden)
+        || parent.is_some_and(|p| t.nodes[p].hidden());
+    let inert = hidden
+        || flags.has(ElFlags::INERT)
+        || portal_meta.is_some_and(crate::el::PortalMeta::owner_inert)
+        || parent.is_some_and(|p| t.nodes[p].inert());
+    let selection_off = crate::el::selection_off(
+        el_ref.cold.selection_enabled,
+        portal_meta.is_some_and(crate::el::PortalMeta::owner_selection_off)
+            || parent.is_some_and(|p| t.nodes[p].selection_off()),
+    );
+    let el_is_secure =
+        el_ref.cold.get().is_some_and(|c| {
+            c.a11y.secure || c.input.as_deref().is_some_and(|i| i.edit.is_secure())
+        }) || el_ref.text.as_deref().is_some_and(|t| t.redacted);
+    let in_secure = el_is_secure
+        || portal_meta.is_some_and(crate::el::PortalMeta::owner_in_secure)
+        || parent.is_some_and(|p| t.nodes[p].in_secure() || t.nodes[p].is_secure());
+    let freeze_while_selected = !in_secure
+        && crate::el::freeze_selected(
+            el_ref.cold.freeze_while_selected,
+            portal_meta.is_some_and(crate::el::PortalMeta::owner_freeze_while_selected)
+                || parent.is_some_and(|p| t.nodes[p].freeze_while_selected()),
+        );
+    let inherited_whole_rows = el_ref.cold.above.is_none()
+        && portal_meta.is_none()
+        && el_ref.cold.scroll.is_none()
+        && parent.is_some_and(|p| t.nodes[p].in_whole_rows());
+    let mirror = dir_effect == crate::el::DirEffect::Mirror;
+    let pin = crate::el::Pin::of(el_ref);
+    let mirror_shadows = mirror && pin == crate::el::Pin::Flowing;
+    let frozen_before = t.memo_ctx.frozen_applied;
+    let mut frozen_live_state: Option<(Option<Box<types::LivePlaceholder>>, Option<u128>)> = None;
+    let (mut s, mut input) = el.new_scratch();
     if let Some(sx) = parent_sx {
-        apply_scroll_x_child(&mut style, sx);
+        apply_scroll_x_child(el.style_mut(&mut s), sx);
     }
-    let (measure, secure_measure) = prepare_text(&mut text, input.as_deref(), scale, directed.then_some(flow));
-    take_foreground(&mut text, input.as_deref_mut(), &mut vis, memo_ctx.foreground);
-    if vis.border_layout { lay_out_border(&mut style, &vis, scale); }
-    if dir_effect == crate::el::DirEffect::Mirror {
-        crate::el::mirror_visual(&mut vis);
-        if let Some(a) = cold.get_mut_if_some().and_then(|c| c.above.as_mut()) { crate::el::mirror_anchor(a); }
+    if inherited_whole_rows && el.as_el().cold.growth.is_some() {
+        let st = el.style(&s);
+        if !st.whole_rows()
+            && st.display() == Display::Flex
+            && st.flex_direction() == FlexDirection::Column
+            && st.flex_wrap() == taffy::style::FlexWrap::NoWrap
+        {
+            el.style_mut(&mut s).set_whole_rows();
+        }
     }
-    let inert = flags.has(ElFlags::INERT) || parent.is_some_and(|p| nodes[p].inert);
-    let hover_within = inherit_hover_within(&vis, cold.above.as_ref(), parent, nodes);
-    let pixel_aspect = vis.pixels.as_ref()
+    let (measure, secure_measure) = {
+        let text = el.text_mut(&mut s);
+        if text.is_some() {
+            let old_text = old_idx
+                .map(|oi| &t.memo_ctx.old_nodes[oi])
+                .filter(|old| old.input.is_none())
+                .and_then(Node::text_spec);
+            let mut m = prepare_text(
+                text,
+                input.as_deref(),
+                old_text,
+                scale,
+                directed.then_some(flow),
+                in_secure,
+            );
+            if let Some(frozen_map) = t.memo_ctx.frozen_texts
+                && let Some(live_state) =
+                    crate::runtime::hooks::apply_frozen_in_flatten(
+                        frozen_map,
+                        path.as_str(),
+                        freeze_while_selected,
+                        in_secure,
+                        selection_off,
+                        inert,
+                        input.is_some(),
+                        t.memo_ctx.committing,
+                        scale,
+                        text,
+                    )
+            {
+                t.memo_ctx.frozen_applied += 1;
+                frozen_live_state = Some(live_state);
+                m = text_measure_key(text.as_deref(), None, scale);
+            }
+            m
+        } else {
+            (None, false)
+        }
+    };
+    if t.memo_ctx.foreground.is_some() {
+        let (text_m, vis_m) = el.text_and_vis_mut(&mut s);
+        take_foreground(text_m, input.as_deref_mut(), vis_m, t.memo_ctx.foreground);
+    }
+    if let Some(link) = el.vis(&s).cold.get().and_then(|v| v.shape_builder.as_deref()).and_then(crate::runtime::hooks::mount_shape_link) {
+        el.vis_mut(&mut s).cold_mut().shape_builder = Some(link);
+    }
+    if el.vis(&s).border_layout {
+        let (style, vis) = el.style_mut_and_vis(&mut s);
+        device::border(style, vis, scale);
+    }
+    if let Some(metrics) = el.as_el().cold.list_disc {
+        device::disc(el.style_mut(&mut s), metrics, scale);
+    }
+    if mirror {
+        crate::el::mirror_visual(el.vis_mut(&mut s), pin);
+        if el
+            .as_el()
+            .text
+            .as_deref()
+            .is_some_and(TextSpec::has_text_gradient)
+            && let Some(t) = el.text_mut(&mut s)
+            && let Some(grad) = t.cold.text_gradient.as_deref_mut()
+        {
+            grad.mirror_x();
+        }
+    }
+    let (hover_within_idx, hover_within_overflow) = inherit_hover_within(
+        el.vis(&s),
+        el.as_el().cold.above.as_ref(),
+        parent,
+        t.nodes,
+        t.memo_ctx.tables,
+    );
+    let pixel_aspect = el
+        .vis(&s)
+        .pixels
+        .as_ref()
         .filter(|_| {
-            let sz = style.size();
-            style.aspect_ratio().is_none() && sz.width.is_auto() != sz.height.is_auto()
+            el.vis(&s).pixels_wrap.is_none() && {
+                let st = el.style(&s);
+                let sz = st.size();
+                st.aspect_ratio().is_none() && sz.width.is_auto() != sz.height.is_auto()
+            }
         })
         .map(pixel_ratio);
-    let picture = pixel_aspect.filter(|&r| r > 0.0).map(|ratio| (ratio, picture_side(&mut style)));
-    if let Some((ratio, Picture::Styled)) = picture { style.set_aspect_ratio(Some(ratio)); }
-    let measure = measure.or(picture.filter(|p| p.1 == Picture::Measured).map(|p| picture_key(p.0)));
-    let aspect_fit = (cold.aspect_fit > 0.0).then(|| {
-        let room = fit_room(&style, parent_row);
-        Box::new((cold.aspect_fit, std::mem::replace(&mut style, room)))
-    });
-    let memo_children = memo.as_ref().map(|b| &b.children);
-    let total_children = memo_children.map_or(0, |m| m.children.len()) + children.len();
-    let child_sx = if cold.scroll.is_some() && cold.scroll_axes.x() {
-        let scroll_axes = cold.scroll_axes;
-        if total_children == 1 {
-            style.set_flex_direction(FlexDirection::Row);
-            Some(ScrollXChild::Single { vertical: scroll_axes.y() })
-        } else {
-            if !scroll_axes.y() {
-                style.set_flex_direction(FlexDirection::Row);
-            }
-            Some(ScrollXChild::Many { vertical: scroll_axes.y() })
-        }
-    } else {
-        None
-    };
-    let time_scale = cold.time_scale;
-    let cold = if cold.is_empty() && trace_namespace.is_none() && pixel_aspect.is_none() && aspect_fit.is_none() {
-        crate::cold::Cold::default()
-    } else {
-        let c = cold.into_owned();
-        pack_node_cold(NodeCold {
-            trace_name: c.trace_name,
-            trace_namespace,
-            label: c.label,
-            live: c.live,
-            run_layout: None,
-            live_text_seen: None,
-            looping: c.looping,
-            opacity_motion: c.opacity_motion,
-            lead: c.lead,
-            transition: c.transition,
-            matched: c.matched.map(|id| (id, own_motion)),
-            above: c.above,
-            scroll: c.scroll,
-            scroll_axes: c.scroll_axes,
-            scroll_edges: c.scroll_edges,
-            sticky: c.sticky,
-            growth: c.growth,
-            glide: c.glide,
-            a11y: c.a11y,
-            pixel_aspect,
-            aspect_fit,
-            material: c.material,
-            help: c.help,
-            help_cut: c.help_cut,
-            help_side: c.help_side,
-            #[cfg(debug_assertions)]
-            scroll_source: c.scroll_source,
+    let picture = pixel_aspect
+        .filter(|&r| r > 0.0)
+        .map(|ratio| (ratio, picture_side(el.style_mut(&mut s))));
+    if let Some((ratio, Picture::Styled)) = picture {
+        el.style_mut(&mut s).set_aspect_ratio(Some(ratio));
+    }
+    let measure = measure.or(picture
+        .filter(|p| p.1 == Picture::Measured)
+        .map(|p| picture_key(p.0)));
+    let aspect_fit = {
+        let af = el.as_el().cold.aspect_fit;
+        (af > 0.0).then(|| {
+            let room = fit_room(el.style(&s), parent_row);
+            Box::new((af, el.replace_style(&mut s, room)))
         })
     };
-    nodes.push(Node {
+    let child_sx = {
+        let r = el.as_el();
+        let c = &*r.cold;
+        if c.scroll.is_some() && c.scroll_axes.x() {
+            let scroll_axes = c.scroll_axes;
+            let total_children =
+                r.cold.memo_ref().map_or(0, |b| b.children.children.len()) + r.children.len();
+            if total_children == 1 {
+                el.style_mut(&mut s).set_flex_direction(FlexDirection::Row);
+                Some(ScrollXChild::Single {
+                    vertical: scroll_axes.y(),
+                })
+            } else {
+                if !scroll_axes.y() {
+                    el.style_mut(&mut s).set_flex_direction(FlexDirection::Row);
+                }
+                Some(ScrollXChild::Many {
+                    vertical: scroll_axes.y(),
+                })
+            }
+        } else {
+            None
+        }
+    };
+    let el_r = el.as_el();
+    let role_tag = el_r.role;
+    let custom_role = (role_tag == crate::el::RoleTag::CUSTOM).then(|| el_r.role_name());
+    let vis_flags = el_r.vis_flags;
+    let static_scale = el_r.scale;
+    let time_scale = el_r.cold.time_scale;
+    let option_as_alt = el_r.cold.option_as_alt;
+    let ime_purpose = el_r.cold.ime_purpose;
+    let window_drag = el_r.window_drag_mode();
+    let virtual_list = el_r.cold.virtual_estimate.is_some();
+    let virtual_items = el_r.cold.virtual_items.is_some();
+    let mut focus = el_r.cold.focus.clone();
+    if (focus.disabled || focus.opt_out) && (focus.enabled || !focus.opt_out) {
+        let f = &mut *focus;
+        f.enabled = false;
+        f.opt_out = true;
+    }
+    let on_path = el_r.cold.get().and_then(|c| c.on_path.clone());
+    let child_count = if on_path.is_some() {
+        el_r.cold
+            .memo_ref()
+            .map_or(0, |b| b.children.children.len())
+            + el_r.children.len()
+    } else {
+        0
+    };
+    if parent.is_some()
+        && let Some(c) = el.as_el().cold.get()
+        && !c.live.is_empty()
+    {
+        let mut live_w: Option<Dimension> = None;
+        let mut live_h: Option<Dimension> = None;
+        let prev_old = (t.memo_ctx.committing && !t.memo_ctx.lands)
+            .then(|| old_idx.map(|oi| &t.memo_ctx.old_nodes[oi]))
+            .flatten();
+        for b in &c.live {
+            let is_height = match b.property {
+                crate::live::Property::Width => false,
+                crate::live::Property::Height => true,
+                _ => continue,
+            };
+            // Keep an in-flight smoothed spring's last laid-out Taffy length across unrelated commits
+            // (and debug live_only checks) instead of jumping to its resting target.
+            let dim = if b.enter.is_some()
+                && let Some(old) = prev_old
+                && old.cold.get().is_some_and(|oc| {
+                    oc.live.iter().any(|pb| {
+                        pb.property == b.property && std::sync::Arc::ptr_eq(&pb.source, &b.source)
+                    })
+                }) {
+                let sz = t.taffy.style(old.taffy).size();
+                Some(if is_height { sz.height } else { sz.width })
+            } else {
+                let raw = match t.memo_ctx.live_clock {
+                    Some((clock, now)) => Some(b.peek_f32_at(clock, now)),
+                    None => b.peek_f32(),
+                };
+                raw.and_then(super::live_size::sanitize_live_size)
+                    .map(length)
+            };
+            if is_height {
+                live_h = dim;
+            } else {
+                live_w = dim;
+            }
+        }
+        if let Some(w) = live_w {
+            el.style_mut(&mut s).set_width(w);
+        }
+        if let Some(h) = live_h {
+            el.style_mut(&mut s).set_height(h);
+        }
+    }
+    let retained_siblings_built = (parent_sx.is_none()
+        && child_sx.is_none()
+        && on_path.is_none()
+        && t.memo_ctx.retained.is_some())
+    .then(|| {
+        el.as_el()
+            .cold
+            .get()
+            .and_then(|c| c.expanded_memo.as_ref())
+            .filter(|b| b.retained_siblings.is_some())
+            .cloned()
+    })
+    .flatten();
+    let (key, mut handlers, mut text, vis, cold, style, children) = el.finish(s);
+    if selection_off {
+        crate::el::apply_selection_off(&mut text, &mut handlers);
+    }
+    let (extra_children, scroll_chrome) = if let Some(bind) = on_path {
+        let mut patch = crate::el::PathBind::default();
+        bind(&path, &mut patch);
+        merge_path_handlers(&mut handlers, &mut patch);
+        (patch.children, patch.scroll_chrome)
+    } else {
+        (Vec::new(), None)
+    };
+    let in_flow = {
+        let st = style.as_ref();
+        !matches!(st.position(), Position::Absolute | Position::Fixed)
+            && st.display() != Display::None
+    };
+    let in_whole_rows = inherited_whole_rows || style.as_ref().whole_rows_column();
+    let layout_flags = types::NodeLayoutFlags::from_style(style.as_ref());
+    let (motion_idx, motion_overflow) = t.memo_ctx.tables.intern_motion(motion);
+    let cold = if E::cold_is_empty(&cold)
+        && custom_role.is_none()
+        && trace_namespace.is_none()
+        && memo.is_none()
+        && window_drag == crate::el::WindowDrag::None
+        && ime_purpose == crate::ImePurpose::Normal
+        && motion_overflow.is_none()
+        && hover_within_overflow.is_none()
+        && pixel_aspect.is_none()
+        && aspect_fit.is_none()
+        && input.is_none()
+        && scroll_chrome.is_none()
+        && focus.is_empty()
+        && static_scale.to_bits() == 1.0f32.to_bits()
+        && time_scale.to_bits() == 1.0f32.to_bits()
+    {
+        crate::cold::Cold::default()
+    } else {
+        E::pack_cold(
+            cold,
+            ColdMeta {
+                custom_role,
+                trace_namespace,
+                memo,
+                window_drag,
+                ime_purpose,
+                motion_overflow,
+                hover_within_overflow,
+                mirror,
+                mirror_shadows,
+                pixel_aspect,
+                aspect_fit,
+                input,
+                focus,
+                static_scale,
+                time_scale,
+                scroll_chrome,
+            },
+        )
+    };
+    let mut node_flags = types::NodeFlags::default();
+    node_flags.set_in_row(in_row);
+    node_flags.set(types::NodeFlags::WIDTH_LEADS, width_leads);
+    node_flags.set(types::NodeFlags::INSTANT_CHANGES, instant_changes);
+    node_flags.set(types::NodeFlags::ANIMATED_CHANGES, animated_changes);
+    node_flags.set(types::NodeFlags::INSTANT_ENTRANCES, instant_entrances);
+    node_flags.set(types::NodeFlags::STREAMING, flags.has(ElFlags::STREAMING));
+    node_flags.set(types::NodeFlags::WHOLE, flags.has(ElFlags::WHOLE));
+    node_flags.set(types::NodeFlags::DIRECTED, directed);
+    node_flags.set_pin(pin);
+    node_flags.set(
+        types::NodeFlags::VIRTUAL_MOUNT,
+        flags.has(ElFlags::VIRTUAL_MOUNT),
+    );
+    node_flags.set(types::NodeFlags::VIRTUAL_LIST, virtual_list);
+    node_flags.set(types::NodeFlags::VIRTUAL_ITEMS, virtual_items);
+    node_flags.set(
+        types::NodeFlags::SELECTION_GROUP,
+        flags.has(ElFlags::SELECTION_GROUP),
+    );
+    node_flags.set(types::NodeFlags::HIDDEN, hidden);
+    node_flags.set(types::NodeFlags::INERT, inert);
+    node_flags.set_flow(flow);
+    node_flags.set(types::NodeFlags::IN_WHOLE_ROWS, in_whole_rows);
+    node_flags.set(types::NodeFlags::IME_CURSOR, flags.has(ElFlags::IME_CURSOR));
+    node_flags.set_ime_option_as_alt(option_as_alt);
+    node_flags.set(types::NodeFlags::SELECTION_OFF, selection_off);
+    node_flags.set(types::NodeFlags::IN_FLOW, in_flow);
+    node_flags.set(types::NodeFlags::REBUILT, true);
+    node_flags.set(types::NodeFlags::REPAINTED, true);
+    node_flags.set(
+        types::NodeFlags::FREEZE_WHILE_SELECTED,
+        freeze_while_selected,
+    );
+    node_flags.set(types::NodeFlags::IN_SECURE, in_secure);
+    t.nodes.push(Node {
         id,
         path,
         key,
-        role,
-        parent,
-        taffy: SlotId(0),
-        text,
-        text_layout: None,
-        elided: None,
-        input,
-        focus,
         handlers,
-        cold,
+        cold: types::NodeColdSlot::from_parts(text.map(types::NodeText::new), cold),
         vis,
-        vis_flags,
-        hover_within,
         target: [0.0; 4],
         local: MRect::ZERO,
-        inset: [0.0; 4],
-        motion,
-        static_scale,
-        time_scale,
-        in_row,
-        width_leads: flags.has(ElFlags::WIDTH_LEADS),
-        instant_changes,
-        streaming: flags.has(ElFlags::STREAMING),
-        whole: flags.has(ElFlags::WHOLE),
-        inert,
-        flow,
-        directed,
-        pin,
-        scale_track: false,
-        group_fade: false,
-        virtual_mount: flags.has(ElFlags::VIRTUAL_MOUNT),
-        selection_group: flags.has(ElFlags::SELECTION_GROUP),
-        window_drag: flags.window_drag(),
-        ime_cursor: flags.has(ElFlags::IME_CURSOR),
-        moved_stub: false,
+        taffy: SlotId(0),
+        epoch: crate::runtime::paint_keep::next_epoch(),
+        flags: node_flags,
+        parent_idx: types::ParentIdx::from_option(parent),
+        role_tag,
+        vis_flags,
+        hover_within_idx,
+        motion_idx,
+        inset_idx: types::NodeTables::ZERO_INSET,
+        layout_flags,
     });
+    if let Some((live_placeholder, live_text_seen)) = frozen_live_state
+        && (live_placeholder.is_some() || live_text_seen.is_some())
+    {
+        let rare = t.nodes[me].cold_mut().rare_mut();
+        rare.live_placeholder = live_placeholder;
+        rare.live_text_seen = live_text_seen;
+    }
+    if t.nodes[me].focus.caret_browsing
+        && !t.nodes[me].focus.opt_out
+        && !selection_off
+        && t.nodes[me].input.is_none()
+        && (t.nodes[me].selection_group()
+            || t.nodes[me]
+                .text()
+                .is_some_and(|t| t.selectable && !t.redacted))
+    {
+        t.nodes[me].cold_mut().focus.enabled = true;
+    }
     let child_in_row = match in_row {
-        RowLayout::Free if parent_is_stack => if animate_layout { RowLayout::Horizontal } else { RowLayout::Snaps },
+        RowLayout::Free if parent_is_stack => {
+            if animate_layout {
+                RowLayout::Horizontal
+            } else {
+                RowLayout::Snaps
+            }
+        }
         r => r,
     };
-    let row = matches!(style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
-    let child_mark = taffy.begin_children();
-    let mut children_dirty = false;
-    let shared_len = memo_children.as_ref().map_or(0, |m| m.children.len());
-    if let Some(shared) = &memo_children {
-        for (i, c) in shared.children.iter().enumerate() {
-            let (kid, kid_dirty) = flatten_ref(c, Some(me), path_buf, i, motion, child_in_row, row, child_sx, taffy, nodes, scale, memo_ctx);
-            taffy.push_child(kid);
-            children_dirty |= kid_dirty;
+    let row = matches!(
+        style.as_ref().flex_direction(),
+        FlexDirection::Row | FlexDirection::RowReverse
+    );
+    let attach_taffy = t.nodes[me].text().is_none_or(|t| {
+        t.cold.inline_boxes.is_empty()
+            && t.cold.trailing_last_line.is_none()
+            && t.cold.line_widgets.is_empty()
+    });
+    let child_mark = t.taffy.begin_children();
+    let env = ChildEnv {
+        me,
+        motion,
+        in_row: child_in_row,
+        row,
+        sx: child_sx,
+        attach_taffy,
+    };
+    let mut children_dirty = E::flatten_children(children, env, t, retained_siblings_built);
+    for (k, extra) in extra_children.into_iter().enumerate() {
+        let (kid, kid_dirty) = flatten_owned(extra, env.place(child_count + k), t);
+        if attach_taffy {
+            t.taffy.push_child(kid);
         }
-    }
-    for (j, c) in children.into_iter().enumerate() {
-        let (kid, kid_dirty) = flatten_owned(c, Some(me), path_buf, shared_len + j, motion, child_in_row, row, child_sx, taffy, nodes, scale, memo_ctx);
-        taffy.push_child(kid);
         children_dirty |= kid_dirty;
     }
-    path_buf.truncate(prev_len);
-    let (slot, dirty) = taffy.sync_node(id.0, me as u32, style, measure, secure_measure, child_mark, children_dirty);
-    nodes[me].taffy = slot;
-    if let Some((built_id, inherited, hover_within)) = record_built {
-        memo_ctx.pending.push(memo_reuse::PendingFlat {
-            built_id,
-            start: me,
-            len: nodes.len() - me,
-            inherited,
-            hover_within,
-        });
+    if let Some(saved) = saved_path {
+        *t.path_buf = saved;
+    } else {
+        t.path_buf.truncate(prev_len);
+    }
+    let force_measure_dirty = secure_measure
+        || t.nodes[me]
+            .text_spec()
+            .is_some_and(inline::has_auto_line_widgets);
+    let (slot, dirty) = t.taffy.sync_node_hinted(
+        id.0,
+        old_taffy,
+        me as u32,
+        style.into_owned(),
+        measure,
+        force_measure_dirty,
+        child_mark,
+        children_dirty,
+    );
+    t.nodes[me].taffy = slot;
+    let needs_row_check = record_list.is_some()
+        || record_built
+            .as_ref()
+            .is_some_and(|(_, expanded, ..)| *expanded);
+    let rows_reusable = !needs_row_check || memo_reuse::nodes_reusable(&t.nodes[me..]);
+    if rows_reusable && t.memo_ctx.frozen_applied == frozen_before {
+        if let Some((built_id, _, inherited, hover_within)) = record_built {
+            t.memo_ctx.pending.push(memo_reuse::PendingFlat {
+                target: memo_reuse::FlatTarget::Memo(built_id),
+                start: me,
+                len: t.nodes.len() - me,
+                inherited,
+                hover_within,
+            });
+        }
+        if let Some((list_id, inherited, hover_within)) = record_list {
+            t.memo_ctx.pending.push(memo_reuse::PendingFlat {
+                target: memo_reuse::FlatTarget::List(list_id),
+                start: me,
+                len: t.nodes.len() - me,
+                inherited,
+                hover_within,
+            });
+        }
     }
     (slot, dirty)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn flatten_ref(
-    el: &El,
-    parent: Option<usize>,
-    path_buf: &mut String,
-    index: usize,
-    motion: Spring,
-    in_row: RowLayout,
-    parent_row: bool,
-    parent_sx: Option<ScrollXChild>,
-    taffy: &mut LayoutEngine,
-    nodes: &mut Vec<Node>,
-    scale: f32,
-    memo_ctx: &mut memo_reuse::MemoFlattenCtx<'_>,
-) -> (SlotId, bool) {
-    if parent_sx.is_none()
-        && let Some(slot) = memo_reuse::try_reuse_memo(el, parent, path_buf, index, motion, in_row, scale, taffy, nodes, memo_ctx)
-    {
-        return (slot, false);
-    }
-    let record_built = parent_sx.is_none().then(|| {
-        let built = el.memo_built().filter(|b| b.reusable && memo_reuse::same_root_el(el, b))?;
-        let (inherited, hover_within) = memo_reuse::inherited_for(parent, nodes, motion, in_row, scale, memo_ctx.foreground);
-        Some((built.id, inherited, hover_within))
-    }).flatten();
-    let prev_len = path_buf.len();
-    push_segment(path_buf, el.key.as_deref(), index);
-    let me = nodes.len();
-    let (path, id) = resolve_path_and_id(path_buf, me, memo_ctx);
-    let own_motion = el.cold.motion;
-    let motion = own_motion.unwrap_or(motion);
-    let parent_is_stack = parent.is_some_and(|p| nodes[p].growth.is_some());
-    let flags = el.flags;
-    let animate_layout = flags.has(ElFlags::ANIMATE_LAYOUT);
-    let in_row = if el.cold.above.is_some() && (animate_layout || in_row == RowLayout::Horizontal) {
-        RowLayout::Free
-    } else if animate_layout && in_row == RowLayout::Snaps {
-        RowLayout::Horizontal
-    } else {
-        in_row
-    };
-    let instant_changes = flags.has(ElFlags::INSTANT_CHANGES) || parent.is_some_and(|p| nodes[p].instant_changes);
-    let trace_namespace = el.cold.trace_namespace.or_else(|| parent.and_then(|p| nodes[p].trace_namespace));
-    let mut style: Cow<'_, CompactStyle> = Cow::Borrowed(&el.style);
-    if let Some(sx) = parent_sx {
-        apply_scroll_x_child(style.to_mut(), sx);
-    }
-    let c = &*el.cold;
-    let mut text = el.text.clone();
-    let mut input = c.input.clone();
-    let parent_flow = parent.map_or(crate::el::Flow::Ltr, |p| nodes[p].flow);
-    let (flow, dir_effect) = crate::el::step_direction(parent_flow, crate::el::DirEvent::of(el));
-    let directed = el.flags.dir().is_some() || parent.is_some_and(|p| nodes[p].directed);
-    let (measure, secure_measure) = prepare_text(&mut text, input.as_deref(), scale, directed.then_some(flow));
-    let inert = flags.has(ElFlags::INERT) || parent.is_some_and(|p| nodes[p].inert);
-    let mut vis = el.vis.clone();
-    take_foreground(&mut text, input.as_deref_mut(), &mut vis, memo_ctx.foreground);
-    if vis.border_layout { lay_out_border(style.to_mut(), &vis, scale); }
-    if dir_effect == crate::el::DirEffect::Mirror { crate::el::mirror_visual(&mut vis); }
-    let hover_within = inherit_hover_within(&vis, c.above.as_ref(), parent, nodes);
-    let pixel_aspect = vis.pixels.as_ref()
-        .filter(|_| {
-            let sz = style.size();
-            style.aspect_ratio().is_none() && sz.width.is_auto() != sz.height.is_auto()
-        })
-        .map(pixel_ratio);
-    let picture = pixel_aspect.filter(|&r| r > 0.0).map(|ratio| (ratio, picture_side(style.to_mut())));
-    if let Some((ratio, Picture::Styled)) = picture { style.to_mut().set_aspect_ratio(Some(ratio)); }
-    let measure = measure.or(picture.filter(|p| p.1 == Picture::Measured).map(|p| picture_key(p.0)));
-    let aspect_fit = if c.aspect_fit > 0.0 {
-        let room = fit_room(&style, parent_row);
-        let orig = std::mem::replace(&mut style, Cow::Owned(room)).into_owned();
-        Some(Box::new((c.aspect_fit, orig)))
-    } else {
-        None
-    };
-    let total_children = el.memo.as_ref().map_or(0, |m| m.children.children.len()) + el.children.len();
-    let child_sx = if c.scroll.is_some() && c.scroll_axes.x() {
-        if total_children == 1 {
-            style.to_mut().set_flex_direction(FlexDirection::Row);
-            Some(ScrollXChild::Single { vertical: c.scroll_axes.y() })
-        } else {
-            if !c.scroll_axes.y() {
-                style.to_mut().set_flex_direction(FlexDirection::Row);
-            }
-            Some(ScrollXChild::Many { vertical: c.scroll_axes.y() })
-        }
-    } else {
-        None
-    };
-    let cold = if el.cold.is_empty() && trace_namespace.is_none() && pixel_aspect.is_none() && aspect_fit.is_none() {
-        crate::cold::Cold::default()
-    } else {
-        pack_node_cold(NodeCold {
-            trace_name: c.trace_name,
-            trace_namespace,
-            label: c.label.clone(),
-            live: c.live.clone(),
-            run_layout: None,
-            live_text_seen: None,
-            looping: c.looping.clone(),
-            opacity_motion: c.opacity_motion.clone(),
-            lead: c.lead,
-            transition: c.transition.clone(),
-            matched: c.matched.as_ref().map(|id| (id.clone(), own_motion)),
-            above: c.above.clone().map(|mut a| {
-                if dir_effect == crate::el::DirEffect::Mirror { crate::el::mirror_anchor(&mut a); }
-                a
-            }),
-            scroll: c.scroll,
-            scroll_axes: c.scroll_axes,
-            scroll_edges: c.scroll_edges,
-            sticky: c.sticky.clone(),
-            growth: c.growth.clone(),
-            glide: c.glide,
-            a11y: c.a11y.clone(),
-            pixel_aspect,
-            aspect_fit,
-            material: c.material,
-            help: c.help.clone(),
-            help_cut: c.help_cut,
-            help_side: c.help_side,
-            #[cfg(debug_assertions)]
-            scroll_source: c.scroll_source,
-        })
-    };
-    nodes.push(Node {
-        id,
-        path,
-        key: el.key.clone(),
-        role: el.role_name(),
-        parent,
-        taffy: SlotId(0),
-        text,
-        text_layout: None,
-        elided: None,
-        input,
-        focus: c.focus.clone(),
-        handlers: el.handlers.clone(),
-        cold,
-        vis,
-        vis_flags: el.vis_flags,
-        hover_within,
-        target: [0.0; 4],
-        local: MRect::ZERO,
-        inset: [0.0; 4],
-        motion,
-        static_scale: el.scale,
-        time_scale: c.time_scale,
-        in_row,
-        width_leads: flags.has(ElFlags::WIDTH_LEADS),
-        instant_changes,
-        streaming: flags.has(ElFlags::STREAMING),
-        whole: flags.has(ElFlags::WHOLE),
-        inert,
-        flow,
-        directed,
-        pin: crate::el::Pin::of(el),
-        scale_track: false,
-        group_fade: false,
-        virtual_mount: flags.has(ElFlags::VIRTUAL_MOUNT),
-        selection_group: flags.has(ElFlags::SELECTION_GROUP),
-        window_drag: flags.window_drag(),
-        ime_cursor: flags.has(ElFlags::IME_CURSOR),
-        moved_stub: false,
-    });
-    let child_in_row = match in_row {
-        RowLayout::Free if parent_is_stack => if animate_layout { RowLayout::Horizontal } else { RowLayout::Snaps },
-        r => r,
-    };
-    let row = matches!(style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
-    let child_mark = taffy.begin_children();
-    let mut children_dirty = false;
-    for (i, c) in el.all_children().enumerate() {
-        let (kid, kid_dirty) = flatten_ref(c, Some(me), path_buf, i, motion, child_in_row, row, child_sx, taffy, nodes, scale, memo_ctx);
-        taffy.push_child(kid);
-        children_dirty |= kid_dirty;
-    }
-    path_buf.truncate(prev_len);
-    let (slot, dirty) = taffy.sync_node(id.0, me as u32, style.into_owned(), measure, secure_measure, child_mark, children_dirty);
-    nodes[me].taffy = slot;
-    if let Some((built_id, inherited, hover_within)) = record_built {
-        memo_ctx.pending.push(memo_reuse::PendingFlat {
-            built_id,
-            start: me,
-            len: nodes.len() - me,
-            inherited,
-            hover_within,
-        });
-    }
-    (slot, dirty)
-}
+#[cfg(test)]
+#[path = "flatten_tests.rs"]
+mod flatten_tests;

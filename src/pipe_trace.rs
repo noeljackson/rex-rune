@@ -1,29 +1,5 @@
-//! `REX_TRACE_PIPE=1`: a line on stderr for every step by which terminal output becomes a
-//! frame the UI holds, so a frozen window can be read as a sequence rather than a snapshot.
-//!
-//! Three links, one line each:
-//!
-//!   `frame`    the host worker stored a new frame for a block            (connection.rs)
-//!   `wake`     it asked the UI to refresh that block, with the model's revision
-//!   `wake!full` it could not: the block's one-slot wake channel already held a wake
-//!   `refresh`  the UI thread copied a frame into its terminal, `new` or `same`  (term.rs)
-//!
-//! A healthy run alternates `frame` and `refresh ... new` for a block that is producing
-//! output. What a freeze looks like is the question this trace exists to answer; the shapes
-//! to look for:
-//!   - `frame` lines continuing for a block with no `refresh` after them: the UI never
-//!     copied (the wake thread is stuck, or `handle.update` is not running the closure);
-//!   - `refresh ... same` in a long run: the UI is copying, but the frame it finds is the one
-//!     it already had (the worker's frames are not reaching the model it reads);
-//!   - nothing at all for a block the server is writing to: the worker is not producing
-//!     frames.
-//!
-//! `wake!full` is normal in bursts and loses nothing: a wake left in the slot is consumed
-//! after whatever frame was stored, so the next copy sees it. It is logged because a long
-//! run of only `wake!full` would show the UI thread not draining.
-//!
-//! The last [`KEEP`] events are always kept in memory, and a stall report (`stall.rs`) carries
-//! them, so a freeze leaves its last steps even when stderr goes nowhere (a desktop launch).
+//! Recent events a stall report carries (`stall.rs`): the last [`KEEP`] are always kept in
+//! memory, so a freeze leaves its last steps even when stderr goes nowhere (a desktop launch).
 //! `REX_TRACE_PIPE` (anything but `0`) also prints every line to stderr.
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -37,12 +13,6 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 /// Events kept in memory for a stall report.
 pub const KEEP: usize = 400;
 static RECENT: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
-
-/// Whether events are recorded: always, so callers may skip work only for a detail no one
-/// will read. Printing is [`printing`].
-pub fn enabled() -> bool {
-    true
-}
 
 /// Whether events are also printed to stderr. Read once; the variable is not looked at again.
 pub fn printing() -> bool {
@@ -77,9 +47,4 @@ pub fn event(what: &str, detail: impl std::fmt::Display) {
         recent.pop_front();
     }
     recent.push_back(line);
-}
-
-/// `block` shortened to what tells blocks apart: the last segment of its ID.
-pub fn block(id: &str) -> &str {
-    id.rsplit(':').next().unwrap_or(id)
 }

@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
 """A missing/refused default socket must never cause the client to execute Rex.
 
-Build rex-probe first. Isolated runtime and a sentinel rex on PATH; no real server
-is started, stopped, or reconfigured by this regression check.
+The probe is built from this checkout first unless REX_PROBE names one (scripts/rex_probe.py).
+Isolated runtime and a sentinel rex on PATH; no real server is started, stopped, or
+reconfigured by this regression check.
 """
 import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
-PROBE = Path(os.environ.get("REX_PROBE", ROOT / "target/debug/rex-probe")).resolve()
+# The shared helper beside this script, also under `python3 -P` or runpy.
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+import rex_probe
 
 
 def main():
+    probe = rex_probe.resolve()
     with tempfile.TemporaryDirectory(prefix="rex-client-only-") as directory:
         work = Path(directory)
         runtime = work / "runtime"
@@ -31,7 +37,7 @@ def main():
             if stale:
                 with socket.socket(socket.AF_UNIX) as listener:
                     listener.bind(str(sock))
-            result = subprocess.run([str(PROBE)], env=env, capture_output=True, text=True, timeout=15)
+            result = subprocess.run([str(probe)], env=env, capture_output=True, text=True, timeout=15)
             assert result.returncode != 0, "Unexpected server connection"
             expected = "Connection refused" if stale else "No such file or directory"
             assert expected in result.stderr, result.stderr

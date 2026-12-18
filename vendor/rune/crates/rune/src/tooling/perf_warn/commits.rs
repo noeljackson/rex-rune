@@ -6,7 +6,7 @@
 //! read that moved.
 
 #[cfg(debug_assertions)]
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 /// Committing frames one source may take in a scroll, and the share of the scroll's frames
 /// (one in this many), before it warns. A list loading its next page commits a few times.
@@ -57,11 +57,11 @@ struct Meter {
     sources: Vec<Source>,
     /// Frames of the scroll underway, and how many of them each site committed.
     frames: u32,
-    counts: HashMap<String, u32>,
-    /// Frames in a row that committed and asked for an instant scroll.
+    counts: FxHashMap<String, u32>,
+    /// Frames in a row that ran the view and asked for an instant scroll.
     instant: u32,
     /// The elements each hover handler committed for, by where it was set, until it warns.
-    hover_rows: HashMap<&'static std::panic::Location<'static>, Vec<String>>,
+    hover_rows: FxHashMap<&'static std::panic::Location<'static>, Vec<String>>,
 }
 
 impl CommitMeter {
@@ -73,19 +73,15 @@ impl CommitMeter {
     }
 
     /// Handler `name` on the element at `path`, set at `at`, asked for a commit.
-    #[inline(always)]
-    #[cfg_attr(not(debug_assertions), allow(unused_variables))]
+    #[cfg(debug_assertions)]
     pub(crate) fn handler(&mut self, name: &'static str, path: Option<&str>, at: Option<&'static std::panic::Location<'static>>) {
-        #[cfg(debug_assertions)]
-        {
-            let site = match (at, path) {
-                (Some(at), _) => format!("{name} {at}"),
-                (None, Some(path)) => super::handler_site(name, path),
-                (None, None) => name.to_owned(),
-            };
-            if let (Some(at), Some(path), "on_hover" | "on_hover_change") = (at, path, name) { self.hover_row(name, at, path); }
-            self.meter.sources.push(Source { site, cause: Cause::Handler(name), subject: path.map(str::to_owned), at });
-        }
+        let site = match (at, path) {
+            (Some(at), _) => format!("{name} {at}"),
+            (None, Some(path)) => super::handler_site(name, path),
+            (None, None) => name.to_owned(),
+        };
+        if let (Some(at), Some(path), "on_hover" | "on_hover_change") = (at, path, name) { self.hover_row(name, at, path); }
+        self.meter.sources.push(Source { site, cause: Cause::Handler(name), subject: path.map(str::to_owned), at });
     }
 
     #[cfg(debug_assertions)]
@@ -104,43 +100,48 @@ impl CommitMeter {
     /// A view's layout read of `key`, made at `at`, moved, so the view runs again.
     #[cfg(debug_assertions)]
     pub(crate) fn read(&mut self, key: &str, at: Option<&'static std::panic::Location<'static>>) {
-        self.meter.sources.push(Source { site: format!("read {key}"), cause: Cause::Read, subject: Some(key.to_owned()), at });
+        self.meter.sources.push(Source { site: ["read ", key].concat(), cause: Cause::Read, subject: Some(key.to_owned()), at });
     }
 
     /// The frame's commits are done. `scrolling`: a hand, momentum or a glide moves a viewport;
-    /// `committed`: the frame committed; `instant`: the viewport an instant scroll this frame
+    /// `committed`: the frame ran the view; `instant`: the viewport an instant scroll this frame
     /// asked to move, if any.
-    #[inline(always)]
-    #[cfg_attr(not(debug_assertions), allow(unused_variables))]
+    #[cfg(debug_assertions)]
     pub(crate) fn frame_ends(&mut self, scrolling: bool, committed: bool, instant: Option<&str>) {
-        #[cfg(debug_assertions)]
-        {
-            let m = &mut self.meter;
-            let sources = std::mem::take(&mut m.sources);
-            match instant.filter(|_| committed) {
-                Some(key) => {
-                    m.instant += 1;
-                    if m.instant == INSTANT_FRAMES { super::warn_once(format!("instant scroll {key}"), || instant_message(key)); }
-                }
-                None => m.instant = 0,
+        let m = &mut self.meter;
+        let sources = std::mem::take(&mut m.sources);
+        match instant.filter(|_| committed) {
+            Some(key) => {
+                m.instant += 1;
+                if m.instant == INSTANT_FRAMES { super::warn_once(["instant scroll ", key].concat(), || instant_message(key)); }
             }
-            if !scrolling {
-                m.frames = 0;
-                m.counts.clear();
-                return;
-            }
-            m.frames += 1;
-            if !committed { return; }
-            let mut seen: Vec<&str> = Vec::new();
-            for s in &sources {
-                if seen.contains(&s.site.as_str()) { continue; }
-                seen.push(&s.site);
-                let count = m.counts.entry(s.site.clone()).or_default();
-                *count += 1;
-                if *count >= COMMITS && *count * SHARE >= m.frames {
-                    let (count, frames) = (*count, m.frames);
-                    super::warn_once(format!("scroll commit {}", s.site), || message(s, count, frames));
+            None => m.instant = 0,
+        }
+        if !scrolling {
+            m.frames = 0;
+            m.counts.clear();
+            return;
+        }
+        m.frames += 1;
+        if !committed { return; }
+        let mut seen: Vec<&str> = Vec::with_capacity(sources.len());
+        for s in &sources {
+            if seen.contains(&s.site.as_str()) { continue; }
+            seen.push(&s.site);
+            // Probe by `&str` first: only a site's first committing frame clones its name.
+            let count = match m.counts.get_mut(s.site.as_str()) {
+                Some(count) => {
+                    *count += 1;
+                    *count
                 }
+                None => {
+                    m.counts.insert(s.site.clone(), 1);
+                    1
+                }
+            };
+            if count >= COMMITS && count * SHARE >= m.frames {
+                let frames = m.frames;
+                super::warn_once(["scroll commit ", s.site.as_str()].concat(), || message(s, count, frames));
             }
         }
     }
@@ -158,12 +159,20 @@ fn message(s: &Source, count: u32, frames: u32) -> String {
              `El::on_scroll_offset` and live values"),
         Cause::Read => {
             let window = crate::runtime::window_read_key(subject);
+            let anchor = crate::runtime::anchor_read_key(subject);
             let at = s.at.map_or_else(String::new, |at| format!(" at {at}"));
-            let read = match window {
-                Some(key) => format!("the view's `Cx::window_layout` read of {key:?}{at}"),
-                None => format!("the view's layout read of {subject:?}{at}"),
+            let read = match (window, anchor) {
+                (Some(key), _) => match crate::runtime::split_scoped_key(key) {
+                    (Some(scope), target) => format!("the view's `Cx::window_layout_in` read of {target:?} in {scope:?}{at}"),
+                    (None, key) => format!("the view's `Cx::window_layout` read of {key:?}{at}"),
+                },
+                (_, Some(key)) => format!("the view's `Cx::anchor_placement` read of {key:?}{at}"),
+                (None, None) => match crate::runtime::split_scoped_key(subject) {
+                    (Some(scope), target) => format!("the view's scoped layout read of {target:?} in {scope:?}{at}"),
+                    (None, key) => format!("the view's layout read of {key:?}{at}"),
+                },
             };
-            (format!("{read} moved and"),
+            (read + " moved and",
              if window.is_some() { "read `Cx::layout_size` or `Cx::layout` (unscrolled) unless the view needs where the \
                  element is in the window, and then only through `window_layout_with` and what it computes" }
              else { "read only what the view needs (`Cx::layout_size`, `Cx::layout_with`), or follow it with \
@@ -181,7 +190,7 @@ fn handler_fix(name: &str) -> &'static str {
             target inside a lit row) instead of state, or say `Tx::live_only` when the handler only sets live values",
         "on_layout_tx" | "on_drawn_layout_tx" | "on_pointer_move_local" | "on_wheel" => "when the handler only moves live values \
             or bookkeeping, say `Tx::live_only` (`on_layout` and `on_drawn_layout` take one in their `_tx` forms)",
-        "on_visible_rows" => "return true only when the visible range changed what the view shows",
+        "on_visible_rows" | "on_fully_visible_rows" | "on_visible_rows_detail" => "return true only when the visible range changed what the view shows",
         _ => "say `Tx::live_only` when the handler changes nothing the view reads",
     }
 }

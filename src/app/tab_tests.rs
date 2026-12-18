@@ -2,7 +2,7 @@
 //! session's order, muting it on this client, closing the others and its default title.
 use super::*;
 use crate::app::{actions, tabs::TabAction};
-use rex_linux::connection::activity::{DesktopNotice, ProgramState::*};
+use rex_rune::connection::activity::{DesktopNotice, ProgramState::*};
 use serde_json::{Value, json};
 
 fn tab(id: &str, label: &str) -> Value {
@@ -86,6 +86,174 @@ fn choose(rt: &mut Runtime<Workspace>, label: &str) {
 }
 
 #[test]
+fn window_focus_loss_dismisses_context_menus_and_returns_keys_to_the_terminal() {
+    let (mut ws, host) = three_tabs("a");
+    let (sender, pty) = flume::unbounded();
+    super::pane_verb_tests::framed_terminal(&mut ws, "block:a", &sender, b"$ ");
+    let mut rt = runtime(ws);
+    rt.window_focus(true);
+    for key in ["tab:b", "identity", "grid:block:a"] {
+        secondary_click(&mut rt, key);
+        assert!(has(&rt, "menu-surface"), "{key}");
+        press(&mut rt, Key::Down);
+        rt.window_focus(false);
+        rt.frame(1. / 60.);
+        assert!(rt.state.panel.is_none(), "{key}");
+        rt.window_focus(true);
+        rt.frame(1. / 60.);
+        assert!(!has(&rt, "menu-surface"), "{key}");
+        assert!(!has(&rt, "tab-target:b"));
+        assert!(!rt.state.tab_muted(0, "b"));
+        assert!(requests(&host).is_empty());
+        assert!(sent_keys(&pty).is_empty());
+        press(&mut rt, Key::Enter);
+        let keys = sent_keys(&pty);
+        assert_eq!(keys.len(), 1, "{key}");
+        assert_eq!(keys[0]["key"], "enter", "{key}");
+        assert_eq!(keys[0]["action"], "press", "{key}");
+    }
+}
+
+#[test]
+fn window_focus_loss_keeps_a_rename_draft_confirmation_and_settings() {
+    let (ws, host) = three_tabs("a");
+    let mut rt = runtime(ws);
+    rt.window_focus(true);
+    let switch_apps = |rt: &mut Runtime<Workspace>| {
+        rt.window_focus(false);
+        rt.frame(1. / 60.);
+        rt.window_focus(true);
+        rt.frame(1. / 60.);
+    };
+
+    secondary_click(&mut rt, "tab:b");
+    choose(&mut rt, "Rename tab…");
+    press(&mut rt, Key::Text("x".into()));
+    switch_apps(&mut rt);
+    press(&mut rt, Key::Text("y".into()));
+    assert_eq!(rt.state.panel.as_ref().unwrap().inputs[0].text, "xy");
+    press(&mut rt, Key::Escape);
+
+    secondary_click(&mut rt, "tab:b");
+    choose(&mut rt, "Close tab…");
+    switch_apps(&mut rt);
+    assert!(matches!(
+        rt.state.panel.as_ref().unwrap().kind,
+        PanelKind::Confirm { .. }
+    ));
+    press(&mut rt, Key::Escape);
+    assert!(requests(&host).is_empty());
+
+    rt.update(|s, tx| s.perform(Intent::Settings, tx));
+    switch_apps(&mut rt);
+    assert!(matches!(
+        rt.state.panel.as_ref().unwrap().kind,
+        PanelKind::Settings
+    ));
+}
+
+/// A menu from the keyboard closes the same way; one opened in a window that was not in
+/// front stays through the click that brings the window forward.
+#[test]
+fn a_keyboard_menu_closes_on_focus_loss_and_a_menu_in_a_background_window_survives_the_raise() {
+    let (mut ws, host) = three_tabs("a");
+    let (sender, pty) = flume::unbounded();
+    super::pane_verb_tests::framed_terminal(&mut ws, "block:a", &sender, b"$ ");
+    let mut rt = runtime(ws);
+    rt.window_focus(true);
+    rt.update(|s, tx| {
+        actions::run(s, "pane.actions", &Value::Null, tx);
+    });
+    rt.frame(1. / 60.);
+    assert!(matches!(
+        rt.state.panel.as_ref().map(|p| &p.kind),
+        Some(PanelKind::Pane)
+    ));
+    rt.window_focus(false);
+    rt.frame(1. / 60.);
+    assert!(rt.state.panel.is_none());
+
+    // Still in the background: the right-click opens the menu, and neither a second report
+    // of the same state nor the focus the click brings closes it.
+    secondary_click(&mut rt, "tab:b");
+    assert!(has(&rt, "menu-surface") && has(&rt, "tab-target:b"));
+    rt.window_focus(false);
+    rt.frame(1. / 60.);
+    assert!(has(&rt, "menu-surface"));
+    rt.window_focus(true);
+    for _ in 0..4 {
+        rt.frame(1. / 60.);
+    }
+    assert!(has(&rt, "menu-surface") && has(&rt, "tab-target:b"));
+    assert!(sent_keys(&pty).is_empty());
+    // The menu has the keys until it is answered.
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.panel.is_none());
+    assert!(sent_keys(&pty).is_empty());
+    press(&mut rt, Key::Enter);
+    assert_eq!(sent_keys(&pty).len(), 1);
+    assert!(requests(&host).is_empty());
+}
+
+/// Closing a menu this way puts back what was there before it: a key mode keeps its name, and
+/// the find bar keeps the keyboard.
+#[test]
+fn a_menu_closed_by_focus_loss_leaves_the_key_mode_as_it_was() {
+    use rune::PhysicalKeyCode as Code;
+    let (mut ws, host) = three_tabs("a");
+    super::key_mode_tests::with_modes(&mut ws, false);
+    let (sender, pty) = flume::unbounded();
+    super::pane_verb_tests::framed_terminal(&mut ws, "block:a", &sender, b"$ ");
+    let mut rt = runtime(ws);
+    rt.window_focus(true);
+    super::key_mode_tests::ctrl(&mut rt, Code::KeyR, 'r');
+    rt.frame(1. / 60.);
+    assert_eq!(rt.state.key_mode(), Some("resize"));
+    secondary_click(&mut rt, "tab:b");
+    assert!(has(&rt, "menu-surface"));
+    assert_eq!(rt.state.key_mode(), Some("resize"));
+    rt.window_focus(false);
+    rt.frame(1. / 60.);
+    rt.window_focus(true);
+    rt.frame(1. / 60.);
+    assert!(rt.state.panel.is_none());
+    assert_eq!(rt.state.key_mode(), Some("resize"));
+    press(&mut rt, Key::Text("q".into()));
+    assert_eq!(
+        rt.state.key_mode(),
+        None,
+        "the mode's own key still ends it"
+    );
+    assert!(sent_keys(&pty).is_empty());
+    assert!(requests(&host).is_empty());
+}
+
+#[test]
+fn a_menu_closed_by_focus_loss_leaves_the_keyboard_in_the_find_bar() {
+    let (mut ws, host) = three_tabs("a");
+    let (sender, pty) = flume::unbounded();
+    super::pane_verb_tests::framed_terminal(&mut ws, "block:a", &sender, b"$ ");
+    let mut rt = runtime(ws);
+    rt.window_focus(true);
+    ctrl_shift(&mut rt, 'f');
+    let field = focused(&rt).expect("the find field");
+    assert!(field.contains("search-field:block:a"));
+    secondary_click(&mut rt, "tab:b");
+    assert!(has(&rt, "menu-surface"));
+    let during = focused(&rt);
+    rt.window_focus(false);
+    rt.frame(1. / 60.);
+    rt.window_focus(true);
+    rt.frame(1. / 60.);
+    assert!(rt.state.panel.is_none());
+    assert_eq!(focused(&rt), during);
+    assert_eq!(during.as_ref(), Some(&field));
+    press(&mut rt, Key::Text("x".into()));
+    assert!(sent_keys(&pty).is_empty(), "the find bar took the letter");
+    assert!(requests(&host).is_empty());
+}
+
+#[test]
 fn the_tab_menu_groups_its_actions_and_ends_with_close() {
     let (ws, _rx) = three_tabs("a");
     let mut rt = runtime(ws);
@@ -98,9 +266,9 @@ fn the_tab_menu_groups_its_actions_and_ends_with_close() {
         [
             ("Rename tab…", true),
             ("Mute tab", true),
+            ("Copy tab link", true),
             ("Move left", true),
             ("Move right", true),
-            ("Move tab to new desktop window", false),
             ("New tab", true),
             ("Close other tabs…", true),
             ("Close tab…", true),
@@ -110,7 +278,7 @@ fn the_tab_menu_groups_its_actions_and_ends_with_close() {
     // A hairline starts each group, and the rows that end tabs are the last one, in DANGER.
     let entries = rt.state.entries();
     let sections: Vec<u8> = entries.iter().map(|e| e.section).collect();
-    assert_eq!(sections, [0, 0, 1, 1, 1, 2, 3, 3]);
+    assert_eq!(sections, [0, 0, 0, 1, 1, 2, 3, 3]);
     let danger: Vec<bool> = entries.iter().map(|e| e.danger).collect();
     assert_eq!(
         danger,
@@ -127,8 +295,8 @@ fn the_tab_menu_groups_its_actions_and_ends_with_close() {
         "the tab the menu acts on is outlined"
     );
     let details: Vec<String> = rt.state.entries().into_iter().map(|e| e.detail).collect();
-    assert_eq!(details[2], "Ctrl Shift PageUp", "{details:?}");
-    assert_eq!(details[3], "Ctrl Shift PageDown");
+    assert_eq!(details[3], "Ctrl Shift PageUp", "{details:?}");
+    assert_eq!(details[4], "Ctrl Shift PageDown");
     assert_eq!(details[5], "Ctrl Shift T");
     press(&mut rt, Key::Escape);
     assert!(rt.state.panel.is_none());
@@ -137,13 +305,13 @@ fn the_tab_menu_groups_its_actions_and_ends_with_close() {
     // The ends of the order can't move past them.
     secondary_click(&mut rt, "tab:a");
     let rows = labels(&rt.state);
-    assert_eq!(rows[2], ("Move left".to_owned(), false));
-    assert_eq!(rows[3], ("Move right".to_owned(), true));
+    assert_eq!(rows[3], ("Move left".to_owned(), false));
+    assert_eq!(rows[4], ("Move right".to_owned(), true));
     press(&mut rt, Key::Escape);
     secondary_click(&mut rt, "tab:c");
     let rows = labels(&rt.state);
-    assert_eq!(rows[2], ("Move left".to_owned(), true));
-    assert_eq!(rows[3], ("Move right".to_owned(), false));
+    assert_eq!(rows[3], ("Move left".to_owned(), true));
+    assert_eq!(rows[4], ("Move right".to_owned(), false));
     press(&mut rt, Key::Escape);
 
     // A lone tab has nowhere to go and no others to close.
@@ -166,16 +334,11 @@ fn the_tab_menu_groups_its_actions_and_ends_with_close() {
             .filter(|(_, enabled)| !enabled)
             .map(|(label, _)| label)
             .collect::<Vec<_>>(),
-        [
-            "Move left",
-            "Move right",
-            "Move tab to new desktop window",
-            "Close other tabs…"
-        ]
+        ["Move left", "Move right", "Close other tabs…"]
     );
     press(&mut rt, Key::Escape);
 
-    // Offline, only Mute is left: it is this client's alone.
+    // Offline, only Mute and Copy tab link are left: they are this client's alone.
     rt.update(|s, _| s.hosts[0].model.connected = false);
     for _ in 0..4 {
         rt.frame(1. / 60.);
@@ -188,7 +351,7 @@ fn the_tab_menu_groups_its_actions_and_ends_with_close() {
             .filter(|(_, enabled)| *enabled)
             .map(|(label, _)| label)
             .collect::<Vec<_>>(),
-        ["Mute tab"]
+        ["Mute tab", "Copy tab link"]
     );
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
@@ -276,19 +439,19 @@ fn ctrl_shift_page_keys_move_the_tab_on_screen() {
     ] {
         assert!(!spec.accepts(&bad), "{bad}");
     }
-    for name in [
-        "client.tab.move",
-        "client.tab.mute",
-        "client.tab.close_others",
-    ] {
+    for name in ["client.tab.move", "client.tab.close_others"] {
         assert!(
             matches!(
                 actions::find(name).unwrap().remote(),
-                actions::Remote::Never(_) | actions::Remote::Workspace
+                actions::Remote::Never(_)
             ),
-            "{name} is unavailable with view-only consent"
+            "{name} is never remote"
         );
     }
+    assert_eq!(
+        actions::find("client.tab.mute").unwrap().remote(),
+        actions::Remote::TabState
+    );
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
@@ -317,7 +480,7 @@ fn a_muted_tab_shows_no_word_and_sends_no_notification() {
         .state
         .outbox
         .iter()
-        .map(|n| n.target.window.clone().unwrap())
+        .map(|n| n.target.as_ref().unwrap().window.clone().unwrap())
         .collect();
     assert_eq!(notified, ["c"], "only the other tab notified");
 
@@ -330,7 +493,15 @@ fn a_muted_tab_shows_no_word_and_sends_no_notification() {
     };
     rt.update(|s, _| s.deliver_program_notices(0, vec![notice("block:b"), notice("block:c")]));
     assert_eq!(rt.state.outbox.len(), 2);
-    assert_eq!(rt.state.outbox[1].target.window.as_deref(), Some("c"));
+    assert_eq!(
+        rt.state.outbox[1]
+            .target
+            .as_ref()
+            .unwrap()
+            .window
+            .as_deref(),
+        Some("c")
+    );
 
     // Finishing while muted latches nothing to show later; a bell neither.
     rt.update(|s, _| {
@@ -355,7 +526,15 @@ fn a_muted_tab_shows_no_word_and_sends_no_notification() {
     }
     assert!(has(&rt, "tab-word:b"));
     assert_eq!(rt.state.outbox.len(), 3);
-    assert_eq!(rt.state.outbox[2].target.window.as_deref(), Some("b"));
+    assert_eq!(
+        rt.state.outbox[2]
+            .target
+            .as_ref()
+            .unwrap()
+            .window
+            .as_deref(),
+        Some("b")
+    );
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
@@ -527,6 +706,44 @@ fn close_other_tabs_asks_once_and_closes_only_the_tabs_it_named() {
 }
 
 #[test]
+fn never_closes_the_tab_menu_target_and_still_asks_for_an_uncached_tab() {
+    let (mut ws, rx) = three_tabs("a");
+    ws.settings.interface.close_confirm = rex_rune::settings::interface::CloseConfirm::Never;
+    let mut rt = runtime(ws);
+    secondary_click(&mut rt, "tab:b");
+    choose(&mut rt, "Close tab…");
+    assert!(rt.state.panel.is_none());
+    assert_eq!(
+        requests(&rx),
+        [(
+            "session.close_window".into(),
+            "s".into(),
+            json!({"session_id":"s","window_id":"b"})
+        )]
+    );
+
+    secondary_click(&mut rt, "tab:b");
+    choose(&mut rt, "Close other tabs…");
+    assert!(rt.state.panel.is_none());
+    assert_eq!(
+        requests(&rx),
+        ["a", "c"].map(|id| (
+            "session.close_window".into(),
+            "s".into(),
+            json!({"session_id":"s","window_id":id})
+        ))
+    );
+
+    rt.update(|s, tx| s.perform(Intent::CloseWindow("uncached".into()), tx));
+    assert!(matches!(
+        &rt.state.panel.as_ref().unwrap().kind,
+        PanelKind::Confirm { method, payload, .. }
+            if method == "session.close_window" && payload == &json!({"window_id":"uncached"})
+    ));
+    assert!(rx.is_empty());
+}
+
+#[test]
 fn closing_a_tab_names_it_and_a_tab_that_closed_leaves_its_panel() {
     let (ws, rx) = three_tabs("a");
     let mut rt = runtime(ws);
@@ -585,7 +802,7 @@ fn a_named_tab_can_go_back_to_its_default_title() {
     // A tab that already shows its program's title has nothing to go back to: neither the
     // label this client gives new tabs nor the server's own default.
     for label in [
-        rex_linux::connection::DEFAULT_TAB_LABEL.to_owned(),
+        rex_rune::connection::DEFAULT_TAB_LABEL.to_owned(),
         "Window 9dcd0a4c".to_owned(),
     ] {
         rt.update(|s, tx| {
@@ -629,6 +846,74 @@ fn window_id(ws: &Workspace, index: usize) -> String {
 }
 
 #[test]
+fn the_rename_form_opens_with_the_tabs_whole_name_selected() {
+    let (ws, rx) = three_tabs("a");
+    let mut rt = runtime(ws);
+    secondary_click(&mut rt, "tab:b");
+    choose(&mut rt, "Rename tab…");
+    // Settle a few frames: the runtime syncs the field's focus each commit, and the selection
+    // must survive that.
+    for _ in 0..4 {
+        rt.frame(1. / 60.);
+    }
+    let name = rt.state.panel.as_ref().expect("the rename form").inputs[0].clone();
+    assert_eq!(name.text, "two");
+    assert_eq!(
+        (name.anchor, name.focus),
+        (0, 3),
+        "the whole name is selected, so typing replaces it"
+    );
+
+    // The first key typed replaces the name rather than appending to it.
+    press(&mut rt, Key::Text("x".into()));
+    let edited = rt.state.panel.as_ref().unwrap().inputs[0].clone();
+    assert_eq!(edited.text, "x", "typing over the selection replaces it");
+    assert_eq!((edited.anchor, edited.focus), (1, 1), "the caret follows");
+
+    click(&mut rt, "save-form");
+    let sent = requests(&rx);
+    assert_eq!(
+        sent[0].2,
+        json!({"session_id":"s","window_id":"b","label":"x"})
+    );
+}
+
+/// Run by itself with REX_TEST_SNAP_DIR to see the form as it opens; REX_M28_MINIMUM=1
+/// selects 640×480 instead of 1024×700.
+#[test]
+fn rename_tab_selected_draw() {
+    let Some(mut camera) = super::pane_verb_tests::Camera::new() else {
+        return;
+    };
+    let fonts = crate::app::fonts::load("IBM Plex Mono", &[]);
+    let _families = rune::text::with_families("Inter", "IBM Plex Mono");
+    let (ws, _rx) = three_tabs("b");
+    let size = if std::env::var_os("REX_M28_MINIMUM").is_some() {
+        (640., 480.)
+    } else {
+        (1024., 700.)
+    };
+    let mut rt = Runtime::with_text(
+        ws,
+        view,
+        size,
+        Env::new(true, 1.),
+        rune::text::TextSystem::new(fonts.files, fonts.families),
+    );
+    rt.on_key = Some(crate::app::input::on_key);
+    for _ in 0..8 {
+        rt.frame(1. / 60.);
+    }
+    // The tab on screen, as Commands and a double-click open it: at 640 pt its pill can be
+    // scrolled out of the strip.
+    rt.update(|s, tx| s.perform(Intent::RenameWindow("b".into()), tx));
+    for _ in 0..60 {
+        rt.frame(1. / 60.);
+    }
+    camera.snap(&mut rt, "rename-tab-selected");
+}
+
+#[test]
 fn sidebar_tab_rows_open_the_same_menu_for_their_own_session() {
     let (ws, rx) = sidebar_tabs_workspace();
     let mut rt = runtime(ws);
@@ -646,9 +931,9 @@ fn sidebar_tab_rows_open_the_same_menu_for_their_own_session() {
         [
             ("Rename tab…", true),
             ("Mute tab", true),
+            ("Copy tab link", true),
             ("Move up", true),
             ("Move down", false),
-            ("Move tab to new desktop window", false),
             ("New tab", true),
             ("Close other tabs…", true),
             ("Close tab…", true),
@@ -800,18 +1085,283 @@ fn a_host_with_no_session_on_screen_draws_no_tab_track() {
 }
 
 #[test]
-fn sidebar_has_compact_actions_without_a_sessions_heading_or_counter() {
+fn the_sidebar_footer_counts_one_session_in_the_singular() {
+    let count = |rt: &Runtime<Workspace>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("sidebar-session-count"))
+            .and_then(|e| e.text)
+            .expect("the footer's count")
+    };
     let (mut ws, _rx) = three_tabs("a");
-    ws.sidebar.set_open(true);
-    let rt = runtime(ws);
-    for key in ["session-search", "new-session", "add-host"] {
-        assert!(has(&rt, key));
+    ws.sidebar.toggle();
+    let mut rt = runtime(ws);
+    for _ in 0..60 {
+        rt.frame(1. / 60.);
     }
-    assert!(!has(&rt, "sidebar-session-count"));
-    assert!(
-        !rt.elements()
-            .iter()
-            .any(|e| e.text.as_deref() == Some("Sessions"))
-    );
+    assert_eq!(count(&rt), "1 session");
+    rt.update(|s, _| s.hosts[0].model.sessions.push(session("t")));
+    for _ in 0..4 {
+        rt.frame(1. / 60.);
+    }
+    assert_eq!(count(&rt), "2 sessions");
+    rt.update(|s, _| s.hosts[0].model.sessions.clear());
+    for _ in 0..4 {
+        rt.frame(1. / 60.);
+    }
+    assert_eq!(count(&rt), "0 sessions");
     std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn mute_tab_schema_local_targeting_and_shortcuts_titles() {
+    let spec = actions::find("client.tab.mute").expect("client.tab.mute");
+    let max_id = "w".repeat(128);
+    let over_id = "w".repeat(129);
+    let unicode_ok = "é".repeat(128);
+    let unicode_over = "é".repeat(129);
+    for good in [
+        Value::Null,
+        json!({}),
+        json!({"muted": true}),
+        json!({"muted": false}),
+        json!({"window_id": "a"}),
+        json!({"window_id": "a", "muted": true}),
+        json!({"window_id": "a", "session_id": "s"}),
+        json!({"window_id": "a", "session_id": "s", "muted": false}),
+        json!({"window_id": max_id, "session_id": max_id, "muted": true}),
+        json!({"window_id": unicode_ok, "muted": true}),
+    ] {
+        assert!(spec.accepts(&good), "expected valid: {good}");
+    }
+    for bad in [
+        json!(true),
+        json!("a"),
+        json!([]),
+        json!({"extra": true}),
+        json!({"window_id": "a", "extra": 1}),
+        json!({"session_id": "s"}),
+        json!({"session_id": "s", "muted": true}),
+        json!({"window_id": ""}),
+        json!({"window_id": "   "}),
+        json!({"window_id": over_id}),
+        json!({"window_id": unicode_over}),
+        json!({"window_id": 123}),
+        json!({"window_id": "a", "session_id": ""}),
+        json!({"window_id": "a", "session_id": "  \t "}),
+        json!({"window_id": "a", "session_id": over_id}),
+        json!({"window_id": "a", "session_id": 42}),
+        json!({"muted": "true"}),
+        json!({"muted": null}),
+    ] {
+        assert!(!spec.accepts(&bad), "expected invalid: {bad}");
+    }
+
+    let (mut ws, _rx) = three_tabs("a");
+    let mut tx = rune::Tx::default();
+    // Explicit set on active tab.
+    assert!(actions::run(
+        &mut ws,
+        "client.tab.mute",
+        &json!({"muted": true}),
+        &mut tx
+    ));
+    assert!(ws.tab_muted(0, "a"));
+    // Repeating muted: true is a no-op (no toggle).
+    assert!(actions::run(
+        &mut ws,
+        "client.tab.mute",
+        &json!({"muted": true}),
+        &mut tx
+    ));
+    assert!(ws.tab_muted(0, "a"));
+    assert!(actions::run(
+        &mut ws,
+        "client.tab.mute",
+        &json!({"muted": false}),
+        &mut tx
+    ));
+    assert!(!ws.tab_muted(0, "a"));
+
+    // Targeted toggle by window_id without muted leaves active tab untouched.
+    assert!(actions::run(
+        &mut ws,
+        "client.tab.mute",
+        &json!({"window_id": "c"}),
+        &mut tx
+    ));
+    assert!(ws.tab_muted(0, "c") && !ws.tab_muted(0, "a"));
+    assert!(actions::run(
+        &mut ws,
+        "client.tab.mute",
+        &json!({"window_id": "c"}),
+        &mut tx
+    ));
+    assert!(!ws.tab_muted(0, "c"));
+
+    // Targeted explicit set with session_id.
+    assert!(actions::run(
+        &mut ws,
+        "client.tab.mute",
+        &json!({"window_id": "b", "session_id": "s", "muted": true}),
+        &mut tx
+    ));
+    assert!(ws.tab_muted(0, "b"));
+
+    // Settings -> Shortcuts keeps a single default row when unbound, and uses "Mute tab" /
+    // "Unmute tab" titles for explicit boolean bindings.
+    let default_rows: Vec<_> = ws
+        .shortcut_rows()
+        .into_iter()
+        .filter(|r| r.action == "client.tab.mute")
+        .collect();
+    assert_eq!(default_rows.len(), 1);
+    assert_eq!(default_rows[0].title, "Mute or unmute tab");
+    assert!(default_rows[0].recordable);
+
+    ws.settings.shortcut_file.overrides = rex_rune::keymap::Overrides::parse(&json!([
+        {"keys": "ctrl+alt+m", "action": "client.tab.mute", "args": {"muted": true}},
+        {"keys": "ctrl+alt+u", "action": "client.tab.mute", "args": {"muted": false}}
+    ]));
+    ws.local_keymap = actions::resolve(&ws.settings.shortcut_file.overrides);
+    ws.keymap_generation += 1;
+    let bound_titles: Vec<String> = ws
+        .shortcut_rows()
+        .into_iter()
+        .filter(|r| r.action == "client.tab.mute")
+        .map(|r| r.title)
+        .collect();
+    assert!(bound_titles.contains(&"Mute or unmute tab".to_owned()));
+    assert!(bound_titles.contains(&"Mute tab".to_owned()));
+    assert!(bound_titles.contains(&"Unmute tab".to_owned()));
+}
+
+#[test]
+fn muted_limit_is_enforced_per_host_endpoint_without_cross_host_eviction() {
+    let mut ws = workspace_hosts(2);
+    for host in &mut ws.hosts {
+        host.model.connected = true;
+        host.model.sessions = vec![session("s")];
+        host.model.selected = Some("s".into());
+    }
+    let host0_tabs: Vec<Value> = (0..5)
+        .map(|i| tab(&format!("h0-{i}"), &format!("h0-{i}")))
+        .collect();
+    let host1_tabs: Vec<Value> = (0..260)
+        .map(|i| tab(&format!("h1-{i}"), &format!("h1-{i}")))
+        .collect();
+    ws.hosts[0].model.views.insert(
+        "s".into(),
+        serde_json::from_value(json!({"revision": 1, "session_id": "s", "windows": host0_tabs}))
+            .unwrap(),
+    );
+    ws.hosts[1].model.views.insert(
+        "s".into(),
+        serde_json::from_value(json!({"revision": 1, "session_id": "s", "windows": host1_tabs}))
+            .unwrap(),
+    );
+    for i in 0..5 {
+        let target = ws.tab_target(0, "s", &format!("h0-{i}")).unwrap();
+        assert!(ws.set_tab_muted(&target, true));
+    }
+    for i in 0..260 {
+        let target = ws.tab_target(1, "s", &format!("h1-{i}")).unwrap();
+        assert!(ws.set_tab_muted(&target, true));
+    }
+    // Host 0 keeps every single muted tab.
+    for i in 0..5 {
+        assert!(
+            ws.tab_muted(0, &format!("h0-{i}")),
+            "host 0 tab {i} evicted"
+        );
+    }
+    // Host 1 is capped at 256, evicting only its oldest 4 (h1-0..h1-3).
+    for i in 0..4 {
+        assert!(!ws.tab_muted(1, &format!("h1-{i}")));
+    }
+    for i in 4..260 {
+        assert!(ws.tab_muted(1, &format!("h1-{i}")));
+    }
+}
+
+#[test]
+fn muting_closes_active_tab_notification_without_starting_worker_when_unnotified() {
+    let (mut ws, _rx) = three_tabs("a");
+    ws.track_activity(0);
+
+    // Muting a tab that never notified sends no Seen command and leaves notifier unstarted.
+    let target_c = ws.current_tab("c").unwrap();
+    assert!(ws.set_tab_muted(&target_c, true));
+    assert!(ws.notifier.is_none());
+    assert!(ws.notification_outbox.commands.is_empty());
+    assert!(ws.notification_outbox.closed.is_empty());
+
+    // Tab b notifies while out of view; muting b closes that notification.
+    set_activity(&mut ws, "block:b", &[("", record(Blocked, true))]);
+    assert_eq!(ws.outbox.len(), 1);
+    assert_eq!(ws.notification_outbox.sent.len(), 1);
+    let sent_id = ws.notification_outbox.sent[0].2;
+    assert!(ws.notification_outbox.closed.is_empty());
+    let target_b = ws.current_tab("b").unwrap();
+    assert!(ws.set_tab_muted(&target_b, true));
+    assert_eq!(ws.notification_outbox.closed, [sent_id]);
+    assert!(ws.notification_outbox.commands.iter().any(|c| matches!(
+        c,
+        crate::app::notify::Command::Seen(t) if t.window.as_deref() == Some("b")
+    )));
+    assert!(ws.notifier.is_none());
+}
+
+#[test]
+fn muted_background_tab_survives_sync_and_relaunch_and_prunes_when_closed_or_ended() {
+    let (mut ws, _rx) = three_tabs("a");
+    ws.hosts[0].model.sessions.push(session("bg"));
+    ws.hosts[0].model.views.insert(
+        "bg".into(),
+        serde_json::from_value(json!({
+            "revision": 1,
+            "session_id": "bg",
+            "active_window_id": "bg-1",
+            "windows": [tab("bg-1", "bg-one"), tab("bg-2", "bg-two")]
+        }))
+        .unwrap(),
+    );
+    ws.hosts[0].model.background_views.insert("bg".into());
+    ws.settings.hosts[0].remote_control = true;
+
+    let mut tx = rune::Tx::default();
+    let target1 = ws.tab_target(0, "bg", "bg-1").unwrap();
+    let target2 = ws.tab_target(0, "bg", "bg-2").unwrap();
+    assert!(ws.set_tab_muted(&target1, true));
+    assert!(ws.set_tab_muted(&target2, true));
+
+    // Survives sync_tabs while open in background_views and survives disk relaunch.
+    ws.sync_tabs(0, &mut tx);
+    assert!(ws.tab_muted(0, "bg-1") && ws.tab_muted(0, "bg-2"));
+    let again = relaunch(&ws);
+    assert!(again.tab_muted(0, "bg-1") && again.tab_muted(0, "bg-2"));
+
+    // Closing bg-1 in the background view prunes only bg-1.
+    ws.hosts[0]
+        .model
+        .views
+        .get_mut("bg")
+        .unwrap()
+        .windows
+        .retain(|w| w.window_id.as_deref() != Some("bg-1"));
+    ws.sync_tabs(0, &mut tx);
+    assert!(!ws.tab_muted(0, "bg-1") && ws.tab_muted(0, "bg-2"));
+
+    // Ending session bg prunes bg-2 cleanly.
+    ws.hosts[0].model.sessions.retain(|s| s.session_id != "bg");
+    ws.hosts[0].model.views.remove("bg");
+    ws.hosts[0].model.background_views.remove("bg");
+    ws.sync_tabs(0, &mut tx);
+    assert!(!ws.tab_muted(0, "bg-2"));
+    assert!(
+        Settings::load(&ws.settings_path)
+            .unwrap()
+            .muted_tabs
+            .is_empty()
+    );
 }

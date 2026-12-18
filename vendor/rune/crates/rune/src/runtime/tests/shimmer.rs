@@ -62,8 +62,12 @@ fn shimmer_view(s: &Shimmer, _: &mut Cx<Shimmer>) -> El {
 /// rest-size raster under a zoom that is still settling a larger one again, so sizes match
 /// loosely.
 fn lit_offsets(rt: &Runtime<Shimmer>) -> Vec<f32> {
-    let glyphs = |c: Color| rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH && (i.fill[0] - c.r).abs() < 0.02 && (i.fill[1] - c.g).abs() < 0.02)
-        .map(|i| i.rect).collect::<Vec<_>>();
+    let srgb = rt.srgb_blend();
+    let glyphs = |c: Color| {
+        let want = if srgb { c.premul_srgb(1.0) } else { c.premul(1.0) };
+        rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH && (i.fill[0] - want[0]).abs() < 0.02 && (i.fill[1] - want[1]).abs() < 0.02)
+            .map(|i| i.rect).collect::<Vec<_>>()
+    };
     let (dim, lit) = (glyphs(DIM), glyphs(LIT));
     lit.iter().map(|l| {
         dim.iter().filter(|d| (d[2] - l[2]).abs() < 3.0 && (d[3] - l[3]).abs() < 3.0)
@@ -116,7 +120,7 @@ fn a_counter_sliding_shimmer_keeps_its_bright_copy_on_the_label() {
                 // An opted-out shimmer over a snapped label rounds its glyphs on its own, up to
                 // a whole pixel from the label's.
                 let bound = if snap { GLYPH_PX } else { GLYPH_PX + 1.0 / 64.0 };
-                if !(w.abs() < bound) { bad.push((zoom, snap, mount_at, w)); }
+                if w.abs().is_nan() || w.abs() >= bound { bad.push((zoom, snap, mount_at, w)); }
             }
         }
     }
@@ -138,7 +142,7 @@ fn a_shimmer_that_stops_and_starts_again_keeps_its_bright_copy_on_the_label() {
                 rt.state.on = true;
                 rt.state.since = rt.state.now;
                 let w = run(&mut rt, (period(&s) * 2.5 * 120.0) as usize);
-                if !(w.abs() < GLYPH_PX) { bad.push((tail, off_frames, stop_at, w)); }
+                if w.abs().is_nan() || w.abs() >= GLYPH_PX { bad.push((tail, off_frames, stop_at, w)); }
             }
         }
     }
@@ -146,7 +150,7 @@ fn a_shimmer_that_stops_and_starts_again_keeps_its_bright_copy_on_the_label() {
 }
 
 fn loop_offsets(rt: &Runtime<Shimmer>) -> Option<(f32, f32)> {
-    let find = |key: &str| rt.nodes.iter().find(|n| n.path.ends_with(key)).map(|n| n.id);
+    let find = |key: &str| rt.tree.nodes.iter().find(|n| n.path.ends_with(key)).map(|n| n.id);
     let (s, l) = (find("/sheen")?, find("/lit")?);
     let off = |id| rt.scene.get(id, prop::OFFSET).map_or(0.0, |v| v.x);
     Some((off(s), off(l)))
@@ -201,10 +205,10 @@ fn a_shimmer_under_a_hovering_pointer_and_late_frames_stays_in_step() {
             if k == 300 { rt.state.on = false; rt.invalidate(); }
             if k == 300 + (seed as usize % 3) * 4 + 1 { rt.state.on = true; rt.state.since = rt.state.now - 0.3; rt.invalidate(); }
             rt.frame_split(catch_up, dt);
-            if let Some((a, b)) = loop_offsets(&rt) { if (a + b).abs() > worst.abs() { worst = a + b; } }
+            if let Some((a, b)) = loop_offsets(&rt) && (a + b).abs() > worst.abs() { worst = a + b; }
             glyph = worst_of(&rt, glyph);
         }
-        if worst.abs() > 0.01 || !(glyph.abs() < GLYPH_PX) { bad.push((seed, worst, glyph)); }
+        if worst.abs() > 0.01 || glyph.abs().is_nan() || glyph.abs() >= GLYPH_PX { bad.push((seed, worst, glyph)); }
     }
     assert!(bad.is_empty(), "out of step (seed, loop sum pt, glyph px): {bad:?}");
 }
@@ -263,7 +267,7 @@ fn window(rt: &mut Runtime<Shimmer>, secs: f64, events: &mut Vec<(f64, Ev)>, wor
         rt.invalidate();
         rt.frame_split(step.catch_up, step.dt);
         // A copy mounted mid-pass waits at its start for the next pass, while the window runs.
-        let waiting = |key: &str| rt.nodes.iter().find(|n| n.path.ends_with(key)).and_then(|n| rt.loops.get(&n.id))
+        let waiting = |key: &str| rt.tree.nodes.iter().find(|n| n.path.ends_with(key)).and_then(|n| rt.motion.loop_track(n.id))
             .is_some_and(|l| l.pending_start(rt.t).is_some());
         if waiting("/sheen") != waiting("/lit") { continue; }
         if let Some((a, b)) = loop_offsets(rt) && (a + b).abs() > worst.0.abs() { worst.0 = a + b; }
@@ -274,6 +278,7 @@ fn window(rt: &mut Runtime<Shimmer>, secs: f64, events: &mut Vec<(f64, Ev)>, wor
 #[test]
 fn a_shimmer_through_what_a_real_window_does_stays_in_step() {
     let s = Shimmer { since: -0.8, band: 140.0, ring: true, tail: true, zoom: 1.6, pad: 40.0, ..base() };
+    #[allow(clippy::type_complexity)]
     let mut cases: Vec<(String, Shimmer, Vec<(f64, Ev)>)> = Vec::new();
     for lit_at in [0.3, 1.6, 2.9] {
         cases.push((format!("lit_at={lit_at}"), Shimmer { lit_at, ..s }, vec![]));
@@ -297,7 +302,7 @@ fn a_shimmer_through_what_a_real_window_does_stays_in_step() {
         rt.frame(0.0);
         let mut worst = (0.0f32, 0.0f32);
         window(&mut rt, 7.0, &mut events, &mut worst);
-        if worst.0.abs() > 0.01 || !(worst.1.abs() < GLYPH_PX) { bad.push((tag, worst)); }
+        if worst.0.abs() > 0.01 || worst.1.abs().is_nan() || worst.1.abs() >= GLYPH_PX { bad.push((tag, worst)); }
     }
     assert!(bad.is_empty(), "out of step (case, (loop sum pt, glyph px)): {bad:?}");
 }
@@ -305,6 +310,7 @@ fn a_shimmer_through_what_a_real_window_does_stays_in_step() {
 /// Drives `rt` like a window: a frame every 1/120 s while it animates, otherwise asleep until
 /// its wake deadline. The app clock follows the host clock; the view commits only at `events`
 /// (host time, change to the state).
+#[allow(clippy::type_complexity)]
 fn host(rt: &mut Runtime<Shimmer>, until: f64, events: &mut Vec<(f64, fn(&mut Shimmer))>) -> f32 {
     let mut worst = 0.0f32;
     let mut dt: f64 = 1.0 / 120.0;
@@ -334,15 +340,333 @@ fn a_shimmer_on_a_sleeping_host_keeps_its_bright_copy_on_the_label() {
                 let s = Shimmer { since: -0.8, ring: true, band: 140.0, tail: true, zoom, ..base() };
                 let mut rt = shimmer_rt(s);
                 rt.frame(0.0);
+                #[allow(clippy::type_complexity)]
                 let mut events: Vec<(f64, fn(&mut Shimmer))> = vec![
                     (stop_at, |s| s.on = false),
                     (stop_at + gap, |s| { s.on = true; s.since = -1.0; }),
                     (stop_at + gap + 1.1, |s| s.zoom += 0.0),
                 ];
                 let w = host(&mut rt, stop_at + gap + 3.0 * period(&s), &mut events);
-                if !(w.abs() < GLYPH_PX) { bad.push((zoom, gap, stop_at, w)); }
+                if w.abs().is_nan() || w.abs() >= GLYPH_PX { bad.push((zoom, gap, stop_at, w)); }
             }
         }
     }
     assert!(bad.is_empty(), "the bright copy drifts off the label on a sleeping host (zoom, gap, stopped at, px): {bad:?}");
+}
+#[test]
+fn finite_slide_shimmer_plays_n_times_rests_idle_replays_on_key_and_respects_reduced_motion() {
+    struct S { key: u32, times: u32, reduced: bool }
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        cx.reduced_motion(s.reduced);
+        let spec = rune_motion::LoopSpec::slide(0.5, [-1.0, 0.0], [3.0, 0.0]).easing(rune_motion::Easing::LINEAR);
+        let bar = el().key(format!("bar-{}", s.key)).w(25.0).h(8.0).fill(Color::WHITE)
+            .looping(spec).loop_times(s.times);
+        let spin = el().key("spin").size(12.0, 12.0).fill(Color::WHITE)
+            .looping(rune_motion::LoopSpec::rotation(1.0)).loop_times(1);
+        col().size(120.0, 40.0).child(el().size(100.0, 8.0).clip_soft(0.0).child(bar))
+            .children((s.key == 99).then_some(spin))
+    }
+    let bar = |rt: &Runtime<S>, key: u32| {
+        let k = format!("bar-{key}");
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(k.as_str())).unwrap()
+    };
+
+    // 1. times = 2 sweeps twice (1.0 s total), then rests at `to` (x = 75.0) and goes idle.
+    let mut rt = Runtime::new(S { key: 0, times: 2, reduced: false }, view, (120.0, 40.0), Env::new(true, 1.0));
+    assert!(rt.frame(0.0));
+    assert!((bar(&rt, 0).rect[0] - (-25.0)).abs() < 0.05);
+    assert!(rt.frame(0.25));
+    assert!((bar(&rt, 0).rect[0] - 25.0).abs() < 0.05, "midpoint of sweep 1");
+    assert!(rt.frame(0.25));
+    assert!((bar(&rt, 0).rect[0] - (-25.0)).abs() < 0.05, "wraps into sweep 2");
+    assert!(rt.frame(0.25));
+    assert!((bar(&rt, 0).rect[0] - 25.0).abs() < 0.05, "midpoint of sweep 2");
+    assert!(!rt.frame(0.25), "finishes after 2 periods and stops asking for frames");
+    assert_eq!(rt.wake_deadline(), None);
+    assert!((bar(&rt, 0).rect[0] - 75.0).abs() < 0.05, "rests at end pose `to`");
+    assert_eq!(bar(&rt, 0).loop_phase, Some(1.0));
+
+    // 2. A new key replays the finite slide from the start.
+    rt.update(|s, _| s.key = 1);
+    assert!(rt.frame(0.0));
+    assert!((bar(&rt, 1).rect[0] - (-25.0)).abs() < 0.05, "replays on new key");
+
+    // 3. times = 0 rests immediately at `to` with zero active frames.
+    let mut zero = Runtime::new(S { key: 0, times: 0, reduced: false }, view, (120.0, 40.0), Env::new(true, 1.0));
+    assert!(!zero.frame(0.0));
+    assert_eq!(zero.wake_deadline(), None);
+    assert!((bar(&zero, 0).rect[0] - 75.0).abs() < 0.05);
+
+    // 4. Reduce Motion lands immediately at `to` with phase 1.0 and sleeps.
+    let mut reduced = Runtime::new(S { key: 0, times: 2, reduced: true }, view, (120.0, 40.0), Env::new(true, 1.0));
+    assert!(!reduced.frame(0.0));
+    assert_eq!(reduced.wake_deadline(), None);
+    assert!((bar(&reduced, 0).rect[0] - 75.0).abs() < 0.05);
+    assert_eq!(bar(&reduced, 0).loop_phase, Some(1.0));
+
+    // 5. Non-slide loops ignore `.loop_times(n)`.
+    let mut spin = Runtime::new(S { key: 99, times: 0, reduced: false }, view, (120.0, 40.0), Env::new(true, 1.0));
+    assert!(spin.frame(0.0));
+    assert!(spin.frame(5.0), "rotation ignores loop_times and stays active");
+}
+
+#[test]
+fn counter_sliding_shimmer_preserves_ancestor_offset_snap_and_binade_alignment() {
+    #[derive(Clone, Copy)]
+    struct State {
+        x: f32,
+        y: f32,
+        off: [f32; 2],
+        animate_off: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let font = TextStyle::new(13.0, 400.0);
+        let band = 48.0;
+        let label_w = 180.0;
+        let spec = |a: f32, b: f32| {
+            rune_motion::LoopSpec::slide(0.8, [a, 0.0], [b, 0.0]).easing(rune_motion::Easing::LINEAR)
+        };
+        let lit = el()
+            .key("lit")
+            .absolute(0.0, 0.0)
+            .w(band)
+            .h_full()
+            .looping(spec(1.0, -label_w / band))
+            .child(text("Waiting for subagents").key("lit-text").font(font).color(LIT).w(label_w).absolute(0.0, 0.0));
+        let sheen = el()
+            .key("sheen")
+            .absolute(0.0, 0.0)
+            .w(band)
+            .h_full()
+            .clip_fade(band / 2.0, 0.0, band / 2.0, 0.0)
+            .looping(spec(-1.0, label_w / band))
+            .child(lit);
+        let label = el()
+            .key("label")
+            .absolute(s.x, s.y)
+            .size(label_w, 20.0)
+            .child(text("Waiting for subagents").key("base-text").font(font).color(DIM).w(label_w).absolute(0.0, 0.0))
+            .child(sheen);
+        let mut carrier = el().key("carrier").size(760.0, 80.0).offset(s.off[0], s.off[1]);
+        if s.animate_off {
+            carrier = carrier.offset_motion(rune_motion::Spring::new(0.25, 0.0));
+        }
+        el().size(760.0, 80.0).child(carrier.child(label))
+    }
+
+    let glyph_delta_xy = |rt: &Runtime<State>| -> (usize, f32, f32) {
+        let srgb = rt.srgb_blend();
+        let glyphs = |c: Color| {
+            let want = if srgb { c.premul_srgb(1.0) } else { c.premul(1.0) };
+            rt.instances
+                .iter()
+                .filter(|i| i.params[1] == KIND_GLYPH && (i.fill[0] - want[0]).abs() < 0.02 && (i.fill[1] - want[1]).abs() < 0.02)
+                .map(|i| i.rect)
+                .collect::<Vec<_>>()
+        };
+        let (dim, lit) = (glyphs(DIM), glyphs(LIT));
+        let (mut max_dx, mut max_dy) = (0.0f32, 0.0f32);
+        for l in &lit {
+            let best = dim
+                .iter()
+                .filter(|d| (d[2] - l[2]).abs() < 0.01 && (d[3] - l[3]).abs() < 0.01)
+                .min_by(|a, b| ((l[0] - a[0]).hypot(l[1] - a[1])).total_cmp(&(l[0] - b[0]).hypot(l[1] - b[1])));
+            let Some(d) = best else {
+                panic!("every lit glyph must match a base glyph of identical raster size: lit={l:?}");
+            };
+            max_dx = max_dx.max((l[0] - d[0]).abs());
+            max_dy = max_dy.max((l[1] - d[1]).abs());
+        }
+        (lit.len(), max_dx, max_dy)
+    };
+
+    // 1. Fractional ancestor El::offset + 256/512 pt binade crossings.
+    for scale in [1.0f32, 1.5, 2.0] {
+        for (x, y, off) in [
+            (24.0f32, 12.0f32, [0.35f32, 0.35f32]),
+            (244.25, 14.25, [0.0, 0.0]),
+            (250.25, 14.25, [0.3, -0.3]),
+            (496.25, 14.25, [0.0, 0.0]),
+            (504.25, 14.25, [0.27, 0.33]),
+        ] {
+            let mut rt = Runtime::new(
+                State { x, y, off, animate_off: false },
+                view,
+                (760.0, 80.0),
+                Env::new(true, scale),
+            );
+            rt.set_font_smoothing(crate::FontSmoothing::WindfoilChromium);
+            rt.frame(0.0);
+            let mut seen_lit = 0usize;
+            for _ in 0..48 {
+                rt.frame(1.0 / 60.0);
+                let (n, dx, dy) = glyph_delta_xy(&rt);
+                seen_lit += n;
+                assert_eq!(dx, 0.0, "scale {scale} x={x} off={off:?}: lit glyph X drifted by {dx} px");
+                assert_eq!(dy, 0.0, "scale {scale} x={x} off={off:?}: lit glyph Y drifted by {dy} px");
+            }
+            assert!(seen_lit > 0, "scale {scale} x={x}: expected lit glyphs during sweep");
+        }
+    }
+
+    // 2. Animating ancestor offset while shimmer sweeps across the 256 pt binade.
+    let mut anim = Runtime::new(
+        State { x: 244.25, y: 12.25, off: [0.0, 0.0], animate_off: true },
+        view,
+        (760.0, 80.0),
+        Env::new(true, 2.0),
+    );
+    anim.set_font_smoothing(crate::FontSmoothing::WindfoilChromium);
+    anim.frame(0.0);
+    anim.update(|s, _| s.off = [14.35, 3.35]);
+    let mut seen_anim = 0usize;
+    for _ in 0..40 {
+        anim.frame(1.0 / 60.0);
+        let (n, dx, dy) = glyph_delta_xy(&anim);
+        seen_anim += n;
+        assert!(dx <= 1e-4 && dy <= 1e-4, "animating ancestor offset split lit from base: dx={dx} dy={dy}");
+    }
+    assert!(seen_anim > 0, "expected lit glyphs while ancestor offset animates");
+}
+
+#[test]
+fn counter_sliding_shimmer_keeps_loop_vis_consistent_across_sweep_bounds() {
+    fn clipped_shimmer(_: &(), _: &mut Cx<()>) -> El {
+        let font = TextStyle::new(13.0, 400.0);
+        let band = 40.0;
+        let label_w = 120.0;
+        let spec = |a: f32, b: f32| {
+            rune_motion::LoopSpec::slide(1.0, [a, 0.0], [b, 0.0]).easing(rune_motion::Easing::LINEAR)
+        };
+        let lit = el()
+            .key("lit")
+            .absolute(0.0, 0.0)
+            .w(band)
+            .h_full()
+            .looping(spec(1.5, -(label_w + band * 0.5) / band))
+            .child(text("Waiting for subagents").font(font).color(LIT).w(label_w).absolute(0.0, 0.0));
+        let sheen = el()
+            .key("sheen")
+            .absolute(0.0, 0.0)
+            .w(band)
+            .h_full()
+            .clip_fade(band / 2.0, 0.0, band / 2.0, 0.0)
+            .looping(spec(-1.5, (label_w + band * 0.5) / band))
+            .child(lit);
+        // Tightly clipped label at x = 0: at sweep start (-1.5*band) and end (label_w + 0.5*band),
+        // sheen sits wholly outside both the label clip and the viewport, while its resting home
+        // remains onscreen. Both sheen and lit must stay loop-visible consistently across the sweep.
+        el().size(120.0, 32.0).child(
+            el().key("label")
+                .size(label_w, 24.0)
+                .clip_soft(0.0)
+                .child(text("Waiting for subagents").font(font).color(DIM).w(label_w).absolute(0.0, 0.0))
+                .child(sheen),
+        )
+    }
+
+    let vp = [0.0, 0.0, 120.0, 32.0];
+    let mut rt = Runtime::new((), clipped_shimmer, (120.0, 32.0), Env::new(true, 1.0));
+    for step in 0..=20 {
+        let dt = if step == 0 { 0.0 } else { 0.05 };
+        assert!(rt.frame(dt), "step {step}: clipped shimmer must remain active across entire sweep");
+        let find = |key: &str| rt.tree.nodes.iter().position(|n| n.path.ends_with(key)).unwrap();
+        let (label, sheen, lit) = (find("/label"), find("/sheen"), find("/lit"));
+        assert_eq!(
+            paint::state::PaintState::slide_counter_parent(&rt.tree.nodes, &rt.motion, lit),
+            Some(sheen),
+            "step {step}: lit must resolve sheen as its counter-slide parent",
+        );
+        let rect_px = |idx: usize| {
+            let d = rt.paint.drawn[idx];
+            [d[0], d[1], d[0] + d[2], d[1] + d[3]]
+        };
+        let outer_clip = rt.paint.inh_paint_clip_of(&rt.paint.inh_scratch[label]);
+        let sheen_vis = paint::build::pose::loop_visible(
+            &rt.tree.nodes, &rt.scene, sheen, None, rect_px(sheen), outer_clip, outer_clip, vp, 0.0, 1.0, None, false,
+        );
+        let lit_vis = paint::build::pose::loop_visible(
+            &rt.tree.nodes, &rt.scene, lit, Some(sheen), rect_px(lit), outer_clip, outer_clip, vp, 0.0, 1.0, None, false,
+        );
+        assert!(sheen_vis, "step {step}: sheen must stay loop-visible across sweep bounds");
+        assert_eq!(lit_vis, sheen_vis, "step {step}: lit loop_vis must match sheen across sweep bounds");
+    }
+}
+
+#[test]
+fn finite_slide_with_mirror_in_rtl_reverses_only_in_rtl() {
+    #[derive(Clone, Copy)]
+    struct Cfg {
+        dir: crate::Direction,
+        mirror: bool,
+    }
+    fn view(s: &Cfg, _: &mut Cx<Cfg>) -> El {
+        let spec = rune_motion::LoopSpec::slide(1.0, [0.0, 0.0], [-1.0, 0.0])
+            .easing(rune_motion::Easing::LINEAR);
+        let mut bar = el()
+            .key("bar")
+            .w_frac(1.0)
+            .h_full()
+            .fill(Color::WHITE)
+            .looping(spec)
+            .loop_times(1);
+        if s.mirror {
+            bar = bar.mirror_in_rtl();
+        }
+        crate::row()
+            .size(100.0, 8.0)
+            .dir(s.dir)
+            .clip_soft(0.0)
+            .child(bar)
+    }
+    let bar = |rt: &Runtime<Cfg>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("bar"))
+            .unwrap()
+    };
+
+    // LTR with mirror_in_rtl slides left (visible shrinks toward left edge x = 0).
+    let mut ltr = Runtime::new(
+        Cfg { dir: crate::Direction::Ltr, mirror: true },
+        view,
+        (100.0, 8.0),
+        Env::new(true, 1.0),
+    );
+    assert!(ltr.frame(0.0));
+    assert!((bar(&ltr).visible[0] - 0.0).abs() < 0.05);
+    assert!((bar(&ltr).visible[2] - 100.0).abs() < 0.05);
+    assert!(ltr.frame(0.5));
+    assert!((bar(&ltr).visible[0] - 0.0).abs() < 0.05);
+    assert!((bar(&ltr).visible[2] - 50.0).abs() < 0.05);
+    assert!(!ltr.frame(0.5));
+    assert!((bar(&ltr).visible[2] - 0.0).abs() < 0.05);
+
+    // RTL with mirror_in_rtl slides right (visible shrinks toward right start edge x = 100).
+    let mut rtl = Runtime::new(
+        Cfg { dir: crate::Direction::Rtl, mirror: true },
+        view,
+        (100.0, 8.0),
+        Env::new(true, 1.0),
+    );
+    assert!(rtl.frame(0.0));
+    assert!((bar(&rtl).visible[0] - 0.0).abs() < 0.05);
+    assert!((bar(&rtl).visible[2] - 100.0).abs() < 0.05);
+    assert!(rtl.frame(0.5));
+    assert!((bar(&rtl).rect[0] - 50.0).abs() < 0.05, "mirrored slide shifts right in RTL: {:?}", bar(&rtl).rect);
+    assert!((bar(&rtl).visible[0] - 50.0).abs() < 0.05);
+    assert!((bar(&rtl).visible[2] - 50.0).abs() < 0.05);
+    assert!(!rtl.frame(0.5));
+    assert!((bar(&rtl).visible[2] - 0.0).abs() < 0.05);
+
+    // RTL without mirror_in_rtl keeps physical X direction (slides left).
+    let mut unmirrored = Runtime::new(
+        Cfg { dir: crate::Direction::Rtl, mirror: false },
+        view,
+        (100.0, 8.0),
+        Env::new(true, 1.0),
+    );
+    assert!(unmirrored.frame(0.0));
+    assert!(unmirrored.frame(0.5));
+    assert!((bar(&unmirrored).rect[0] - (-50.0)).abs() < 0.05);
 }

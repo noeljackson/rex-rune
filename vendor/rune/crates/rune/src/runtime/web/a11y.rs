@@ -3,21 +3,76 @@
 //! and browser Find-in-page see the scene. In a page (`App::web_document`) the rects are in
 //! document coordinates and the mirror carries the page's scroll, selection and anchors.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-use std::hash::{Hash, Hasher};
 
-use serde_json::{Value, json};
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+use serde_json::Value;
 
 use super::*;
+use crate::a11y::roles;
 
+mod actions;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod focus;
+pub(crate) mod patch;
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) mod schedule;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod sync;
+mod text;
+mod tree;
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) use sync::CopyRevision;
+pub(crate) use text::clean_slice;
+
+/// Per-frame scroll/commit snapshot used to detect whether scroll or virtual-window movement
+/// happened on the current frame rather than comparing against the last flushed mirror.
+#[cfg(any(test, target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameStamp {
+    commits: u64,
+    non_virtual_commits: u64,
+    scroll_digest: u64,
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct A11yMirror {
     commits: u64,
+    non_virtual_commits: u64,
+    live_text_gen: u64,
+    live_layout_gen: u64,
     viewport: (u32, u32),
+    zoom: u32,
     scroll_digest: u64,
+    positioned_digest: u64,
+    /// Commit/tree stamp for `positioned_nodes` and `loop_nodes` so per-rAF checks stay O(1) when empty.
+    positioned_nodes_stamp: Option<(u64, u64, usize)>,
+    positioned_nodes: Vec<usize>,
+    loop_nodes: Vec<usize>,
+    /// Last observed `Scene::mutation_gen()` and monotonic counter bumped when a direct spatial
+    /// scene property (e.g. zero-spring `live_offset`, `live_rect`, `live_scale`) is touched.
+    scene_mutation_gen: u64,
+    spatial_rev: u64,
+    built_spatial_rev: u64,
+    /// Scroll/commit stamp observed on the previous frame (`web_a11y_frame_event`).
+    last_frame: Option<FrameStamp>,
+    /// Whether motion ran at the last build, and when (clock seconds) it was.
+    moving: bool,
+    built_at: f64,
+    built: bool,
+    root_dir: Option<&'static str>,
+    root_lang: Option<parley::fontique::Language>,
+    focused_path: String,
     json: String,
+    patch: patch::PatchState,
+    patch_json: String,
+    /// The focus proxy last sent (`web_a11y_focus`), and the commit, live-text generation, focus and caret selection digest it was read at.
+    focus_at: (u64, u64, String, Option<usize>, u64),
+    focus_json: String,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct A11yItem {
     pub kind: &'static str,
     pub path: String,
@@ -30,19 +85,171 @@ pub(crate) struct A11yItem {
     pub runs: Vec<A11yRun>,
     /// The HTML element a container stands for (`main`, `nav`, `section`, `ul`, ...).
     pub tag: Option<&'static str>,
+    /// The ARIA role it carries (a table's parts: `table`, `row`, `cell`, ...).
+    pub role: Option<&'static str>,
     /// The index of the container item it sits in.
     pub parent: Option<usize>,
     /// The element id an anchor link scrolls to (`#key`).
     pub id: Option<String>,
     /// A link's URL.
     pub href: Option<String>,
-    /// In a page, text's font, so the browser's selection and find highlights land on the
+    /// Text's font, so the browser's Find highlight (and, in a page, its selection) lands on the
     /// drawn glyphs.
     pub font: Option<A11yFont>,
     /// Text the browser selects and copies, in a page: `El::selectable` text, and text outside
     /// anything that takes the pointer (`Runtime::page_text_selects`).
     pub selectable: bool,
+    /// What describes it beyond its name (`El::description`, `El::described_by`'s words):
+    /// `aria-description`.
+    pub description: String,
+    /// A control's explicit value (`El::a11y_value`): a combobox's selected option or range text.
+    pub value: String,
+    /// A control's states: `aria-pressed` on a toggle button, `aria-selected`, `aria-checked`,
+    /// and its place in its set (`El::position_in_set`) on a control role (`role`).
+    pub pressed: Option<&'static str>,
+    pub selected: Option<bool>,
+    pub checked: Option<&'static str>,
+    pub set: Option<(usize, Option<usize>)>,
+    /// Effective live-region politeness (`aria-live`: `"polite"`, `"assertive"` or `"off"`).
+    pub live: Option<&'static str>,
+    /// Numeric range (`[min, max, value]` -> `aria-valuemin`, `aria-valuemax`, `aria-valuenow`).
+    pub range: Option<[f64; 3]>,
+    /// Human-readable value (`El::a11y_value` -> `aria-valuetext`).
+    pub value_text: String,
+    /// Disabled state (`El::disabled` -> `aria-disabled="true"`).
+    pub disabled: bool,
+    /// Busy state (`El::busy` -> `aria-busy="true"`).
+    pub busy: bool,
+    /// App-mode scroll viewport offset `[tx, ty]` in CSS pixels (`translate3d(-tx, -ty, 0)`).
+    pub scroll: Option<[f32; 2]>,
+    /// Extra WAI-ARIA states and relations (`aria-haspopup`, `aria-orientation`,
+    /// `aria-autocomplete`, `aria-multiselectable`, `aria-required`, `aria-controls`, `aria-owns`,
+    /// `aria-sort`, `aria-keyshortcuts`, `aria-rowspan`, `aria-colspan`).
+    pub aria: MirrorAria,
+    /// Explicit HTML `dir` (`"rtl"` or `"ltr"`) when this item's resolved `Flow` flips from its
+    /// mirror parent's; `None` when inherited.
+    pub dir: Option<&'static str>,
+    /// Custom accessibility action id (`El::a11y_action`) when this button mirrors a custom action.
+    pub custom_action: Option<String>,
+    /// Test selector identifier (`El::test_id`).
+    pub test_id: Option<String>,
+    /// Secure password textbox marker (`sec: true` in web automation mode; value stays empty).
+    pub secure: bool,
 }
+
+/// Bit-packed WAI-ARIA boolean flags stored on [`MirrorAria`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MirrorAriaFlags(u8);
+
+impl MirrorAriaFlags {
+    pub(crate) const MULTISELECTABLE: u8 = 1 << 0;
+    pub(crate) const REQUIRED: u8 = 1 << 1;
+    pub(crate) const MULTILINE: u8 = 1 << 2;
+    pub(crate) const READ_ONLY: u8 = 1 << 3;
+    pub(crate) const INVALID: u8 = 1 << 4;
+
+    #[inline]
+    pub(crate) const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, bit: u8, on: bool) {
+        if on {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+    }
+}
+
+/// Extra WAI-ARIA states and relations mirrored onto a web DOM item.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MirrorAria {
+    pub flags: MirrorAriaFlags,
+    pub sorted: Option<bool>,
+    pub has_popup: Option<crate::HasPopup>,
+    pub orientation: Option<crate::Orientation>,
+    pub auto_complete: Option<crate::AutoComplete>,
+    pub current: Option<crate::Current>,
+    pub role_description: Option<String>,
+    pub placeholder: Option<String>,
+    pub shortcut: Option<String>,
+    pub controls: Option<String>,
+    pub owns: Option<String>,
+    pub row_count: Option<u32>,
+    pub column_count: Option<u32>,
+    pub row_index: Option<u32>,
+    pub column_index: Option<u32>,
+    pub row_span: Option<std::num::NonZeroU32>,
+    pub column_span: Option<std::num::NonZeroU32>,
+    /// Starting ordinal for an ordered `<ol>` when `start != 1` (HTML `start` attribute).
+    pub list_start: Option<u64>,
+}
+
+impl MirrorAria {
+    #[inline]
+    pub(crate) const fn multiselectable(&self) -> bool {
+        self.flags.has(MirrorAriaFlags::MULTISELECTABLE)
+    }
+
+    #[inline]
+    pub(crate) fn set_multiselectable(&mut self, on: bool) {
+        self.flags.set(MirrorAriaFlags::MULTISELECTABLE, on);
+    }
+
+    #[inline]
+    pub(crate) const fn required(&self) -> bool {
+        self.flags.has(MirrorAriaFlags::REQUIRED)
+    }
+
+    #[inline]
+    pub(crate) fn set_required(&mut self, on: bool) {
+        self.flags.set(MirrorAriaFlags::REQUIRED, on);
+    }
+
+    #[inline]
+    pub(crate) const fn multiline(&self) -> bool {
+        self.flags.has(MirrorAriaFlags::MULTILINE)
+    }
+
+    #[inline]
+    pub(crate) fn set_multiline(&mut self, on: bool) {
+        self.flags.set(MirrorAriaFlags::MULTILINE, on);
+    }
+
+    #[inline]
+    pub(crate) const fn read_only(&self) -> bool {
+        self.flags.has(MirrorAriaFlags::READ_ONLY)
+    }
+
+    #[inline]
+    pub(crate) fn set_read_only(&mut self, on: bool) {
+        self.flags.set(MirrorAriaFlags::READ_ONLY, on);
+    }
+
+    #[inline]
+    pub(crate) const fn invalid(&self) -> bool {
+        self.flags.has(MirrorAriaFlags::INVALID)
+    }
+
+    #[inline]
+    pub(crate) fn set_invalid(&mut self, on: bool) {
+        self.flags.set(MirrorAriaFlags::INVALID, on);
+    }
+
+    #[inline]
+    pub(crate) const fn sorted_aria(&self) -> Option<&'static str> {
+        match self.sorted {
+            Some(true) => Some("ascending"),
+            Some(false) => Some("descending"),
+            None => None,
+        }
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<MirrorAria>() <= 216);
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct A11yFont {
@@ -52,8 +259,17 @@ pub(crate) struct A11yFont {
     pub line_height: f32,
     pub tracking: f32,
     pub italic: bool,
-    /// `"left"`, `"center"` or `"right"`.
+    /// Logical alignment: `"start"`, `"center"` or `"end"`.
     pub align: &'static str,
+    /// CSS `text-transform`: `"uppercase"` or `"lowercase"` when `El::text_case` is set.
+    pub text_transform: Option<&'static str>,
+}
+
+pub(crate) fn text_transform_name(case: Option<crate::TextCase>) -> Option<&'static str> {
+    match case? {
+        crate::TextCase::Uppercase => Some("uppercase"),
+        crate::TextCase::Lowercase => Some("lowercase"),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,568 +278,199 @@ pub(crate) struct A11yRun {
     pub href: Option<String>,
     pub path: Option<String>,
     pub link: Option<usize>,
+    pub description: Option<String>,
+    /// Optional `[x, y, w, h]` box in CSS pixels relative to the parent item's content origin
+    /// (set for `rune::positioned_text` lines and inline links).
+    pub rect: Option<[f32; 4]>,
+}
+
+impl A11yRun {
+    fn plain(text: String) -> Self {
+        A11yRun { text, href: None, path: None, link: None, description: None, rect: None }
+    }
+
+    fn is_plain(&self) -> bool {
+        self.href.is_none() && self.link.is_none() && self.rect.is_none()
+    }
 }
 
 impl A11yItem {
     fn new(kind: &'static str, path: &str, rect: [f32; 4]) -> Self {
         A11yItem { kind, path: path.to_owned(), rect, font_size: 0.0, level: None, expanded: None, text: String::new(),
-            runs: Vec::new(), tag: None, parent: None, id: None, href: None, font: None, selectable: false }
+            runs: Vec::new(), tag: None, role: None, parent: None, id: None, href: None, font: None, selectable: false, description: String::new(), value: String::new(), pressed: None, selected: None, checked: None, set: None,
+            live: None, range: None, value_text: String::new(), disabled: false, busy: false, scroll: None, aria: MirrorAria::default(), dir: None, custom_action: None, test_id: None, secure: false }
     }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     fn to_json(&self) -> Value {
-        let mut obj = serde_json::Map::new();
-        obj.insert("k".into(), json!(self.kind));
-        obj.insert("p".into(), json!(self.path));
-        obj.insert("r".into(), json!(self.rect));
-        if self.font_size != 0.0 { obj.insert("s".into(), json!(self.font_size)); }
-        if let Some(l) = self.level { obj.insert("l".into(), json!(l)); }
-        if let Some(x) = self.expanded { obj.insert("x".into(), json!(x)); }
-        if !self.text.is_empty() { obj.insert("t".into(), json!(self.text)); }
-        if let Some(g) = self.tag { obj.insert("g".into(), json!(g)); }
-        if let Some(a) = self.parent { obj.insert("a".into(), json!(a)); }
-        if let Some(id) = &self.id { obj.insert("i".into(), json!(id)); }
-        if let Some(h) = &self.href { obj.insert("h".into(), json!(h)); }
-        if let Some(f) = &self.font {
-            obj.insert("f".into(), json!([f.family, f.weight, f.line_height, f.tracking, f.italic, f.align]));
-        }
-        if self.selectable { obj.insert("e".into(), json!(true)); }
-        if !self.runs.is_empty() {
-            let runs: Vec<Value> = self.runs.iter().map(|r| {
-                let mut ro = serde_json::Map::new();
-                ro.insert("t".into(), json!(r.text));
-                if let Some(h) = &r.href { ro.insert("h".into(), json!(h)); }
-                if let Some(p) = &r.path { ro.insert("p".into(), json!(p)); }
-                if let Some(i) = r.link { ro.insert("i".into(), json!(i)); }
-                Value::Object(ro)
-            }).collect();
-            obj.insert("u".into(), Value::Array(runs));
-        }
-        Value::Object(obj)
+        Value::Object(patch::item_json_fields(self, self.parent))
     }
 }
 
-/// The HTML element a landmark or list role stands for. These wrap their children in the
-/// mirror, so the page outline reads as the app built it.
-pub(crate) fn container_tag(role: &str) -> Option<&'static str> {
-    Some(match role {
-        "main" => "main",
-        "navigation" => "nav",
-        "banner" => "header",
-        "contentinfo" => "footer",
-        "region" => "section",
-        "article" => "article",
-        "complementary" => "aside",
-        "list" => "ul",
-        "listitem" => "li",
-        "figure" => "figure",
-        _ => return None,
-    })
-}
+const ANCHOR_ID_BYTE_LUT: [bool; 256] = {
+    let mut lut = [false; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        lut[i] = b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+        i += 1;
+    }
+    lut
+};
 
-/// An element id from a key, for anchors: letters, digits, `-` and `_`, starting with a letter.
+/// ASCII bytes permitted in a sanitized CSS font family name (non-ASCII bytes `>= 0x80` are
+/// `false` so the fast byte loop falls through to Unicode `char::is_control` handling).
+const FONT_FAMILY_SAFE_ASCII: [bool; 256] = {
+    let mut lut = [false; 256];
+    let mut i = 0x20usize;
+    while i < 0x7f {
+        let b = i as u8;
+        lut[i] = !matches!(b, b'"' | b'\'' | b'\\' | b';' | b'{' | b'}' | b'<' | b'>');
+        i += 1;
+    }
+    lut
+};
+
+/// An element id from a key, for anchors: non-empty ASCII letters, digits, `-` and `_`.
+/// Leading digits are valid HTML5 ids (fragment links match verbatim; CSS selectors escape them).
 pub(crate) fn anchor_id(key: Option<&str>) -> Option<String> {
     let key = key?;
-    let ok = key.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let ok = !key.is_empty() && key.bytes().all(|b| ANCHOR_ID_BYTE_LUT[b as usize]);
     ok.then(|| key.to_owned())
+}
+
+/// Strips control characters and CSS/HTML syntax characters from a font family name so it
+/// stays inside a CSS double-quoted string and cannot break out of `<style>` or `cssText`.
+pub(crate) fn sanitize_font_family(name: &str) -> String {
+    if name.bytes().all(|b| FONT_FAMILY_SAFE_ASCII[b as usize]) {
+        return name.trim().to_owned();
+    }
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        let ok = if c.is_ascii() {
+            FONT_FAMILY_SAFE_ASCII[c as usize]
+        } else {
+            !c.is_control()
+        };
+        if ok {
+            out.push(c);
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.len() == out.len() {
+        out
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 pub(crate) fn family_name(family: crate::tok::Family) -> String {
     match family {
         crate::tok::Family::Sans => "sans".into(),
         crate::tok::Family::Mono | crate::tok::Family::SystemMono => "mono".into(),
-        crate::tok::Family::Named(name) => name.into(),
+        crate::tok::Family::Named(name) => {
+            let clean = sanitize_font_family(name);
+            if clean.is_empty() { "sans".into() } else { clean }
+        }
     }
 }
 
 pub(crate) fn align_name(align: crate::el::Align) -> &'static str {
     match align {
         crate::el::Align::Center => "center",
-        crate::el::Align::End => "right",
-        crate::el::Align::Start => "left",
+        crate::el::Align::End => "end",
+        crate::el::Align::Start => "start",
     }
 }
 
-/// Roles of controls a press works, which keep the pointer even without their own handler.
-const CONTROL_ROLES: [&str; 16] = ["button", "link", "tab", "checkbox", "switch", "radio", "combobox", "option",
-    "menuitem", "menuitemcheckbox", "menuitemradio", "slider", "spinbutton", "scrollbar", "textbox", "searchbox"];
+fn flow_name(flow: crate::el::Flow) -> &'static str {
+    match flow {
+        crate::el::Flow::Ltr => "ltr",
+        crate::el::Flow::Rtl => "rtl",
+    }
+}
 
 /// Node `n` takes the pointer: a press, drag, gesture or pointer handler, a control, or a field.
 /// Hover alone doesn't count; the page's mirror forwards hover to the canvas.
 pub(crate) fn takes_pointer(n: &Node) -> bool {
     let h = &n.handlers;
-    h.on_press.is_some() || h.on_double_press.is_some() || h.on_secondary_press.is_some()
+    h.on_press.is_some() || h.on_double_press.is_some() || h.on_secondary_press.is_some() || h.on_middle_press.is_some()
         || h.on_pointer_move.is_some() || h.on_drag.is_some() || h.drag_out.is_some() || h.on_drag_start.is_some()
-        || h.gestures.as_ref().is_some_and(|g| g.takes_gestures())
-        || n.input.is_some() || n.window_drag == crate::el::WindowDrag::Drag
+        || h.gestures.as_ref().is_some_and(|g| g.takes_pointer_gestures())
+        || n.input.is_some() || n.window_drag().is_drag() || matches!(n.window_drag(), crate::el::WindowDrag::Resize(_))
         || n.a11y.more.as_ref().is_some_and(|m| m.href.is_some())
-        || CONTROL_ROLES.contains(&n.role)
+        || roles::takes_pointer(n.role())
 }
 
-fn round1(v: f32) -> f32 { (v * 10.0).round() / 10.0 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckedAttr { Pressed, Checked, Selected }
 
-pub(crate) fn clean_slice(spec: &crate::el::TextSpec, a: usize, b: usize) -> String {
-    let a = a.min(spec.content.len());
-    let b = b.min(spec.content.len()).max(a);
-    if spec.cold.uncopied.is_empty() {
-        return spec.content[a..b].to_owned();
+/// Which ARIA state attribute carries `El::checked` for `aria_role` (`None` is an HTML `<button>`).
+fn checked_attr(aria_role: Option<&str>) -> Option<CheckedAttr> {
+    match aria_role {
+        None | Some("button") => Some(CheckedAttr::Pressed),
+        Some("checkbox" | "radio" | "switch" | "menuitem" | "menuitemcheckbox" | "menuitemradio" | "treeitem") => Some(CheckedAttr::Checked),
+        Some("tab" | "option") => Some(CheckedAttr::Selected),
+        _ => None,
     }
-    let mut out = String::with_capacity(b - a);
-    let mut cur = a;
-    for &(ua, ub) in &spec.cold.uncopied {
-        let (ua, ub) = (ua as usize, ub as usize);
-        if ub <= cur || ua >= b { continue; }
-        let stop = ua.max(cur).min(b);
-        if cur < stop { out.push_str(&spec.content[cur..stop]); }
-        cur = ub.min(b);
-    }
-    if cur < b { out.push_str(&spec.content[cur..b]); }
-    out
 }
 
-fn text_runs(path: &str, spec: &crate::el::TextSpec) -> Vec<A11yRun> {
-    if spec.cold.links.is_empty() {
-        let t = clean_slice(spec, 0, spec.content.len());
-        return if t.is_empty() { Vec::new() } else { vec![A11yRun { text: t, href: None, path: None, link: None }] };
-    }
-    let mut out = Vec::new();
-    let mut at = 0usize;
-    for (idx, link) in spec.cold.links.iter().enumerate() {
-        let (la, lb) = ((link.start as usize).min(spec.content.len()), (link.end as usize).min(spec.content.len()));
-        if la > at {
-            let before = clean_slice(spec, at, la);
-            if !before.is_empty() {
-                out.push(A11yRun { text: before, href: None, path: None, link: None });
-            }
-        }
-        if lb > la {
-            let label = clean_slice(spec, la, lb);
-            if !label.is_empty() {
-                out.push(A11yRun {
-                    text: label,
-                    href: Some(link.id.clone()),
-                    path: Some(path.to_owned()),
-                    link: Some(idx),
-                });
-            }
-        }
-        at = at.max(lb);
-    }
-    if at < spec.content.len() {
-        let tail = clean_slice(spec, at, spec.content.len());
-        if !tail.is_empty() {
-            out.push(A11yRun { text: tail, href: None, path: None, link: None });
-        }
-    }
-    out
+fn checked_str(c: crate::el::Checked) -> &'static str {
+    match c { crate::el::Checked::True => "true", crate::el::Checked::False => "false", crate::el::Checked::Mixed => "mixed" }
 }
 
-impl<S: 'static> Runtime<S> {
-    fn scroll_digest(&self) -> u64 {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        // A page hands horizontal scrolling to the DOM, whose container scrolls its own children:
-        // its offset changes nothing in the mirror, and hashing it would rewrite the whole page's
-        // items on every frame of a horizontal flick.
-        let mut entries: Vec<_> = self.scrolls.iter()
-            .map(|(id, s)| (id.0, s.offset.to_bits(), if self.page.is_some() { 0 } else { s.x.offset.to_bits() }))
-            .collect();
-        entries.sort_unstable_by_key(|e| e.0);
-        entries.hash(&mut h);
-        h.finish()
+fn live_str(live: crate::LiveRegion) -> &'static str {
+    match live {
+        crate::LiveRegion::Off => "off",
+        crate::LiveRegion::Polite => "polite",
+        crate::LiveRegion::Assertive => "assertive",
     }
+}
 
-    pub(crate) fn subtree_end(&self, root: usize) -> usize {
-        let mut j = root + 1;
-        while j < self.nodes.len() {
-            if std::iter::successors(self.nodes[j].parent, |&p| self.nodes[p].parent).any(|p| p == root) {
-                j += 1;
-            } else {
-                break;
-            }
-        }
-        j
-    }
+fn effective_live(n: &Node) -> Option<&'static str> {
+    n.a11y.live.or_else(|| roles::default_live(n.role())).map(live_str)
+}
 
-    /// Every node's [`Self::subtree_end`], in one reverse pass: a node's children always come
-    /// after it, so each subtree's end is known before the parent that extends to it. Walking the
-    /// parent chain per node instead costs a page's depth per node on every mirror build.
-    fn subtree_ends(&self) -> Vec<usize> {
-        let mut ends: Vec<usize> = (1..=self.nodes.len()).collect();
-        for i in (0..self.nodes.len()).rev() {
-            if let Some(p) = self.nodes[i].parent { ends[p] = ends[p].max(ends[i]); }
-        }
-        ends
-    }
+fn finite_range(n: &Node) -> Option<[f64; 3]> {
+    let r = n.a11y.more.as_deref()?.range?;
+    (r.min.is_finite() && r.max.is_finite() && r.value.is_finite()).then_some([r.min, r.max, r.value])
+}
 
-    /// In a page, which nodes' text the browser selects without `El::selectable`, as a web page's
-    /// text selects: all of it but text inside something that takes the pointer (mirrored text
-    /// takes the pointer from the canvas, so it would swallow that control's press) or inside
-    /// `El::unselectable`. Empty outside a page. A parent always comes before its children.
-    pub(crate) fn page_text_selects(&self) -> Vec<bool> {
-        if self.page.is_none() { return Vec::new(); }
-        let mut out = vec![false; self.nodes.len()];
-        for (i, n) in self.nodes.iter().enumerate() {
-            let inherited = n.parent.is_none_or(|p| out[p]);
-            out[i] = inherited && !n.a11y.unselectable && !takes_pointer(n);
-        }
-        out
-    }
+pub(crate) fn round1(v: f32) -> f32 { (v * 10.0).round() / 10.0 }
 
-    pub(crate) fn descendant_label(&self, root: usize, end: usize) -> String {
-        let mut parts = Vec::new();
-        for j in root..end {
-            if !self.allowed(j) || self.subtree_exiting(j) || self.nodes[j].vis.opacity <= 0.01 { continue; }
-            if let Some(lbl) = self.nodes[j].label.as_deref().filter(|s| !s.trim().is_empty()) {
-                parts.push(lbl.trim().to_owned());
-                continue;
-            }
-            if let Some(spec) = self.nodes[j].text.as_deref().filter(|t| !t.redacted && self.nodes[j].input.is_none()) {
-                let s = clean_slice(spec, 0, spec.content.len());
-                if !s.trim().is_empty() { parts.push(s.trim().to_owned()); }
-            }
-        }
-        parts.join(" ")
-    }
-
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+impl RuntimeCore {
     /// Collect semantic DOM items for the current laid-out scene.
     pub fn a11y_json(&self) -> String {
         let values: Vec<Value> = self.web_a11y_items().iter().map(A11yItem::to_json).collect();
         serde_json::to_string(&values).unwrap_or_else(|_| "[]".into())
-    }
-
-    /// Node `i`'s drawn box in the mirror's coordinates: the band's, plus where the band starts in
-    /// the document, and `dx` points right for content inside a horizontal scroller the browser
-    /// scrolls itself. Both are added in `f64` and rounded once, so a fractional device-pixel
-    /// scroll offset can't round the same document position two ways between frames.
-    fn mirror_rect(&self, i: usize, dx: f64) -> [f32; 4] {
-        let b = self.drawn_box(i);
-        let (dx, dy) = (dx, f64::from(self.page_offset()));
-        let (left, right) = (f64::from(b[0]) + dx, f64::from(b[2]) + dx);
-        let (top, bottom) = (f64::from(b[1]) + dy, f64::from(b[3]) + dy);
-        [round1(left as f32), round1(top as f32), round1((right - left).max(0.0) as f32), round1((bottom - top).max(0.0) as f32)]
-    }
-
-    pub(crate) fn web_a11y_items(&self) -> Vec<A11yItem> {
-        let mut out: Vec<A11yItem> = Vec::new();
-        let mut last_flow_parent: Option<usize> = None;
-        let mut inline: Option<Inline> = None;
-        let ends = self.subtree_ends();
-        let selects = self.page_text_selects();
-        // Open containers: (end of their node subtree, their item index).
-        let mut open: Vec<(usize, usize)> = Vec::new();
-        // Open horizontal scrollers and how far the browser has scrolled each, so their content
-        // mirrors where it sits inside them rather than where the scroll puts it.
-        let mut scrollers: Vec<(usize, f64)> = Vec::new();
-        let mut i = 0;
-        while i < self.nodes.len() {
-            while open.last().is_some_and(|&(end, _)| i >= end) { open.pop(); }
-            while scrollers.last().is_some_and(|&(end, _)| i >= end) { scrollers.pop(); }
-            let parent = open.last().map(|&(_, item)| item);
-            let n = &self.nodes[i];
-            let end = ends[i];
-            if !self.allowed(i) || self.subtree_exiting(i) || n.vis.opacity <= 0.01 || n.a11y.hidden
-                || matches!(n.role, "none" | "presentation")
-            {
-                i = end;
-                last_flow_parent = None;
-                continue;
-            }
-            if n.input.is_some() {
-                i = end;
-                last_flow_parent = None;
-                continue;
-            }
-            // A page hands every horizontal viewport to the DOM: iOS scrolls it natively, at the
-            // compositor's rate, with axis locking, momentum and text selection.
-            if self.page.is_some() && n.scroll_axes == crate::el::ScrollAxes::X {
-                let rect = self.mirror_rect(i, 0.0);
-                let offset = self.scrolls.get(&n.id).map_or(0.0, |st| st.x.offset);
-                let mut item = A11yItem::new("scroll_x", &n.path, rect);
-                item.tag = Some("div");
-                item.parent = parent;
-                out.push(item);
-                open.push((end, out.len() - 1));
-                scrollers.push((end, offset));
-                last_flow_parent = None;
-                i += 1;
-                continue;
-            }
-            let shift: f64 = scrollers.iter().map(|&(_, offset)| offset).sum();
-            let rect = self.mirror_rect(i, shift);
-            let push = |out: &mut Vec<A11yItem>, mut item: A11yItem| {
-                item.parent = parent;
-                out.push(item);
-            };
-
-            if let Some(tag) = container_tag(n.role) {
-                let mut item = A11yItem::new("group", &n.path, rect);
-                item.tag = Some(tag);
-                item.id = anchor_id(n.key.as_deref());
-                item.text = n.label.clone().filter(|s| !s.trim().is_empty()).unwrap_or_default();
-                push(&mut out, item);
-                open.push((end, out.len() - 1));
-                last_flow_parent = None;
-                i += 1;
-                continue;
-            }
-            if let Some(href) = n.a11y.more.as_ref().and_then(|m| m.href.clone()) {
-                let label = n.label.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| self.descendant_label(i, end));
-                if !label.is_empty() && rect[2] > 0.0 && rect[3] > 0.0 {
-                    let mut item = A11yItem::new("link", &n.path, rect);
-                    item.text = label;
-                    item.href = Some(href);
-                    item.id = anchor_id(n.key.as_deref());
-                    push(&mut out, item);
-                }
-                i = end;
-                last_flow_parent = None;
-                continue;
-            }
-            if matches!(n.role, "image" | "img") && let Some(label) = n.label.clone().filter(|s| !s.trim().is_empty()) {
-                let mut item = A11yItem::new("image", &n.path, rect);
-                item.text = label;
-                push(&mut out, item);
-                i = end;
-                last_flow_parent = None;
-                continue;
-            }
-            let button_like = (n.role == "button" || n.handlers.on_press.is_some()) && n.window_drag != crate::el::WindowDrag::Drag;
-            // Only collapse a pressable container into one button when it doesn't wrap an entire
-            // multi-block section with independent buttons inside.
-            let nested_press = (i + 1..end).any(|j| self.nodes[j].handlers.on_press.is_some() || self.nodes[j].role == "button");
-            if button_like && !nested_press && rect[2] > 0.0 && rect[3] > 0.0 {
-                let label = n.label.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| self.descendant_label(i, end));
-                if !label.is_empty() {
-                    let mut item = A11yItem::new("button", &n.path, rect);
-                    item.expanded = n.a11y.expanded;
-                    item.text = label;
-                    push(&mut out, item);
-                    i = end;
-                    last_flow_parent = None;
-                    continue;
-                }
-            }
-            if let Some(spec) = n.text.as_deref().filter(|t| !t.redacted && rect[2] > 0.0 && rect[3] > 0.0) {
-                let runs = text_runs(&n.path, spec);
-                let selectable = spec.selectable || selects.get(i).copied().unwrap_or(false);
-                if !runs.is_empty() {
-                    let is_heading = n.role == "heading";
-                    // Flowed word-by-word paragraphs (`pr_chips::flow`) put sibling words (or 1-word
-                    // wrapper rows) inside one flex-wrap line row: merge consecutive inline text runs
-                    // sharing that flow container so screen readers and Find-in-page see whole sentences.
-                    let flow_group = n.parent.and_then(|p| {
-                        if self.nodes[p].key.as_deref().is_none() && self.nodes[p].parent.is_some()
-                            && self.nodes[i].key.as_deref().is_some_and(|k| k.starts_with("flow-"))
-                        {
-                            self.nodes[p].parent
-                        } else if self.nodes[i].key.as_deref().is_some_and(|k| k.starts_with("flow-")) {
-                            Some(p)
-                        } else {
-                            None
-                        }
-                    });
-                    if !is_heading && flow_group.is_some() && flow_group == last_flow_parent
-                        && let Some(prev) = out.last_mut().filter(|it| it.kind == "text")
-                    {
-                        merge_flow(prev, rect, runs);
-                        i += 1;
-                        continue;
-                    }
-                    let text_rect = if self.page.is_some() { inset_rect(rect, n.inset) } else { rect };
-                    if !is_heading && flow_group.is_none()
-                        && let Some(prev) = inline.filter(|l| l.item + 1 == out.len() && l.parent == n.parent)
-                        && let Some(gap) = prev.gap(n.target, spec.style, selectable)
-                        && let Some(item) = out.last_mut().filter(|it| it.kind == "text")
-                    {
-                        join_inline(item, text_rect, runs, gap > spec.style.size * 0.15);
-                        inline = Some(Inline { right: n.target[2], ..prev });
-                        i += 1;
-                        continue;
-                    }
-                    let (plain, rich_runs) = if runs.len() == 1 && runs[0].href.is_none() && flow_group.is_none() {
-                        (runs.into_iter().next().unwrap().text, Vec::new())
-                    } else {
-                        (String::new(), runs)
-                    };
-                    let mut item = A11yItem::new(if is_heading { "heading" } else { "text" }, &n.path, rect);
-                    item.font_size = round1(spec.style.size);
-                    item.level = is_heading.then(|| n.a11y.level.unwrap_or(2).clamp(1, 6));
-                    item.text = plain;
-                    item.runs = rich_runs;
-                    item.id = if is_heading { anchor_id(n.key.as_deref()) } else { None };
-                    if self.page.is_some() {
-                        item.rect = text_rect;
-                        let style = spec.style;
-                        item.font = Some(A11yFont {
-                            family: family_name(style.family),
-                            weight: style.weight,
-                            line_height: round1(if style.line_height > 0.0 { style.line_height } else { style.size * 1.25 }),
-                            tracking: style.tracking,
-                            italic: style.italic,
-                            align: align_name(spec.align),
-                        });
-                        item.selectable = selectable;
-                    }
-                    push(&mut out, item);
-                    last_flow_parent = if is_heading { None } else { flow_group };
-                    inline = (!is_heading && flow_group.is_none()).then(|| Inline {
-                        parent: n.parent,
-                        item: out.len() - 1,
-                        right: n.target[2],
-                        top: n.target[1],
-                        bottom: n.target[3],
-                        style: spec.style,
-                        selectable,
-                    });
-                }
-            } else if n.role == "heading" && let Some(lbl) = n.label.clone().filter(|s| !s.trim().is_empty()) {
-                let mut item = A11yItem::new("heading", &n.path, rect);
-                item.font_size = 16.0;
-                item.level = Some(n.a11y.level.unwrap_or(2).clamp(1, 6));
-                item.text = lbl;
-                item.id = anchor_id(n.key.as_deref());
-                push(&mut out, item);
-                last_flow_parent = None;
-            }
-            i += 1;
-        }
-        out
-    }
-
-    /// The page's horizontal scroll viewports: their paths and how far each is scrolled right.
-    /// The browser's mirror holds the containers, so the DOM keeps an offset Rune scrolls too.
-    pub(crate) fn page_scroll_x(&self) -> Vec<(String, f32)> {
-        if self.page.is_none() { return Vec::new(); }
-        self.nodes.iter()
-            .filter(|n| n.scroll_axes == crate::el::ScrollAxes::X)
-            .filter_map(|n| self.scrolls.get(&n.id).map(|st| (n.path.clone(), st.x.offset as f32)))
-            .collect()
-    }
-
-    /// Returns updated JSON only when layout commits, viewport or scroll positions changed.
-    pub(crate) fn web_a11y<'a>(&self, mirror: &'a mut A11yMirror) -> Option<&'a str> {
-        let vp = (self.viewport.0.to_bits(), if self.page.is_some() { 0 } else { self.viewport.1.to_bits() });
-        let sd = self.scroll_digest();
-        if mirror.commits == self.commits && mirror.viewport == vp && mirror.scroll_digest == sd && !mirror.json.is_empty() {
-            return None;
-        }
-        mirror.commits = self.commits;
-        mirror.viewport = vp;
-        mirror.scroll_digest = sd;
-        let values: Vec<Value> = self.web_a11y_items().iter().map(A11yItem::to_json).collect();
-        let next = serde_json::to_string(&values).unwrap_or_else(|_| "[]".into());
-        if mirror.json == next {
-            return None;
-        }
-        mirror.json = next;
-        Some(&mirror.json)
-    }
-
-    /// Dispatches assistive-tech activation of a mirrored button or inline link.
-    pub(crate) fn web_a11y_action(&mut self, event: &serde_json::Value) -> bool {
-        let Some(path) = event["path"].as_str() else { return false };
-        match event["kind"].as_str() {
-            Some("a11y_press") => {
-                let Some(i) = self.live(path) else { return false };
-                if self.nodes[i].handlers.on_press.is_none() { return false; }
-                self.queue.push(Action::Press(path.to_owned(), crate::PointerButton::Primary));
-                true
-            }
-            Some("a11y_link") => {
-                let Some(k) = event["link"].as_u64().and_then(|n| usize::try_from(n).ok()) else { return false };
-                let Some(i) = self.live(path) else { return false };
-                if self.nodes[i].text.as_ref().is_none_or(|t| k >= t.cold.links.len()) { return false; }
-                self.queue.push(Action::Link(path.to_owned(), k));
-                true
-            }
-            _ => false,
-        }
-    }
-}
-
-/// Joins one more flowed word run into the paragraph item before it.
-fn merge_flow(prev: &mut A11yItem, rect: [f32; 4], runs: Vec<A11yRun>) {
-    prev.rect = union(prev.rect, rect);
-    let needs_space = prev.runs.last().is_some_and(|r| !r.text.ends_with(char::is_whitespace))
-        && runs.first().is_some_and(|r| !r.text.starts_with(char::is_whitespace) && !r.text.starts_with([')', ']', '.', ',', ';', ':']));
-    if needs_space {
-        if let Some(last) = prev.runs.last_mut().filter(|r| r.href.is_none()) {
-            last.text.push(' ');
-        } else {
-            prev.runs.push(A11yRun { text: " ".into(), href: None, path: None, link: None });
-        }
-    }
-    if runs.len() == 1 && runs[0].href.is_none()
-        && let Some(last) = prev.runs.last_mut().filter(|r| r.href.is_none())
-    {
-        last.text.push_str(&runs[0].text);
-    } else {
-        prev.runs.extend(runs);
-    }
-}
-
-fn union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
-    let (x0, y0) = (a[0].min(b[0]), a[1].min(b[1]));
-    let (x1, y1) = ((a[0] + a[2]).max(b[0] + b[2]), (a[1] + a[3]).max(b[1] + b[3]));
-    [x0, y0, round1(x1 - x0), round1(y1 - y0)]
-}
-
-fn inset_rect(rect: [f32; 4], inset: [f32; 4]) -> [f32; 4] {
-    [round1(rect[0] + inset[0]), round1(rect[1] + inset[1]),
-        round1((rect[2] - inset[0] - inset[2]).max(0.0)), round1((rect[3] - inset[1] - inset[3]).max(0.0))]
-}
-
-/// The last text item and where its node's laid-out box ends, so a sibling text that carries on
-/// the same line joins it: a code line drawn one text per token mirrors as one line, which reads,
-/// finds and copies as the line rather than token by token.
-#[derive(Clone, Copy)]
-struct Inline {
-    parent: Option<usize>,
-    item: usize,
-    right: f32,
-    top: f32,
-    bottom: f32,
-    style: crate::tok::TextStyle,
-    selectable: bool,
-}
-
-impl Inline {
-    /// The gap in points from the last text to `target`, when `target` carries on its line in the
-    /// same face; a larger gap is a separate column, not the same run of text.
-    fn gap(&self, target: [f32; 4], style: crate::tok::TextStyle, selectable: bool) -> Option<f32> {
-        let a = self.style;
-        let same_face = (a.family, a.size, a.weight, a.tracking) == (style.family, style.size, style.weight, style.tracking)
-            && self.selectable == selectable;
-        let height = (self.bottom - self.top).min(target[3] - target[1]);
-        let overlap = self.bottom.min(target[3]) - self.top.max(target[1]);
-        let gap = target[0] - self.right;
-        (same_face && height > 0.0 && overlap >= height * 0.5 && (-0.5..=style.size * 0.6).contains(&gap)).then_some(gap)
-    }
-}
-
-/// Appends a sibling's text to the line item before it, with a space when a visible gap stands
-/// for one.
-fn join_inline(prev: &mut A11yItem, rect: [f32; 4], mut runs: Vec<A11yRun>, gap: bool) {
-    prev.rect = union(prev.rect, rect);
-    let ends_blank = if prev.runs.is_empty() { prev.text.ends_with(char::is_whitespace) } else { prev.runs.last().is_some_and(|r| r.text.ends_with(char::is_whitespace)) };
-    if gap && !ends_blank && runs.first().is_some_and(|r| !r.text.starts_with(char::is_whitespace)) {
-        runs.insert(0, A11yRun { text: " ".into(), href: None, path: None, link: None });
-    }
-    if prev.runs.is_empty() && runs.iter().all(|r| r.href.is_none()) {
-        for r in runs { prev.text.push_str(&r.text); }
-        return;
-    }
-    if prev.runs.is_empty() {
-        prev.runs.push(A11yRun { text: std::mem::take(&mut prev.text), href: None, path: None, link: None });
-    }
-    for r in runs {
-        match prev.runs.last_mut() {
-            Some(last) if last.href.is_none() && r.href.is_none() => last.text.push_str(&r.text),
-            _ => prev.runs.push(r),
-        }
     }
 }
 
 #[cfg(test)]
 #[path = "a11y_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "a11y/mirror_tests.rs"]
+mod mirror_tests;
+#[cfg(test)]
+#[path = "a11y/link_tests.rs"]
+mod link_tests;
+#[cfg(test)]
+#[path = "a11y/role_none_tests.rs"]
+mod role_none_tests;
+#[cfg(test)]
+#[path = "a11y/text_transform_tests.rs"]
+mod text_transform_tests;
+#[cfg(test)]
+#[path = "a11y/test_id_tests.rs"]
+mod test_id_tests;
+#[cfg(test)]
+#[path = "a11y/automation_tests.rs"]
+mod automation_tests;
+#[cfg(test)]
+#[path = "a11y/positioned_tests.rs"]
+mod positioned_tests;
+#[cfg(test)]
+#[path = "a11y/focus_tests.rs"]
+mod focus_tests;

@@ -1,6 +1,6 @@
 //! Exercises the real host controller, using only sessions created by this probe.
 use anyhow::{Context, Result, ensure};
-use rex_linux::{
+use rex_rune::{
     connection::{Command, Connection, HostCommand, HostConnection, HostModel},
     transport,
 };
@@ -80,7 +80,7 @@ async fn run() -> Result<()> {
         .nth(1)
         .unwrap_or_else(transport::local_endpoint);
     // An ssh:// endpoint is reached through a forward of the server's socket.
-    let _tunnel = rex_linux::ssh::Tunnel::for_endpoint(&endpoint).await?;
+    let _tunnel = rex_rune::ssh::Tunnel::for_endpoint(&endpoint).await?;
     let endpoint = _tunnel
         .as_ref()
         .map_or(endpoint, |t| t.endpoint().to_owned());
@@ -112,8 +112,12 @@ async fn run() -> Result<()> {
         let original=ready(&host).await?;
         println!("STARTUP first terminal frame in {} ms (controller probe polling)", started.elapsed().as_millis());
         let stats = model(&host).protocol;
-        ensure!(stats.api_revision == revision, "host negotiated the wrong revision");
-        ensure!(stats.bootstrap_requests == 1 && stats.attach_requests == 0 && stats.bundled_tickets_used == 1 && stats.data_connect_requests == 0, "cold startup did not use the bundled ticket");
+        ensure!(stats.api_revision == Some(revision), "host negotiated the wrong revision");
+        if revision >= 8 {
+            ensure!(stats.bootstrap_requests == 1 && stats.attach_requests == 0 && stats.bundled_tickets_used == 1 && stats.data_connect_requests == 0, "cold startup did not use the bundled ticket");
+        } else {
+            ensure!(stats.bootstrap_requests == 1 && stats.attach_requests == 0 && stats.bundled_tickets_used == 0 && stats.data_connect_requests == 1, "pre-rev-8 cold startup did not fall back to data.connect");
+        }
         println!("PASS API {revision} startup: {} bootstrap, {} attach, {} bundled tickets, {} data.connect", stats.bootstrap_requests, stats.attach_requests, stats.bundled_tickets_used, stats.data_connect_requests);
         let block=original.model.lock().unwrap().block.clone();
         ensure!(!original.model.lock().unwrap().owner,"navigation took ownership");
@@ -198,7 +202,7 @@ async fn run() -> Result<()> {
         wait(&ambiguous, "ambiguous selection", |m| m.connected).await?;
         ensure!(model(&ambiguous).selected.is_none() && model(&ambiguous).terminals.is_empty(), "ambiguous label selected an arbitrary session");
         drop(ambiguous);
-        let created_host = HostConnection::spawn(endpoint.clone(), None, Some((format!("probe-created-{}", std::process::id()), None)), None, true, None);
+        let created_host = HostConnection::spawn(endpoint.clone(), None, Some(rex_rune::connection::NewSession { label: Some(format!("probe-created-{}", std::process::id())), ..Default::default() }), None, true, None);
         ready(&created_host).await?;
         created.push(model(&created_host).selected.context("created selection")?);
         ensure!(model(&created_host).protocol.data_connect_requests == 1, "new terminal did not fall back to data.connect");
@@ -214,7 +218,12 @@ async fn run() -> Result<()> {
         let windows = observer.call(session::View::new(&multi.session_id)).await?.windows;
         let first_window = windows[0].window_id.as_ref().context("first window")?;
         let second_window = windows[1].window_id.as_ref().context("second window")?;
-        observer.call_raw("session.new_split", json!({"session_id":multi.session_id,"anchor_id":windows[0].focused_block_id,
+        let anchor_key = if observer.welcome().api_revision == 0 {
+            "anchor_block_id"
+        } else {
+            "anchor_id"
+        };
+        observer.call_raw("session.new_split", json!({"session_id":multi.session_id, anchor_key:windows[0].focused_block_id,
             "direction":"horizontal","side":"after","layout":Layout::shell(),"focus":true})).await?;
         observer.call_raw("session.focus_window", json!({"session_id":multi.session_id,"window_id":first_window})).await?;
         let multi_host = HostConnection::spawn(endpoint.clone(), Some(multi.session_id.clone()), None, None, true, None);
@@ -222,7 +231,11 @@ async fn run() -> Result<()> {
         request(&multi_host, &multi.session_id, "session.focus_window", json!({"window_id":second_window}))?;
         wait(&multi_host, "inactive window ticket", |m| m.terminals.len() == 3 && m.terminals.values().all(|c| c.model.lock().unwrap().connected)).await?;
         let stats = model(&multi_host).protocol;
-        ensure!(stats.bundled_tickets_used == 3 && stats.data_connect_requests == 0, "split/inactive-window tickets were not reused");
+        if revision >= 8 {
+            ensure!(stats.bundled_tickets_used == 3 && stats.data_connect_requests == 0, "split/inactive-window tickets were not reused");
+        } else {
+            ensure!(stats.bundled_tickets_used == 0 && stats.data_connect_requests == 3, "pre-rev-8 split/inactive-window panes did not fall back to data.connect");
+        }
         drop(multi_host);
         println!("PASS three panes across split and inactive windows: {} bundled, {} data.connect", stats.bundled_tickets_used, stats.data_connect_requests);
         Ok(())

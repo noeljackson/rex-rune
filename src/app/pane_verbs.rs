@@ -7,7 +7,7 @@ use super::{
     term::Term,
     workspace::Workspace,
 };
-use rex_linux::connection::Command;
+use rex_rune::connection::Command;
 use rexrs::api::session::Window;
 use rune::Tx;
 
@@ -39,9 +39,6 @@ impl Workspace {
     /// pane (or a zoomed pane to restore), as the header's button does. Every other row
     /// always can.
     pub fn pane_verb_available(&self, target: &PaneTarget, action: PaneAction) -> bool {
-        if self.pane_in_detached_window(target) {
-            return false;
-        }
         let term = self.pane_term(target);
         match action {
             PaneAction::Copy => term.is_some_and(Term::has_selection),
@@ -50,10 +47,11 @@ impl Workspace {
                 term.is_some_and(|t| t.status().live)
             }
             PaneAction::Zoom => self.pane_window(target).is_some_and(pane_header::can_zoom),
-            PaneAction::Float => super::floating::target_available(self, target, "pane.float"),
-            PaneAction::Minimize => {
-                super::floating::target_available(self, target, "pane.minimize_floating")
+            PaneAction::Ports => {
+                target.host == self.active
+                    && self.model().selected.as_ref() == Some(&target.session)
             }
+            PaneAction::ProgramResume => self.program_resume_menu_detail(target).is_some(),
             _ => true,
         }
     }
@@ -72,6 +70,16 @@ impl Workspace {
     pub(super) fn pane_verb(&mut self, target: PaneTarget, action: PaneAction, tx: &mut Tx) {
         let key = (self.hosts[target.host].id, target.block.clone());
         match action {
+            PaneAction::Ports => {
+                if self.pane_verb_available(&target, action) {
+                    self.show_ports(Some(target.block));
+                }
+            }
+            PaneAction::ProgramResume => {
+                if self.pane_verb_available(&target, action) {
+                    self.show_program_resume(Some(target.block));
+                }
+            }
             PaneAction::Copy => {
                 let text = self.terminals.get(&key).and_then(Term::copy_text);
                 if let Some(text) = text.filter(|t| !t.is_empty()) {

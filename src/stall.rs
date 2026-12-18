@@ -3,7 +3,7 @@
 //! A frozen window has more than one cause, and the process is usually restarted before anyone
 //! can look at it. So the client watches itself: each thread that must keep running stamps a
 //! [`Beat`], a watcher thread checks the stamps, and when one stops for [`STALL`] it writes a
-//! report under `$XDG_STATE_HOME/rex-linux/stalls/` (default `~/.local/state`). The report
+//! report under `$XDG_STATE_HOME/rex-rune/stalls/` (default `~/.local/state`). The report
 //! holds which thread stopped, the last pipeline events (`pipe_trace`), and every thread's
 //! stack, read with `gdb` when it is installed. A host worker that stops is also restarted, so
 //! its panes come back without restarting the client.
@@ -140,7 +140,7 @@ fn watcher() {
             crate::pipe_trace::event("stall", format!("{name} {}s", age.as_secs()));
             let path = report(&reports_dir(), &name, age, true);
             eprintln!(
-                "rex-linux: {name} has not run for {}s; report: {}",
+                "rex-rune: {name} has not run for {}s; report: {}",
                 age.as_secs(),
                 path.as_deref()
                     .map_or("(not written)".into(), |p| p.display().to_string())
@@ -159,14 +159,14 @@ fn watcher() {
     }
 }
 
-/// `$XDG_STATE_HOME/rex-linux/stalls`, default `~/.local/state/rex-linux/stalls`.
+/// `$XDG_STATE_HOME/rex-rune/stalls`, default `~/.local/state/rex-rune/stalls`.
 pub fn reports_dir() -> PathBuf {
     std::env::var_os("XDG_STATE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
         .unwrap_or_else(std::env::temp_dir)
-        .join("rex-linux/stalls")
+        .join("rex-rune/stalls")
 }
 
 /// Write a stall report into `dir`: what stopped and for how long, the recent pipeline events,
@@ -188,7 +188,7 @@ pub fn report(dir: &Path, name: &str, age: Duration, stacks: bool) -> Option<Pat
         .ok()?;
     let _ = writeln!(
         file,
-        "rex-linux {} stall report\n{name} has not run for {} s (limit {} s).\nProcess {}, up {} s.\n\nRecent pipeline events (oldest first):",
+        "rex-rune {} stall report\n{name} has not run for {} s (limit {} s).\nProcess {}, up {} s.\n\nRecent pipeline events (oldest first):",
         env!("CARGO_PKG_VERSION"),
         age.as_secs(),
         STALL.as_secs(),
@@ -226,6 +226,7 @@ fn write_stacks(file: &std::fs::File) {
         .spawn();
     let Ok(mut child) = child else { return };
     // SAFETY: prctl with integer arguments only; it changes who may trace this process.
+    #[cfg(target_os = "linux")]
     unsafe {
         libc::prctl(libc::PR_SET_PTRACER, child.id() as libc::c_ulong, 0, 0, 0);
     }
@@ -242,6 +243,7 @@ fn write_stacks(file: &std::fs::File) {
         }
     }
     // SAFETY: as above; 0 clears the named tracer.
+    #[cfg(target_os = "linux")]
     unsafe {
         libc::prctl(libc::PR_SET_PTRACER, 0 as libc::c_ulong, 0, 0, 0);
     }

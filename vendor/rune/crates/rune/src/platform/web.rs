@@ -2,26 +2,70 @@
 //! demand-driven rAF and its device-pixel-content-box ResizeObserver (with DPR fallback).
 use std::{cell::RefCell, rc::Rc, sync::{Arc, atomic::Ordering}, time::Duration};
 use wasm_bindgen::JsCast;
-use winit::{application::ApplicationHandler, event::WindowEvent, event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
-    platform::web::{EventLoopExtWebSys, WindowAttributesExtWebSys, WindowExtWebSys}, window::{Window, WindowId}};
-use crate::{App, Runtime, Env, render::{Gpu, Renderer}, time::Instant};
+use winit::{event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    platform::web::{EventLoopExtWebSys, WindowExtWebSys}, window::{Window, WindowId}};
+use crate::{App, app::SharedCore, time::Instant};
 use super::web_math;
+use app::{PendingApp, TypedWebApp, WebApp};
+use gpu::Draw;
 
-/// The overscan a page's canvas carries above and below the window, in CSS points: the distance
-/// the browser's compositor can scroll before Rune has to draw a new band.
-const SKIRT: f32 = 256.0;
-#[cfg(feature = "embedded-fonts")]
+mod app;
+mod cpu_canvas;
+#[cfg(debug_assertions)]
+mod dev_state;
+mod draw;
+mod drop;
+mod file_dialog;
+mod frame;
 mod full_faces;
+mod fullscreen;
+mod gpu;
+mod handler;
+mod handover;
 pub(crate) mod health;
 mod input;
+mod islands;
+mod lifecycle;
+mod location;
+mod memory;
+#[cfg(all(target_os = "unknown", feature = "web-video"))]
+mod native_surfaces;
+mod network;
 mod page;
+mod page_fonts;
+mod panic_hook;
+mod pipelines;
 pub(crate) mod platform;
+mod pointer_telemetry;
+mod present;
+mod readback;
+mod recovery;
+mod setup;
+mod static_snapshot;
+mod surface;
+pub mod wasm_worker;
+mod web_images;
+mod windows;
+pub(crate) use rune_text::segmenter;
+pub(crate) use memory::{sample_island_memory, sample_primary_memory};
+pub(crate) use windows::notify_opened;
+pub use crate::IslandHandle;
+pub use crate::prefs::{StorageEstimate, storage_estimate, storage_persist, storage_persisted};
+pub use islands::mount_island;
+#[cfg(all(target_os = "unknown", feature = "web-video"))]
+pub use native_surfaces::{WebSurfaceHandle, register_surface};
+pub use static_snapshot::{clear_static_html, load_static_html, store_static_html};
+pub use wasm_worker::{WasmWorker, WasmWorkerConfig, WasmWorkerError, WasmWorkerExports, WasmWorkerStatus, WireError, WireFrame, WireKind};
+pub(crate) use islands::{PendingIsland, pending_from_app as pending_island_from_app};
+use setup::{error, error_with_options, text_probe, warn_native_window};
 
 thread_local! {
     static INSETS: std::cell::Cell<[f32; 4]> = const { std::cell::Cell::new([0.0; 4]) };
     /// The largest viewport's height in CSS points (`100lvh`): a page's band is sized from it so
     /// a phone's toolbar coming and going never changes the band.
     static LARGE_VIEWPORT: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    /// The page's primary pointer can't hover (CSS `(hover: none)`): a phone's or tablet's touch screen.
+    static PRIMARY_POINTER: std::cell::Cell<PrimaryPointer> = const { std::cell::Cell::new(PrimaryPointer::Hover) };
 }
 
 pub(crate) fn safe_area() -> [f32; 4] { INSETS.get() }
@@ -29,11 +73,32 @@ pub(crate) fn safe_area() -> [f32; 4] { INSETS.get() }
 /// The largest viewport's height in CSS points, or 0 before the browser has reported one.
 pub(crate) fn large_viewport() -> f32 { LARGE_VIEWPORT.get() }
 
+use web_math::platform_events::PrimaryPointer;
+
+pub(crate) fn hover_none() -> bool { PRIMARY_POINTER.get() != PrimaryPointer::Hover }
+pub(crate) fn touch_controls() -> bool { PRIMARY_POINTER.get() == PrimaryPointer::Touch }
+
+/// Fetches the font at `url` now, for something about to draw in it (a terminal's face, say),
+/// as `App::font_url_later` fetches its fonts after the first frame: every window takes it up
+/// on its next frame once it arrives; until then text in its family sets in the slot's fallback.
+/// Asked before the first frame, it waits for it. Each URL loads once.
+pub fn font_url_now(url: &str) {
+    full_faces::now(url);
+}
+
+pub use full_faces::{register_lazy_font, register_lazy_font_for, register_lazy_font_with};
+
 /// Open an HTTP(S) or mail link in a new browser tab. Call from a user input handler;
-/// browser popup policy applies. The new page receives no opener or referrer.
+/// browser popup policy applies. The new page receives no opener or referrer. An error when
+/// no click or key press is active, as browsers block the tab then; a tab blocked otherwise
+/// can't be seen, since the browser never hands back a tab opened without an opener.
 pub fn open_url(url: &str) -> Result<(), String> {
     let url = crate::open_url::check(url).map_err(|e| e.to_string())?;
-    platform::open_link(&url).map_err(|e| format!("{e:?}"))
+    match platform::open_link(&url) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("the browser blocks new tabs outside a click or key press".into()),
+        Err(e) => Err(format!("{e:?}")),
+    }
 }
 
 /// Open a link in this tab, as `Tx::open_url_same_tab` does: a link on the page's origin goes
@@ -43,594 +108,596 @@ pub fn open_url_same_tab(url: &str) -> Result<(), String> {
     let url = crate::open_url::check_same_tab(url).map_err(|e| e.to_string())?;
     let resolved = platform::resolve_link(&url).map_err(|e| format!("{e:?}"))?;
     let href = resolved.get(0).as_string().unwrap_or_default();
-    if resolved.get(1).is_truthy() && page::route(&href) { return Ok(()); }
+    if resolved.get(1).is_truthy() && page::route(&href) {
+        let synced = platform::sync_location();
+        if !synced.is_empty() {
+            page::sync_url(&synced);
+        }
+        return Ok(());
+    }
     platform::assign_link(&href).map_err(|e| format!("{e:?}"))
 }
 
+/// The browser page's current URL (`window.location.href`), or `None` when unavailable.
+///
+/// Safe to call at startup (for example inside `App::init` for deep links) or outside a view.
+/// Inside a view, prefer [`Cx::current_url`](crate::Cx::current_url), which stays synchronized
+/// across `popstate`, `hashchange`, `Tx::push_url`, and `Tx::replace_url` and rebuilds views and
+/// memos automatically.
+pub fn current_url() -> Option<String> {
+    let href = platform::current_url();
+    (!href.is_empty()).then_some(href)
+}
+
+pub(crate) fn push_url_resolved(url: &str) -> Result<String, String> {
+    let url = crate::open_url::check_history_url(url).map_err(|e| e.to_string())?;
+    let href = platform::push_url(&url).map_err(|e| format!("{e:?}"))?;
+    page::sync_url(&href);
+    Ok(href)
+}
+
+pub(crate) fn replace_url_resolved(url: &str) -> Result<String, String> {
+    let url = crate::open_url::check_history_url(url).map_err(|e| e.to_string())?;
+    let href = platform::replace_url(&url).map_err(|e| format!("{e:?}"))?;
+    page::sync_url(&href);
+    Ok(href)
+}
+
+/// Pushes a same-origin URL onto browser history via `history.pushState` and synchronizes
+/// [`Cx::current_url`](crate::Cx::current_url) without re-firing `App::on_url_change`.
+/// Rejects malformed, non-HTTP(S), and cross-origin URLs cleanly (catching `SecurityError`).
+pub fn push_url(url: &str) -> Result<(), String> {
+    push_url_resolved(url).map(|_| ())
+}
+
+/// Replaces the current browser history entry with a same-origin URL via `history.replaceState`
+/// and synchronizes [`Cx::current_url`](crate::Cx::current_url) without re-firing
+/// `App::on_url_change`. Rejects malformed, non-HTTP(S), and cross-origin URLs cleanly (catching
+/// `SecurityError`).
+pub fn replace_url(url: &str) -> Result<(), String> {
+    replace_url_resolved(url).map(|_| ())
+}
+
+/// Tears down all active Rune web apps, sibling islands, DOM/viewport/font/lifecycle/network
+/// listeners, winit `ResizeObserver` / `IntersectionObserver` / input listeners, pending timers,
+/// WebGPU watches, and surfaces on this page.
+///
+/// Safe to call multiple times (idempotent). Rune's `wasm32` panic hook also runs this teardown
+/// automatically on fatal panics so restarting a fresh WebAssembly instance in place never leaves
+/// observers or callbacks from the old instance firing.
+pub fn shutdown() {
+    panic_hook::run_shutdown();
+}
+
+/// Shared WebGPU device paired with a panic-time cleanup guard so fatal panics release the
+/// browser's `GPUDevice` even while `Browser` or `Running` is borrowed on the active stack.
+pub(super) struct SharedWebGpu {
+    pub(super) gpu: crate::render::Gpu,
+    _panic_cleanup: panic_hook::CleanupGuard,
+}
+
+impl SharedWebGpu {
+    pub(super) fn new(gpu: crate::render::Gpu) -> Self {
+        let _panic_cleanup = panic_hook::register_gpu_device(gpu.device.clone());
+        Self { gpu, _panic_cleanup }
+    }
+}
+
+impl std::ops::Deref for SharedWebGpu {
+    type Target = crate::render::Gpu;
+    fn deref(&self) -> &Self::Target {
+        &self.gpu
+    }
+}
+
 #[derive(Clone, Copy)]
-enum Wake { Ready, App }
+enum Wake {
+    /// The app's `font_url` fonts are in: the app starts (on the CPU, or with the GPU).
+    Start,
+    /// The GPU came, or couldn't.
+    Ready,
+    /// Time to see whether the page is quiet enough to start the GPU (`Browser::gpu_startup_due`).
+    StartGpu(crate::machine::Attempt),
+    /// A CPU-first WebGPU probe failed; defer WebGL2 fallback until quiet or stay on CPU.
+    WebGpuFailed,
+    /// Scheduled WebGPU device-loss recovery backoff expired (`Browser::on_webgpu_recover_due`).
+    WebGpuRecover(crate::machine::Attempt),
+    /// Async WebGPU device-loss re-acquisition answered (`Browser::on_webgpu_recovered`).
+    WebGpuRecovered(crate::machine::Attempt),
+    /// An async browser WebGPU error-scope check (`uber_check` or feature breaker) answered.
+    GpuCheck,
+    /// The empty-queue barrier after `Renderer::try_new` resolved (`HandoverEvent::Built`).
+    HandoverBuilt,
+    /// The hand-over GPU frame's `onSubmittedWorkDone` resolved (`HandoverEvent::GpuDone`).
+    HandoverDone(crate::machine::Attempt),
+    /// The hand-over `FINISH_LIMIT` timeout fired (`HandoverEvent::Tick`).
+    HandoverTimeout(crate::machine::Attempt),
+    App,
+    /// A live value published: asks for a frame only while one is still pending.
+    Live,
+    /// A resize reconfigured the canvas, which clears it: draw now, before the browser paints.
+    ResizeRedraw,
+    /// Multi-canvas island lifecycle wake (mount queued islands, GPU/font ready, unmount/redraw).
+    Islands,
+    /// Shared-state group mutated `S`: invalidate and redraw sibling islands in this group.
+    SyncGroup(u64),
+    /// Deferred programmatic URL sync for hosts whose `Running` cell was borrowed during
+    /// `push_url` / `replace_url`.
+    SyncUrl,
+    /// Microtask redraw for a specific resized island canvas.
+    IslandResizeRedraw(WindowId),
+    /// Re-evaluates `about_to_wait` / `ControlFlow` after a raw DOM hide without mutating app state.
+    SyncTimer,
+}
+
+/// How a page's or island's frames start (`crate::window::WebStart`): on the CPU until
+/// WebGPU/WebGL2 takes over (a full-window app under `CpuFirst::Auto`, the default, or
+/// `CpuFirst::Gpu`, which also accepts software/fallback adapters), on the CPU only
+/// (`CpuFirst::Only` on a full-window app, inline canvas, or web island), or on the GPU from the
+/// first frame (`CpuFirst::Off`, a document page, or an inline canvas/island under `Auto`/`Gpu`).
+/// `globalThis.RUNE_CPU_FIRST` (`"0"`/`"off"`, `"only"`, `"auto"`, `"gpu"`/`"prefer-gpu"`)
+/// overrides `App::cpu_first` / `WebIsland::cpu_first` without a rebuild.
+type Start = crate::window::WebStart;
+
+fn cpu_first_asked() -> Option<String> {
+    js_sys::Reflect::get(&js_sys::global(), &"RUNE_CPU_FIRST".into()).ok().and_then(|v| v.as_string())
+}
 
 pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
-    if !app.overlays.is_empty() || !app.windows.is_empty() {
-        return Err("web supports one canvas; overlays and multiple windows are unsupported".into());
+    panic_hook::install();
+    if app.web_inline() && !app.web_document && page::can_attach_inline(app.canvas_id.as_deref(), true, false)? {
+        let canvas_id = app.canvas_id.clone().expect("inline canvas_id");
+        let window_key = app.window_key.clone().unwrap_or_else(|| canvas_id.clone());
+        let control = crate::app::IslandControl::new(canvas_id.clone());
+        let pending = islands::pending_from_app(canvas_id, window_key, app, control, true)?;
+        if let Ok(res) = page::try_attach_island(pending) {
+            return res;
+        }
+        return Err("failed to attach inline island to active web event loop".into());
     }
-    if !app.open || app.on_window.is_some() {
-        return Err("web does not support windowless apps or native window hooks".into());
-    }
-    console_error_panic_hook::set_once();
+    run_pending(TypedWebApp::pending(app)?)
+}
+
+/// Starts a shared browser event loop in island-only mode (no primary full-page app) when
+/// `web::mount_island` is called before any `App::run`.
+pub(super) fn spawn_island_host(first: islands::PendingIsland) -> Result<(), String> {
+    panic_hook::install();
+    #[cfg(feature = "web-video")]
+    crate::runtime::hooks::enable_video_playback();
+    let event_loop = EventLoop::<Wake>::with_user_event().build().map_err(|e| e.to_string())?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let proxy = event_loop.create_proxy();
+    let shared = Arc::new(SharedCore::default());
+    let app_woken = crate::window::WakeGate::new();
+    let islands = islands::IslandManager::new(None, false, true);
+    islands.enqueue(first)?;
+    islands.install_page_host(&proxy);
+    page::set_url_wake(proxy.clone());
+    page::occupy(quitting(&shared), None);
+    let resize_redraw = frame::ResizeRedraw::new(proxy.clone());
+    proxy.send_event(Wake::Islands).ok();
+    event_loop.spawn_app(Browser { app: None, shared, app_woken, proxy, resize_redraw, window: None, embedded: true, document: false, transparent: false, click_through_empty: false, preserve_host_focus: false, owns_canvas: false,
+        borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), running: Rc::default(),
+        islands, shared_webgpu: None,
+        gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
+        on_gpu_fallback: None, webgpu_recovery: (crate::machine::Seq::default(), web_math::gpu_recovery::WebGpuRecovery::default()),
+        pending_webgpu_recovery: Rc::default(), lost: Rc::default(), webgl_watch: None, webgl_restored: Rc::default(), webgl_restoring: false, occluded: false, waiting: None,
+        gpu_startup: (crate::machine::Seq::default(), web_math::GpuStartup::default()), webgpu_err: Rc::default(), panic_target: None });
+    Ok(())
+}
+
+fn run_pending(app: PendingApp) -> Result<(), String> {
+    panic_hook::install();
+    segmenter::install();
+    text_probe();
     page::start(quitting(&app.shared), Box::new(move || spawn(app)))
 }
 
-fn quitting<S: 'static>(shared: &Arc<crate::app::Shared<S>>) -> Box<dyn Fn() -> bool> {
+fn quitting(shared: &Arc<SharedCore>) -> Box<dyn Fn() -> bool> {
     let shared = shared.clone();
     Box::new(move || shared.quitting.load(Ordering::Acquire))
 }
 
-fn spawn<S: 'static>(mut app: App<S>) -> Result<(), String> {
+fn spawn(mut app: PendingApp) -> Result<(), String> {
     if app.shared.quitting.load(Ordering::Acquire) { return Ok(()); }
+    #[cfg(feature = "web-video")]
+    crate::runtime::hooks::enable_video_playback();
     let event_loop = EventLoop::<Wake>::with_user_event().build().map_err(|e| e.to_string())?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     let shared = app.shared.clone();
+    let app_woken = crate::window::WakeGate::new();
     let wake = proxy.clone();
-    shared.connect(Arc::new(move || { let _ = wake.send_event(Wake::App); }));
+    shared.connect(app_woken.waker(move || wake.send_event(Wake::App).is_ok()));
+    let islands = islands::IslandManager::new(app.canvas_id.clone(), true, app.embedded);
+    for extra in std::mem::take(&mut app.initial_windows) {
+        islands.enqueue(extra)?;
+    }
+    windows::install_wake(&proxy);
+    islands.install_page_host(&proxy);
+    page::set_url_wake(proxy.clone());
     page::occupy(quitting(&shared), app.same_tab_router.take());
-    event_loop.spawn_app(Browser { app: Some(app), shared, proxy, window: None, embedded: false, document: false, owns_canvas: true,
-        borrowed: page::Borrowed::default(), pending: Rc::default(), running: Rc::default(), lost: Rc::default() });
+    let resize_redraw = frame::ResizeRedraw::new(proxy.clone());
+    let running: Rc<RefCell<Option<Running>>> = Rc::default();
+    let panic_target = Some(panic_hook::register_target(app.canvas_id.clone(), None, shared.clone(), Rc::downgrade(&running)));
+    event_loop.spawn_app(Browser { app: Some(app), shared, app_woken, proxy, resize_redraw, window: None, embedded: false, document: false, transparent: false, click_through_empty: false, preserve_host_focus: false, owns_canvas: true,
+        borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), running,
+        islands, shared_webgpu: None,
+        gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
+        on_gpu_fallback: None, webgpu_recovery: (crate::machine::Seq::default(), web_math::gpu_recovery::WebGpuRecovery::default()),
+        pending_webgpu_recovery: Rc::default(), lost: Rc::default(), webgl_watch: None, webgl_restored: Rc::default(), webgl_restoring: false, occluded: false, waiting: None,
+        gpu_startup: (crate::machine::Seq::default(), web_math::GpuStartup::default()), webgpu_err: Rc::default(), panic_target });
     Ok(())
 }
 
-struct Browser<S: 'static> {
-    app: Option<App<S>>,
-    shared: Arc<crate::app::Shared<S>>,
+struct Browser {
+    app: Option<PendingApp>,
+    shared: Arc<SharedCore>,
+    app_woken: crate::window::WakeGate,
     proxy: EventLoopProxy<Wake>,
+    resize_redraw: frame::ResizeRedraw,
     window: Option<Arc<Window>>,
     /// Inline in the page at its parent's width, rather than covering the viewport.
     embedded: bool,
     /// The app is the page (`App::web_document`): the browser scrolls it.
     document: bool,
+    /// `WindowOptions::transparent`: transparent canvas composited over the page.
+    transparent: bool,
+    /// `App::click_through_empty`: pass pointer events over empty canvas regions through to host DOM.
+    click_through_empty: bool,
+    /// `App::preserve_host_focus`: keep host DOM keyboard focus until explicit focus entry into Rune.
+    preserve_host_focus: bool,
     /// Rune made the canvas (no `App::canvas_id`), so it removes it when the app ends.
     owns_canvas: bool,
     borrowed: page::Borrowed,
-    /// The GPU, and the bytes of `App::font_url`'s fonts that loaded.
-    pending: Rc<RefCell<Option<(Result<(Gpu, wgpu::Surface<'static>), String>, Vec<Vec<u8>>)>>>,
-    running: Rc<RefCell<Option<Running<S>>>>,
-    /// Why the browser lost the GPU device, until the app ends for it.
-    lost: Rc<RefCell<Option<String>>>,
+    start: Start,
+    /// The bytes of `App::font_url`'s fonts that loaded, once all have answered.
+    fonts: Rc<RefCell<Option<Vec<Vec<u8>>>>>,
+    /// The GPU, once the browser answered for it.
+    pending: Rc<RefCell<Option<Result<gpu::ReadyGpu, String>>>>,
+    running: Rc<RefCell<Option<Running>>>,
+    islands: islands::IslandManager,
+    /// Shared WebGPU device reused across sibling canvas surfaces; destroyed in `exiting`.
+    shared_webgpu: Option<SharedWebGpu>,
+    /// Configured `App::gpu_loss_policy`.
+    gpu_loss_policy: crate::GpuLossPolicy,
+    /// Permanently latched once `GpuLossPolicy::Terminal` sees a GPU failure, and whether its
+    /// one-shot `AppSpec::poll` wake is still owed.
+    terminal: web_math::gpu_recovery::WebTerminal,
+    /// Configured `App::on_gpu_fallback` hook, run on permanent GPU fallback or exhausted recovery.
+    on_gpu_fallback: Option<crate::app::OnGpuFallback>,
+    /// Bounded WebGPU device-loss recovery state machine (`GpuLossPolicy::Recover`).
+    webgpu_recovery: (crate::machine::Seq, web_math::gpu_recovery::WebGpuRecovery),
+    /// Replacement WebGPU device answered by an async recovery probe, tagged with its `Attempt`.
+    pending_webgpu_recovery: Rc<RefCell<Option<(crate::machine::Attempt, Result<gpu::ReadyGpu, String>)>>>,
+    /// Why the browser lost the GPU device or WebGL2 context, until `lost_device` handles it.
+    lost: Rc<RefCell<Option<gpu::Loss>>>,
+    /// Active `webglcontextlost` / `webglcontextrestored` listeners once WebGL2 has run on the canvas.
+    webgl_watch: Option<health::WebglWatch>,
+    /// Set by `webglcontextrestored` until `maybe_restore_webgl` spawns a WebGL2 rebuild.
+    webgl_restored: Rc<std::cell::Cell<bool>>,
+    /// True while a WebGL2 rebuild after `webglcontextrestored` is in flight.
+    webgl_restoring: bool,
+    /// Latest `WindowEvent::Occluded` reported for the primary canvas, retained before `Running`
+    /// starts so hidden/offscreen startup initializes `Running::raf_wake` as `Occluded`.
+    occluded: bool,
+    /// Absolute deadline the event loop was last told to wait for (`None`: none). Keyed on
+    /// absolute `Instant` so sibling islands with distinct `wall_start` clocks never collide.
+    waiting: Option<Instant>,
+    /// For a page that starts on the CPU: schedules the early WebGPU probe and gates
+    /// synchronous GPU / WebGL2 setup on a quiet window after non-ambient draws.
+    gpu_startup: (crate::machine::Seq, web_math::GpuStartup),
+    /// Error from a failed CPU-first WebGPU probe, kept for the combined error if WebGL2 fails too.
+    webgpu_err: Rc<RefCell<Option<String>>>,
+    /// Primary app registration for Rune's web panic hook; cleared on retire/exit.
+    panic_target: Option<panic_hook::TargetGuard>,
 }
 
-struct Running<S: 'static> {
-    gpu: Gpu,
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
-    renderer: Renderer,
-    rt: Runtime<S>,
-    shared: Arc<crate::app::Shared<S>>,
+struct Running {
+    draw: Draw,
+    app: Box<dyn WebApp>,
+    shared: Arc<SharedCore>,
+    proxy: EventLoopProxy<Wake>,
+    resize_redraw: frame::ResizeRedraw,
     clock: crate::frame::clock::FrameClock,
-    compositor: Option<Box<dyn crate::Compositor<S>>>,
+    frame_cap: rune_present::pacing::frame_cap::FrameCap,
+    rest: crate::window::Rest,
     suspended: bool,
+    /// External host activity since the previous frame (`Untouched`, `ScrollOnly`, or `Full`).
+    frame_touch: web_math::present::WebFrameTouch,
+    /// Explicit rAF wake & occlusion pacing state (`Idle`, `Armed`, or `Occluded`).
+    raf_wake: web_math::raf_wake::WebRafState,
     embedded: bool,
     document: bool,
     /// The first frame is on screen.
     presented: bool,
+    /// A non-degradable `NeedsGpu` frame blocked CPU painting, so GPU takeover must not wait for
+    /// `presented`.
+    cpu_blocked_on_gpu: bool,
+    /// What the GPU canvas currently shows, while nothing has invalidated it. A requested frame
+    /// that would draw these same pixels skips acquiring a canvas texture and presenting.
+    last_presented: Option<crate::window::Presented>,
+    window_key: String,
+    /// Persistent window handle shared with `on_ready` so `WindowHandle::residency()` and
+    /// `WindowHandle::gpu_resource_usage()` reflect live web publications.
+    window_handle: crate::WindowHandle,
+    /// True when this `Running` owns destroying its GPU device on close (false for shared WebGPU).
+    owns_gpu_device: bool,
+    /// True when this `Running` shares its WebGPU device with sibling islands on the same host.
+    shares_gpu_device: bool,
+    /// Set once a device/context loss arrives so lost renderers never republish stale GPU bytes.
+    gpu_device_lost: bool,
     /// `App::on_ready`, which runs once that first frame is presented, as a window's does.
     on_ready: Option<crate::app::OnWindow>,
+    /// `App::on_frame_encoded`'s reports: each drawn frame, numbered.
+    frame_reports: crate::frame::encoded::FrameReports,
+    observability: crate::frame::stage::HostObservability,
+    /// `App::font_url_later`'s fonts, fetched once that first frame is presented.
+    late_fonts: Vec<String>,
+    /// The app's fonts, which the page takes as its own once that first frame is presented
+    /// (`page_fonts`).
+    fonts: &'static [&'static [u8]],
     /// Where the canvas was last put in the document (a page's band top), in points.
     band: Option<f32>,
+    /// The canvas's size in physical pixels: the CPU paints at it, the GPU's surface is it.
+    size: (u32, u32),
     cursor: crate::cursor::os::OsCursor,
-    _menus: crate::native_menu::Guard<S>,
+    lifecycle: lifecycle::Guard,
+    _network: network::Guard,
+    #[cfg(debug_assertions)]
+    _dev_state: Option<dev_state::Guard>,
+    _font_watch: page_fonts::FontWatch,
+    _location_watch: location::LocationWatch,
+    panic_target: panic_hook::TargetRef,
+    _gpu_panic_cleanup: Option<panic_hook::CleanupGuard>,
+    _menus: crate::native_menu::MenuGuard,
     shortcuts: crate::shortcuts::Guard,
     input: input::Bridge,
+    web_images: web_images::WebImagesSync,
+    native_views: crate::native_view::web::NativeViews,
     clipboard: crate::clipboard::Client,
+    frame_capture: crate::frame::capture::CaptureClient,
+    in_canvas: windows::WebWindows,
+    prewarm_shaders: Vec<crate::ShaderSpec>,
+    quit_consent: lifecycle::WebQuitConsent,
+    _memory: memory::Registration,
 }
 
-impl<S: 'static> Running<S> {
-    /// Ends the app: listeners off the page, then the GPU device, which the WebGPU backend
-    /// doesn't destroy on drop.
-    fn close(self) {
-        self.shared.visible.store(false, Ordering::Release);
-        let device = self.gpu.device.clone();
+impl Running {
+    /// Keeps the panic registry's WebGPU canvas marker and owned-device cleanup guard in sync
+    /// with `self.draw`.
+    pub(super) fn sync_gpu_panic_state(&mut self) {
+        let is_webgpu = self.draw.gpu().is_some_and(|s| s.backend == wgpu::Backend::BrowserWebGpu);
+        panic_hook::set_target_webgpu(self.panic_target.id, is_webgpu);
+        self._gpu_panic_cleanup = self
+            .owns_gpu_device
+            .then(|| self.draw.gpu().map(|s| panic_hook::register_gpu_device(s.gpu.device.clone())))
+            .flatten();
+    }
+
+    fn on_page_hide(&mut self) {
+        if self.lifecycle.should_flush_page_hide() {
+            self.run_quit_flush();
+        }
+    }
+
+    fn on_page_show(&mut self, persisted: bool) {
+        self.lifecycle.on_page_show(persisted);
+    }
+
+    fn flush_on_quit(&mut self) {
+        if self.lifecycle.should_flush_programmatic_quit() {
+            self.run_quit_flush();
+        }
+    }
+
+    fn run_quit_flush(&mut self) {
+        let reason = self.quit_consent.quit_reason();
+        self.app.run_on_quit_with_reason(reason);
+        if let Some(&confirm) = self.app.rt_mut().host.confirm_leave.take_change() {
+            self.lifecycle.set_confirm_leave(confirm);
+        }
+    }
+
+    pub(super) fn apply_handle_quit_consent(&mut self, consent: crate::app::HandleQuitConsent) -> bool {
+        self.quit_consent.apply_handle(consent, &mut *self.app)
+    }
+
+    pub(super) fn take_programmatic_quit(&mut self, after: crate::quit::After) -> bool {
+        self.quit_consent.step_programmatic(after, &mut *self.app)
+    }
+
+    pub(super) fn take_quit_or_consent(&mut self) -> bool {
+        let shell = self.app.rt_mut().shell_request.take();
+        let consent = self.app.rt_mut().take_quit_consent();
+        if let Some(shell) = shell {
+            return match shell.after() {
+                Some(after) => self.quit_consent.step_programmatic(after, &mut *self.app),
+                None => true,
+            };
+        }
+        match consent {
+            Some(crate::quit::QuitConsentTx::Request { after, reason }) => {
+                self.quit_consent.request_quit(reason, after, &mut *self.app)
+            }
+            Some(crate::quit::QuitConsentTx::Cancel) => {
+                self.quit_consent.cancel();
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Ends the app or island: runs `App::on_quit` if not yet flushed, removes listeners off the
+    /// page, marks `SharedCore` invisible only when `mark_invisible` is true (never when other
+    /// mounted sibling islands still share it), then destroys any owned GPU device.
+    fn close(mut self, mark_invisible: bool) {
+        self.flush_on_quit();
+        self.teardown_handles(mark_invisible);
+    }
+
+    /// Fatal panic teardown: detaches native views, presenter, subwindows, and all DOM listener
+    /// guards without invoking `App::on_quit`, then destroys any owned GPU device.
+    fn panic_teardown(self) {
+        self.teardown_handles(true);
+    }
+
+    fn teardown_handles(mut self, mark_invisible: bool) {
+        self.quit_consent.reset();
+        self.clear_gpu_residency(None);
+        self.native_views.detach_all();
+        self.shutdown_retained_present();
+        self.in_canvas.shutdown();
+        if mark_invisible {
+            self.shared.set_visible(false);
+            self.shared.close_host();
+        }
+        if let Some(side) = self.draw.gpu_mut() {
+            let _ = gpu::unconfigure_surface(side);
+        }
+        let device = self.owns_gpu_device.then(|| self.draw.gpu().map(|side| side.gpu.device.clone())).flatten();
         drop(self);
-        device.destroy();
-    }
-
-    pub(super) fn resize_surface(&mut self, window: &Window, size: winit::dpi::PhysicalSize<u32>, scale: f32) {
-        let max_dim = self.gpu.device.limits().max_texture_dimension_2d.max(1);
-        if self.document {
-            // The canvas covers a band of the page: size it before the box is measured.
-            let (view, band) = band_css(window, scale, max_dim);
-            set_band_height(window, band);
-            self.rt.set_band(band, view);
-        }
-        let size = window.canvas().map_or(size, |c| canvas_physical(&c, size, scale));
-        self.suspended = size.width == 0 || size.height == 0;
-        if self.suspended { return; }
-        let next = (size.width.min(max_dim), size.height.min(max_dim));
-        let (kept, reconfigure) = web_math::should_reconfigure_surface((self.config.width, self.config.height), next, self.document);
-        if reconfigure {
-            self.config.width = kept.0;
-            self.config.height = kept.1;
-            self.surface.configure(&self.gpu.device, &self.config);
-        }
-        self.rt.set_viewport((next.0 as f32 / scale, next.1 as f32 / scale), scale);
-    }
-
-    /// Puts a page's canvas where the band it just drew starts in the document. The browser's
-    /// compositor scrolls those pixels itself, at its own rate, until the window nears the band's
-    /// edge and the next frame draws a new one.
-    fn sync_band(&mut self, window: &Window) {
-        if !self.document { return; }
-        let top = self.rt.page_offset();
-        if self.band == Some(top) { return; }
-        self.band = Some(top);
-        if let Some(canvas) = window.canvas() {
-            let _ = canvas.style().set_property("transform", &format!("translate3d(0,{top}px,0)"));
-        }
-    }
-
-    pub(super) fn apply_frame_requests(&mut self, window: &Window) {
-        if !self.embedded
-            && let Some(title) = self.rt.window_title.take_change()
-            && let Some(doc) = web_sys::window().and_then(|w| w.document())
-        {
-            doc.set_title(title);
-        }
-        // A page's height is the mirror's, which `sync_input` keeps; the canvas stays the band.
-        if self.document {
-            self.rt.window_frame = None;
-        } else if let Some(req) = self.rt.window_frame.take()
-            && let Some((_, h)) = req.size
-            && let Some(canvas) = window.canvas()
-        {
-            let _ = canvas.style().set_property("height", &format!("{h}px"));
-        }
+        if let Some(device) = device { device.destroy(); }
     }
 }
 
-/// A page's band in CSS points: `view`, how much of the document the window shows at once, and
-/// `band`, the canvas that covers it. The view height is the *largest* viewport (`100lvh`), so a
-/// phone's toolbar coming and going never changes the band. The skirt is clamped so the texture
-/// stays inside the device's limit; a viewport already at the limit has no skirt.
-fn band_css(window: &Window, scale: f32, max_dim: u32) -> (f32, f32) {
-    let scale = scale.max(1e-3);
-    let reported = large_viewport();
-    let view = if reported > 0.0 { reported } else { window.inner_size().height as f32 / scale };
-    let max = max_dim as f32 / scale;
-    let band = (view + 2.0 * SKIRT).min(max.max(view));
-    (view, band)
-}
-
-/// The canvas's CSS height is its band, in points.
-fn set_band_height(window: &Window, band: f32) {
-    if let Some(canvas) = window.canvas() {
-        let height = format!("{band}px");
-        if canvas.style().get_property_value("height").unwrap_or_default() != height {
-            let _ = canvas.style().set_property("height", &height);
-        }
-    }
-}
-
-/// The canvas's size in device pixels: its CSS box times `scale` when the browser's own
-/// `devicePixelContentBoxSize` (what winit reports) disagrees, as Chromium's emulated device
-/// scale does by reporting CSS pixels. Trusting it would lay out at a fraction of the box.
-fn canvas_physical(canvas: &web_sys::HtmlCanvasElement, reported: winit::dpi::PhysicalSize<u32>, scale: f32) -> winit::dpi::PhysicalSize<u32> {
-    let rect = canvas.get_bounding_client_rect();
-    let (w, h) = (rect.width() as f32, rect.height() as f32);
-    if w <= 0.0 || h <= 0.0 { return reported; }
-    let fix = |got: u32, css: f32| { let want = (css * scale).round().max(1.0); if (got as f32 - want).abs() > scale.ceil() + 1.0 { want as u32 } else { got } };
-    winit::dpi::PhysicalSize::new(fix(reported.width, w), fix(reported.height, h))
-}
-
-/// Reports `message` to the console, and on screen unless the app is the page: a document's
-/// static HTML is a working page, and an opaque overlay would cover the page a reader can still
-/// read and scroll. Ending the app leaves that page as the browser found it.
-fn error(message: &str, target: Option<&web_sys::HtmlCanvasElement>, embedded: bool, document: bool) {
-    web_sys::console::error_1(&message.into());
-    let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
-    if document && doc.query_selector("[data-rune-static]").ok().flatten().is_some() { return; }
-    if let Ok(label) = doc.create_element("pre") {
-        label.set_text_content(Some(message));
-        if embedded && let Some(canvas) = target && let Some(parent) = canvas.parent_element() {
-            let _ = label.set_attribute("style", "margin:0;padding:16px;white-space:pre-wrap;background:Canvas;color:CanvasText;border:1px solid #444;border-radius:8px");
-            let _ = parent.insert_before(&label, Some(canvas));
-            return;
-        }
-        if let Some(body) = doc.body() {
-            let _ = label.set_attribute("style", "position:fixed;inset:0;z-index:1;padding:24px;white-space:pre-wrap;background:Canvas;color:CanvasText");
-            let _ = body.append_child(&label);
-        }
-    }
-}
-
-async fn try_backend(canvas: &web_sys::HtmlCanvasElement, backends: wgpu::Backends, features: wgpu::Features, webgl: bool)
-    -> Result<(Gpu, wgpu::Surface<'static>), String> {
-    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-    descriptor.backends = backends;
-    let instance = wgpu::Instance::new(descriptor);
-    let surface = instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone())).map_err(|e| e.to_string())?;
-    let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower, compatible_surface: Some(&surface),
-        force_fallback_adapter: false, apply_limit_buckets: false,
-    }).await.map_err(|e| e.to_string())?;
-    let required_limits = if webgl {
-        wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())
-    } else {
-        wgpu::Limits::default().using_resolution(adapter.limits())
-    };
-    let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("rune web"), required_features: adapter.features() & features,
-        required_limits, experimental_features: Default::default(),
-        memory_hints: Default::default(), trace: Default::default(),
-    }).await.map_err(|e| format!("GPU device: {e}"))?;
-    Ok((Gpu::from_device(instance, adapter, device, queue), surface))
-}
-
-async fn gpu(canvas: web_sys::HtmlCanvasElement, features: wgpu::Features) -> Result<(Gpu, wgpu::Surface<'static>), String> {
-    match try_backend(&canvas, wgpu::Backends::BROWSER_WEBGPU, features, false).await {
-        Ok(pair) => Ok(pair),
-        #[cfg(feature = "webgl")]
-        Err(webgpu_err) => try_backend(&canvas, wgpu::Backends::GL, features, true)
-            .await
-            .map_err(|gl_err| format!("WebGPU ({webgpu_err}) and WebGL2 ({gl_err}) unavailable")),
-        #[cfg(not(feature = "webgl"))]
-        Err(e) => Err(format!("WebGPU adapter unavailable (HTTPS and WebGPU are required): {e}")),
-    }
-}
-
-impl<S: 'static> Browser<S> {
+impl Browser {
     fn end(&self, event_loop: &ActiveEventLoop) {
+        if let Some(r) = &mut *self.running.borrow_mut() {
+            r.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
+            r.app.cancel_after_presented();
+        }
         self.shared.quitting.store(true, Ordering::Release);
+        self.shared.close_host();
         event_loop.exit();
     }
 
-    /// Ends the app if the browser lost its GPU device: nothing more can draw on it, and every
-    /// frame tried on it would only add errors.
-    fn ended_by_lost_device(&self, event_loop: &ActiveEventLoop) -> bool {
-        let Some(why) = self.lost.borrow_mut().take() else { return false };
-        let canvas = self.window.as_ref().and_then(|w| w.canvas());
-        error(&format!("The GPU device was lost ({why}). Reload the page to draw again."), canvas.as_ref(), self.embedded, self.document);
-        self.end(event_loop);
-        true
+    /// Retires only the primary inline canvas when independent sibling islands are still alive,
+    /// or exits the entire loop when no siblings remain.
+    fn retire_primary_or_end(&mut self, event_loop: &ActiveEventLoop) {
+        self.retire_primary_or_end_inner(event_loop, false);
+    }
+
+    /// Retires only the primary canvas (even when non-embedded) while healthy sibling islands are
+    /// mounted so `shared_webgpu` stays intact, exiting the event loop only if no siblings remain.
+    fn retire_primary_preserving_islands(&mut self, event_loop: &ActiveEventLoop) {
+        self.retire_primary_or_end_inner(event_loop, true);
+    }
+
+    fn retire_primary_or_end_inner(&mut self, event_loop: &ActiveEventLoop, preserve_non_embedded: bool) {
+        let primary_group = self.running.borrow().as_ref().and_then(|r| r.app.state_group());
+        if let Some(group) = primary_group {
+            self.islands.unmount_group(group);
+        }
+        if self.islands.is_empty() || (!preserve_non_embedded && !self.embedded) {
+            self.end(event_loop);
+            return;
+        }
+        if let Some(mut r) = self.running.borrow_mut().take() {
+            r.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
+            r.app.cancel_after_presented();
+            r.close(true);
+        }
+        self.panic_target = None;
+        self.occluded = false;
+        if let Some(window) = self.window.take() && self.owns_canvas && let Some(canvas) = window.canvas() {
+            canvas.remove();
+        }
+        std::mem::take(&mut self.borrowed).give_back();
+        self.islands.registry.borrow_mut().retire_primary();
+        if self.islands.should_exit_loop() {
+            self.end(event_loop);
+        }
+    }
+
+    /// Runs `covered_wake` on a hidden tab or suspended canvas (where browsers pause rAF or
+    /// drawing skips), flushes requests and clipboard, and exits if a handler asked to quit.
+    fn covered_wake(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(window) = self.window.as_ref() else { return };
+        let should_end = if let Some(r) = &mut *self.running.borrow_mut() {
+            let _island = r.panic_target.enter();
+            let _phase = panic_hook::enter_phase(crate::PanicPhase::Poll);
+            r.app.covered_wake();
+            r.commit_requests(window);
+            r.take_quit_or_consent()
+        } else {
+            false
+        };
+        if should_end { self.end(event_loop); }
     }
 }
 
-impl<S: 'static> ApplicationHandler<Wake> for Browser<S> {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() { return; }
-        let app = self.app.as_ref().expect("app before canvas");
-        self.document = app.web_document;
-        self.embedded = app.web_inline() && !self.document;
-        let existing = match &app.canvas_id {
-            Some(id) => {
-                let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id(id)) else {
-                    error(&format!("canvas #{id} not found in document"), None, true, self.document);
-                    self.end(event_loop);
-                    return;
-                };
-                match el.dyn_into::<web_sys::HtmlCanvasElement>() {
-                    Ok(canvas) => Some(canvas),
-                    Err(_) => {
-                        error(&format!("element #{id} is not a <canvas>"), None, true, self.document);
-                        self.end(event_loop);
-                        return;
-                    }
-                }
-            }
-            None => None,
-        };
-        self.owns_canvas = existing.is_none();
-        if let Some(canvas) = &existing { self.borrowed.canvas(canvas); }
-        // Not `active`: winit would focus the canvas before it's styled, and a browser scrolls a
-        // focused element into view, so a page landed at its foot. The bridge focuses a
-        // full-window canvas itself, without scrolling.
-        let mut attrs = Window::default_attributes().with_title(app.spec.title).with_prevent_default(false).with_active(false);
-        attrs = match &existing {
-            Some(c) => attrs.with_canvas(Some(c.clone())).with_append(false),
-            None => attrs.with_append(true),
-        };
-        let window = match event_loop.create_window(attrs) {
-            Ok(window) => Arc::new(window),
-            Err(e) => { error(&e.to_string(), existing.as_ref(), self.embedded, self.document); self.end(event_loop); return; }
-        };
-        let canvas = window.canvas().expect("winit web canvas");
-        if !canvas.has_attribute("tabindex") {
-            let _ = canvas.set_attribute("tabindex", "0");
+/// Runs `f` once `delay` has passed, from the page's timer, cancelling automatically on fatal
+/// panic or `rune::web::shutdown()`.
+fn after(delay: Duration, f: impl FnOnce() + 'static) {
+    if panic_hook::is_panicked() {
+        return;
+    }
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let cleanup_slot: Rc<RefCell<Option<panic_hook::CleanupGuard>>> = Rc::default();
+    let cb_slot = std::panic::AssertUnwindSafe(Rc::clone(&cleanup_slot));
+    let f = std::panic::AssertUnwindSafe(f);
+    let callback = wasm_bindgen::closure::Closure::once_into_js(move || {
+        let std::panic::AssertUnwindSafe(cb_slot) = cb_slot;
+        let std::panic::AssertUnwindSafe(f) = f;
+        let _ = cb_slot.borrow_mut().take();
+        if !panic_hook::is_panicked() {
+            f();
         }
-        if self.document {
-            // The browser scrolls the page over a canvas that is part of the document, not fixed
-            // to the screen: the compositor moves the pixels Rune drew at the display's own rate,
-            // and a frame is only drawn when the window nears the band's edge. Rune puts it in a
-            // clipper as tall as the page (the bridge) and translates it to `page.top`.
-            let _ = canvas.set_attribute("tabindex", "-1");
-            canvas.style().set_css_text("position:absolute;left:0;top:0;width:100%;display:block;transform:translate3d(0,0,0);will-change:transform;pointer-events:auto;touch-action:pan-y pinch-zoom;outline:none;user-select:none;-webkit-user-select:none");
-            if let Some(document) = web_sys::window().and_then(|w| w.document()) {
-                self.borrowed.viewport(&document);
-                document.set_title(app.spec.title);
-                if let Some(body) = document.body() { let _ = body.style().set_property("margin", "0"); }
+    });
+    if let Ok(timer_id) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+        callback.unchecked_ref(),
+        delay.as_millis().min(i32::MAX as u128) as i32,
+    ) {
+        let cleanup_win = window.clone();
+        *cleanup_slot.borrow_mut() = Some(panic_hook::register_cleanup(move || {
+            cleanup_win.clear_timeout_with_handle(timer_id);
+        }));
+    }
+}
+
+/// Yields one browser macrotask (`setTimeout(0)`), letting the browser paint and handle input
+/// before the next synchronous step runs.
+async fn yield_turn() {
+    sleep_turn(Duration::ZERO).await;
+}
+
+/// Waits `delay` on the browser's timer queue before resuming the async task, cancelling its
+/// timer automatically on fatal panic or `rune::web::shutdown()`.
+async fn sleep_turn(delay: Duration) {
+    if panic_hook::is_panicked() {
+        return;
+    }
+    let ms = delay.as_millis().min(i32::MAX as u128) as i32;
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        let Some(window) = web_sys::window() else {
+            resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
+            return;
+        };
+        let cleanup_slot: Rc<RefCell<Option<panic_hook::CleanupGuard>>> = Rc::default();
+        let cb_slot = std::panic::AssertUnwindSafe(Rc::clone(&cleanup_slot));
+        let done = std::panic::AssertUnwindSafe(resolve.clone());
+        let callback = wasm_bindgen::closure::Closure::once_into_js(move || {
+            let std::panic::AssertUnwindSafe(cb_slot) = cb_slot;
+            let std::panic::AssertUnwindSafe(done) = done;
+            let _ = cb_slot.borrow_mut().take();
+            if !panic_hook::is_panicked() {
+                done.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
             }
-        } else if self.embedded {
-            let touch = if app.fit_content_height { "pan-y" } else { "none" };
-            canvas.style().set_css_text(&format!(
-                "display:block;width:100%;touch-action:{touch};outline:none;user-select:none;-webkit-user-select:none"
-            ));
-        } else {
-            // No border/padding: winit's physical input and resize coordinates must match pixels.
-            canvas.style().set_css_text("position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;outline:none;user-select:none;-webkit-user-select:none");
-            if let Some(document) = web_sys::window().and_then(|w| w.document()) {
-                self.borrowed.viewport(&document);
-                document.set_title(app.spec.title);
-                if let Some(body) = document.body() {
-                    let style = body.style();
-                    for (name, value) in [("margin", "0"), ("overflow", "hidden"), ("overscroll-behavior", "none")] {
-                        let _ = style.set_property(name, value);
-                    }
-                }
-            }
-        }
-        let features = app.compositor.as_ref().map_or(wgpu::Features::empty(), |c| c.features());
-        let pending = self.pending.clone();
-        let proxy = self.proxy.clone();
-        // The fonts download while the GPU starts.
-        let fonts: Vec<_> = app.font_urls.iter().map(|url| (url.clone(), platform::fetch_bytes(url))).collect();
-        self.window = Some(window);
-        wasm_bindgen_futures::spawn_local(async move {
-            let result = gpu(canvas, features).await;
-            let mut loaded = Vec::new();
-            for (url, font) in fonts {
-                match wasm_bindgen_futures::JsFuture::from(font).await {
-                    Ok(bytes) => loaded.push(js_sys::Uint8Array::new(&bytes).to_vec()),
-                    Err(e) => web_sys::console::warn_2(&format!("rune: font {url} did not load:").into(), &e),
-                }
-            }
-            // A loop that has closed was quit while the GPU started.
-            if proxy.send_event(Wake::Ready).is_err() {
-                if let Ok((gpu, _)) = result { gpu.device.destroy(); }
-                return;
-            }
-            *pending.borrow_mut() = Some((result, loaded));
         });
-    }
-
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Wake) {
-        if self.shared.quitting.load(Ordering::Acquire) { self.end(event_loop); return; }
-        if self.ended_by_lost_device(event_loop) { return; }
-        let Some(window) = self.window.as_ref() else { return };
-        if matches!(event, Wake::Ready) {
-            let Some((result, fonts)) = self.pending.borrow_mut().take() else { return };
-            let (gpu, surface) = match result {
-                Ok(gpu) => gpu,
-                Err(e) => {
-                    if let Some(app) = &self.app { *app.shared.window_error.lock().unwrap() = Some(e.clone()); }
-                    error(&e, window.canvas().as_ref(), self.embedded, self.document); self.end(event_loop); return;
-                }
-            };
-            let mut app = self.app.take().expect("one canvas initialization");
-            for bytes in fonts { app.spec.fonts = crate::app::with_font(app.spec.fonts, bytes); }
-            let compositor = app.compositor.take();
-            let (on_focus, modifier_keys, srgb_blend) = (app.on_focus, app.modifier_keys, app.srgb_blend);
-            let on_mods = app.on_mods;
-            let (font_smoothing, fit_height) = (app.font_smoothing, app.fit_content_height);
-            let tab_visits_controls = app.tab_visits_controls;
-            let playground = app.playground.take();
-            let on_ready = app.on_ready.take();
-            let (spec, state, shared) = app.into_parts(None);
-            let scale = window.scale_factor() as f32;
-            let document = self.document;
-            // A page's canvas is its band: the visible height plus a skirt of overscan, sized
-            // before the box is measured so the first frame is that tall.
-            let band = if document {
-                let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
-                let (view, band) = band_css(window, scale, max_dim);
-                set_band_height(window, band);
-                Some((view, band))
-            } else {
-                None
-            };
-            // Both sides from the canvas's own box: a browser that reports the box in CSS pixels
-            // (Chromium's emulated device scale) would otherwise leave the height at the CSS
-            // height, which its style stretches back over the screen: a 2× vertical stretch.
-            let inner = window.inner_size();
-            let css = window.canvas().map_or((0.0, 0.0), |c| (c.client_width().max(0) as f32, c.client_height().max(0) as f32));
-            let fixed = web_math::fix_canvas_size(css, (inner.width, inner.height), spec.size, scale, fit_height);
-            let mut size = winit::dpi::PhysicalSize::new(fixed.0, fixed.1);
-            let dark = web_sys::window().and_then(|w| w.match_media("(prefers-color-scheme: dark)").ok().flatten()).is_some_and(|q| q.matches());
-            let proxy = self.proxy.clone();
-            let wake: crate::Waker = Arc::new(move || { let _ = proxy.send_event(Wake::App); });
-            let mut rt = crate::tooling::runtime_for(&spec, state, (size.width as f32 / scale, size.height as f32 / scale), Env::new(dark, scale), wake.clone());
-            crate::playground::attach(&mut rt, playground, &spec, None, None, true);
-            if let Some((view, band)) = band {
-                rt.page_mode();
-                rt.set_band(band, view);
-                rt.set_viewport((size.width as f32 / scale, band), scale);
-            } else if fit_height {
-                rt.fit_height = true;
-                let w = (size.width as f32 / scale).max(1.0);
-                rt.set_viewport((w, spec.size.1), scale);
-                let h = rt.content_height();
-                rt.set_viewport((w, h), scale);
-                size.height = (h * scale).round().max(1.0) as u32;
-                if let Some(canvas) = window.canvas() {
-                    let _ = canvas.style().set_property("height", &format!("{h}px"));
-                }
+        match window.set_timeout_with_callback_and_timeout_and_arguments_0(callback.unchecked_ref(), ms) {
+            Ok(timer_id) => {
+                let cleanup_win = window.clone();
+                *cleanup_slot.borrow_mut() = Some(panic_hook::register_cleanup(move || {
+                    cleanup_win.clear_timeout_with_handle(timer_id);
+                }));
             }
-            rt.on_focus = on_focus;
-            rt.on_mods = on_mods;
-            rt.set_modifier_keys(modifier_keys);
-            rt.set_tab_visits_controls(tab_visits_controls);
-            rt.set_srgb_blend(srgb_blend);
-            rt.set_font_smoothing(font_smoothing);
-            rt.set_os_drag(false);
-            let now = Instant::now();
-            rt.wall_start = Some(now);
-            rt.open_urls_natively = true;
-            rt.record_events = false;
-            let menus = crate::native_menu::Guard::attach(&shared, false);
-            let shortcuts = crate::shortcuts::Guard::attach(&shared, wake.clone(), false, false);
-            let mut clipboard = crate::clipboard::Client::default();
-            clipboard.connect(wake);
-            shared.visible.store(true, Ordering::Release);
-            let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
-            let Some(mut config) = surface.get_default_config(&gpu.adapter, size.width.clamp(1, max_dim), size.height.clamp(1, max_dim)) else {
-                error("WebGPU canvas has no supported configuration", window.canvas().as_ref(), self.embedded, self.document); self.end(event_loop); return;
-            };
-            config.present_mode = wgpu::PresentMode::Fifo;
-            let caps = surface.get_capabilities(&gpu.adapter);
-            config.usage |= caps.usages & wgpu::TextureUsages::COPY_SRC;
-            let wanted = if srgb_blend { config.format.remove_srgb_suffix() } else { config.format.add_srgb_suffix() };
-            let is_gl = gpu.adapter.get_info().backend == wgpu::Backend::Gl;
-            let format = if wanted != config.format && !is_gl {
-                config.view_formats.push(wanted);
-                wanted
-            } else {
-                config.format
-            };
-            surface.configure(&gpu.device, &config);
-            let (lost, proxy) = (self.lost.clone(), self.proxy.clone());
-            health::watch(&gpu.device, move |why| {
-                *lost.borrow_mut() = Some(why);
-                let _ = proxy.send_event(Wake::App);
-            });
-            let mut renderer = Renderer::new(&gpu.device, format);
-            renderer.set_srgb_blend(!format.is_srgb());
-            renderer.attach_text(&mut rt.text.atlas);
-            let cursor = crate::cursor::os::OsCursor::new(event_loop);
-            let input = input::Bridge::new(&window.canvas().unwrap(), Rc::downgrade(&self.running), window.clone(),
-                input::Mode { embedded: self.embedded, fit_height, document });
-            *self.running.borrow_mut() = Some(Running { gpu, surface, config, renderer, rt, shared, input, clipboard,
-                clock: crate::frame::clock::FrameClock::new(now), compositor, suspended: false, embedded: self.embedded,
-                document, presented: false, band: None, on_ready,
-                cursor, _menus: menus, shortcuts });
+            Err(_) => {
+                resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
+            }
         }
-        if let Some(r) = &mut *self.running.borrow_mut() {
-            r.shortcuts.drain();
-            r.clipboard.receive(&mut r.rt);
-            let requests = r.shared.take();
-            if requests.quit.is_some() { self.end(event_loop); return; }
-            if requests.window.as_ref().is_some_and(|r| !matches!(r, crate::app::WindowRequest::Open(_) | crate::app::WindowRequest::Show))
-                || requests.position.is_some() || requests.place.is_some() || requests.minimize {
-                web_sys::console::warn_1(&"Native window management is ignored on web.".into());
-            }
-            let had_updates = !requests.updates.is_empty();
-            for update in requests.updates { r.rt.update_if(update); }
-            if !had_updates { r.rt.invalidate(); }
-            window.request_redraw();
-        }
-    }
-
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        if matches!(event, WindowEvent::Focused(_)) || self.ended_by_lost_device(event_loop) { return; }
-        let mut running = self.running.borrow_mut();
-        let (Some(window), Some(r)) = (&self.window, &mut *running) else { return };
-        let _input = crate::input::time::arrived(&event);
-        if r.window_input(&event, window) { window.request_redraw(); return; }
-        match event {
-            WindowEvent::Resized(size) => {
-                r.resize_surface(window, size, window.scale_factor() as f32);
-                window.request_redraw();
-            }
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                r.resize_surface(window, window.inner_size(), scale_factor as f32);
-                window.request_redraw();
-            }
-            WindowEvent::ThemeChanged(theme) => { r.rt.set_system_dark(theme == winit::window::Theme::Dark); window.request_redraw(); }
-            WindowEvent::RedrawRequested if !r.suspended => {
-                let now = Instant::now();
-                let (animating, dt) = r.clock.advance(&mut r.rt, now, r.compositor.as_ref().is_some_and(|c| c.animating()));
-                r.apply_frame_requests(window);
-                r.clipboard.flush(&mut r.rt);
-                if r.rt.popup_menu().is_some() {
-                    web_sys::console::warn_1(&"Native popup menus are unsupported on web.".into());
-                    r.rt.cancel_popups();
-                }
-                r.rt.refuse_file_dialog("native file dialogs are unsupported on web");
-                r.sync_input(false);
-                r.cursor.apply(window, r.rt.cursor(), r.rt.pointer().is_some());
-                if !r.rt.surfaces.is_empty() {
-                    error("native video surfaces are unsupported on web", window.canvas().as_ref(), r.embedded, r.document); self.end(event_loop); return;
-                }
-                if r.gpu.adapter.get_info().backend != wgpu::Backend::Gl && r.renderer.srgb_blend() != r.rt.srgb_blend() {
-                    let format = if r.rt.srgb_blend() { r.config.format.remove_srgb_suffix() } else { r.config.format.add_srgb_suffix() };
-                    if format != r.config.format && !r.config.view_formats.contains(&format) {
-                        r.config.view_formats.push(format);
-                        r.surface.configure(&r.gpu.device, &r.config);
-                    }
-                    crate::window::rebuild_renderer(&r.gpu.device, &mut r.renderer, format, &mut r.rt);
-                }
-                let frame = match r.surface.get_current_texture() {
-                    wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-                    _ => { error("WebGPU canvas acquisition failed", window.canvas().as_ref(), r.embedded, r.document); self.end(event_loop); return; }
-                };
-                let target = frame.texture.create_view(&wgpu::TextureViewDescriptor {
-                    format: Some(r.renderer.format()), ..Default::default()
-                });
-                r.renderer.upload_images(&r.gpu.device, &r.gpu.queue, &mut r.rt.images);
-                let mut encoder = r.gpu.device.create_command_encoder(&Default::default());
-                if let Some(compositor) = &mut r.compositor {
-                    compositor.render(&mut crate::Frame { device: &r.gpu.device, queue: &r.gpu.queue, encoder: &mut encoder,
-                        target: &target, format: r.renderer.format(), size: (r.config.width, r.config.height), dt,
-                        update_ms: now.elapsed().as_secs_f64() * 1000.0, rt: &mut r.rt, ui: &mut r.renderer });
-                } else {
-                    r.renderer.prepare(&r.gpu.device, &r.gpu.queue, &mut r.rt.text.atlas, &r.rt.instances, (r.config.width, r.config.height));
-                    r.renderer.draw(&mut encoder, &target, r.rt.clear_color());
-                }
-                r.renderer.submit(&r.gpu.queue, encoder);
-                window.pre_present_notify();
-                // In the same commit as the frame: the canvas moves to where this frame drew it.
-                r.sync_band(window);
-                r.gpu.queue.present(frame);
-                if !r.presented {
-                    r.presented = true;
-                    r.input.presented();
-                    if let Some(mut ready) = r.on_ready.take() { ready(&crate::WindowHandle::new("main")); }
-                    #[cfg(feature = "embedded-fonts")]
-                    {
-                        let proxy = self.proxy.clone();
-                        full_faces::fetch(move || { let _ = proxy.send_event(Wake::App); });
-                    }
-                }
-                if r.rt.shell_request.take().is_some() { self.end(event_loop); return; }
-                // A frame that drew a fallback while the browser checks a pipeline is drawn
-                // again once it answers.
-                if animating || r.rt.has_pending_input() || r.rt.live_pending() || r.compositor.as_ref().is_some_and(|c| c.animating())
-                    || r.renderer.checking_gpu() {
-                    window.request_redraw();
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        crate::cursor::os::make_pending(event_loop);
-        // Channels the app serves with 	ask::serve get their turn after the handlers that fed them.
-        crate::task::pump();
-        let Ok(running) = self.running.try_borrow() else { return };
-        let Some(r) = &*running else { return };
-        event_loop.set_control_flow(match r.rt.wake_deadline() {
-            Some(deadline) if deadline <= r.rt.wall_start.unwrap().elapsed().as_secs_f64() => {
-                if let Some(window) = &self.window { window.request_redraw(); }
-                ControlFlow::Wait
-            }
-            Some(deadline) => ControlFlow::WaitUntil(crate::time::for_winit(r.rt.wall_start.unwrap() + Duration::from_secs_f64(deadline.max(0.0)))),
-            None => ControlFlow::Wait,
-        });
-    }
-
-    fn new_events(&mut self, _: &ActiveEventLoop, cause: winit::event::StartCause) {
-        if matches!(cause, winit::event::StartCause::ResumeTimeReached { .. }) {
-            if let Some(window) = &self.window { window.request_redraw(); }
-        }
-    }
-
-    fn exiting(&mut self, _: &ActiveEventLoop) {
-        self.shared.quitting.store(true, Ordering::Release);
-        let running = self.running.borrow_mut().take();
-        if let Some(r) = running { r.close(); }
-        if let Some((Ok((gpu, _)), _)) = self.pending.borrow_mut().take() { gpu.device.destroy(); }
-        if let Some(window) = self.window.take() && self.owns_canvas && let Some(canvas) = window.canvas() { canvas.remove(); }
-        std::mem::take(&mut self.borrowed).give_back();
-        INSETS.set([0.0; 4]);
-        LARGE_VIEWPORT.set(0.0);
-        page::vacate();
-    }
+    });
+    wasm_bindgen_futures::JsFuture::from(promise).await.ok();
 }

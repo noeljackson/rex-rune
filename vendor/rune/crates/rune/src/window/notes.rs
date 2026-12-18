@@ -11,6 +11,10 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// One count per `CommitWhy` bit, and one for drawn frames that committed nothing.
+const WHY_BITS: usize = crate::runtime::CommitWhy::NAMES.len();
+const WHY_SLOTS: usize = WHY_BITS + 1;
+
 /// What the host did with a frame, counted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameNote {
@@ -64,10 +68,7 @@ pub struct FrameNotes {
     /// Drawn frames by why they committed (`CommitWhy` bits, one count per bit), and in the
     /// last slot the drawn frames that committed nothing (motion, a timer, a resize): what asks
     /// a window for frames it keeps drawing.
-    why: [AtomicU64; 11],
-    /// The last frame drawn, on the host's monotonic clock, so a reader can tell a window that
-    /// rests from one that is stuck.
-    last_drawn_ticks: AtomicU64,
+    why: [AtomicU64; WHY_SLOTS],
 }
 
 impl FrameNotes {
@@ -79,14 +80,6 @@ impl FrameNotes {
         self.counts[note as usize].load(Ordering::Relaxed)
     }
 
-    pub fn set_last_drawn(&self, ticks: u64) {
-        self.last_drawn_ticks.store(ticks, Ordering::Relaxed);
-    }
-
-    pub fn last_drawn(&self) -> u64 {
-        self.last_drawn_ticks.load(Ordering::Relaxed)
-    }
-
     /// A copy of the counts, for a reader on another thread.
     pub fn snapshot(notes: &FrameNotes) -> FrameNotes {
         let out = FrameNotes::default();
@@ -94,17 +87,18 @@ impl FrameNotes {
             let i = note as usize;
             out.counts[i].store(notes.counts[i].load(Ordering::Relaxed), Ordering::Relaxed);
         }
-        out.last_drawn_ticks.store(notes.last_drawn_ticks.load(Ordering::Relaxed), Ordering::Relaxed);
+        for (to, from) in out.why.iter().zip(&notes.why) {
+            to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
         out
     }
 
-    /// The report a bug quote carries: one line per count, then the two timestamps.
+    /// The report a bug quote carries: one line per count, then what drew frames.
     pub fn report(&self) -> String {
         let mut out = String::from("Window frames:");
         for note in FrameNote::ALL {
             out.push_str(&format!("\n  {}: {}", note.label(), self.get(note)));
         }
-        out.push_str(&format!("\n  last drawn at: {}", self.last_drawn()));
         out.push_str(&format!("\n  drawn frames by cause: {}", self.why_report()));
         out
     }
@@ -112,9 +106,9 @@ impl FrameNotes {
     /// A drawn frame's `CommitWhy` bits (0 when it committed nothing).
     pub(crate) fn drawn_because(&self, why: u16) {
         if why == 0 {
-            self.why[10].fetch_add(1, Ordering::Relaxed);
+            self.why[WHY_BITS].fetch_add(1, Ordering::Relaxed);
         }
-        for bit in 0..10 {
+        for bit in 0..WHY_BITS {
             if why & (1 << bit) != 0 {
                 self.why[bit].fetch_add(1, Ordering::Relaxed);
             }
@@ -150,6 +144,16 @@ mod tests {
         assert!(report.contains("frames drawn: 1"));
         assert!(report.contains("stale suspensions cleared by a paint: 1"));
         assert!(report.contains("frames with no drawable: 0"));
+    }
+
+    #[test]
+    fn a_snapshot_keeps_what_drew_frames() {
+        let notes = FrameNotes::default();
+        notes.drawn_because(crate::runtime::CommitWhy::INPUT);
+        notes.drawn_because(0);
+        let copy = FrameNotes::snapshot(&notes);
+        assert_eq!(copy.why_report(), notes.why_report());
+        assert!(copy.why_report().contains("input 1"), "{}", copy.why_report());
     }
 
     #[test]

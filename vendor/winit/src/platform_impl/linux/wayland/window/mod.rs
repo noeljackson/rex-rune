@@ -12,9 +12,10 @@ use sctk::reexports::client::{Proxy, QueueHandle};
 use sctk::compositor::{CompositorState, Region, SurfaceData};
 use sctk::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use sctk::shell::xdg::window::{Window as SctkWindow, WindowDecorations};
+use sctk::shell::xdg::XdgSurface;
 use sctk::shell::WaylandSurface;
 
-use tracing::warn;
+use crate::tracing::warn;
 
 use crate::dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
 use crate::error::{ExternalError, NotSupportedError, OsError as RootOsError};
@@ -132,6 +133,9 @@ impl Window {
         // Set the window title.
         window_state.set_title(attributes.title);
 
+        // Set the window icon before the first commit.
+        window_state.set_window_icon(attributes.window_icon.map(|icon| icon.inner));
+
         // Set the min and max sizes. We must set the hints upon creating a window, so
         // we use the default `1.` scaling...
         let min_size = attributes.min_inner_size.map(|size| size.to_logical(1.));
@@ -234,6 +238,10 @@ impl Window {
 
     pub(crate) fn xdg_toplevel(&self) -> Option<NonNull<c_void>> {
         NonNull::new(self.window.xdg_toplevel().id().as_ptr().cast())
+    }
+
+    pub(crate) fn xdg_surface(&self) -> Option<NonNull<c_void>> {
+        NonNull::new(self.window.xdg_surface().id().as_ptr().cast())
     }
 }
 
@@ -438,11 +446,37 @@ impl Window {
         self.window_state.lock().unwrap().is_decorated()
     }
 
+    /// Rune: see `WindowExtWayland::content_corner_radius`.
+    #[inline]
+    pub fn content_corner_radius(&self) -> f32 {
+        self.window_state.lock().unwrap().content_corner_radius()
+    }
+
+    /// Rune: see `WindowExtWayland::has_client_side_frame`.
+    #[inline]
+    pub fn has_client_side_frame(&self) -> bool {
+        self.window_state.lock().unwrap().has_client_side_frame()
+    }
+
+    /// Rune: see `WindowExtWayland::wayland_wm_state`.
+    #[inline]
+    pub fn wayland_wm_state(&self) -> Option<(bool, Option<[bool; 4]>, Option<u16>)> {
+        self.window_state.lock().unwrap().wayland_wm_state()
+    }
+
+    /// Rune: see `WindowExtWayland::wayland_window_geometry`.
+    #[inline]
+    pub fn wayland_window_geometry(&self) -> (i32, i32, u32, u32) {
+        self.window_state.lock().unwrap().wayland_window_geometry()
+    }
+
     #[inline]
     pub fn set_window_level(&self, _level: WindowLevel) {}
 
     #[inline]
-    pub(crate) fn set_window_icon(&self, _window_icon: Option<PlatformIcon>) {}
+    pub(crate) fn set_window_icon(&self, window_icon: Option<PlatformIcon>) {
+        self.window_state.lock().unwrap().set_window_icon(window_icon);
+    }
 
     #[inline]
     pub fn set_minimized(&self, minimized: bool) {
@@ -580,12 +614,12 @@ impl Window {
     pub fn set_cursor_position(&self, position: Position) -> Result<(), ExternalError> {
         let scale_factor = self.scale_factor();
         let position = position.to_logical(scale_factor);
-        self.window_state
-            .lock()
-            .unwrap()
-            .set_cursor_position(position)
-            // Request redraw on success, since the state is double buffered.
-            .map(|_| self.request_redraw())
+        let needs_redraw = self.window_state.lock().unwrap().set_cursor_position(position)?;
+        if needs_redraw {
+            // Request redraw on success, since the locked-pointer hint is double buffered.
+            self.request_redraw();
+        }
+        Ok(())
     }
 
     #[inline]
@@ -648,7 +682,13 @@ impl Window {
     #[inline]
     pub fn current_monitor(&self) -> Option<MonitorHandle> {
         let data = self.window.wl_surface().data::<SurfaceData>()?;
-        data.outputs().next().map(MonitorHandle::new)
+        // Rune: compositors like Sway may destroy a `wl_output` global without sending
+        // `wl_surface.leave`, leaving a dead output at index 0 of `SurfaceData::outputs`.
+        // Skip removed outputs so `current_monitor` returns `None` or the next live output.
+        let monitors = self.monitors.lock().unwrap();
+        data.outputs()
+            .find(|output| monitors.iter().any(|m| m.proxy == *output))
+            .map(MonitorHandle::new)
     }
 
     #[inline]

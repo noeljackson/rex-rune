@@ -1,6 +1,12 @@
 //! `--keys` and `--pointer`: screencast-style keycaps and click ripples drawn over headless
 //! frames. A separate runtime draws them, so they never enter the app's tree.
+//!
+//! That runtime is a second instance of `Runtime` (about 1.46 MB of code in an app's release exe),
+//! so the overlay is compiled only when Rune's `keys-overlay` feature is enabled. Without it
+//! `--keys` and `--pointer` stop the run with a message naming the feature.
+#![cfg_attr(not(feature = "keys-overlay"), allow(dead_code, unused_imports))]
 
+use super::key_table;
 use crate::edit::{Key, KeyEvent, Mods};
 use crate::el::{El, col, el, text};
 use crate::runtime::{Cx, Env, Runtime};
@@ -19,6 +25,7 @@ const RIPPLE: f64 = 0.12;
 const MARGIN: f32 = 24.0;
 
 /// Where the caps sit.
+#[cfg_attr(all(target_arch = "wasm32", not(feature = "tooling")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Corner {
     #[default]
@@ -30,6 +37,7 @@ pub(crate) enum Corner {
     TopRight,
 }
 
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 impl Corner {
     pub(crate) fn parse(s: &str) -> Option<Corner> {
         Some(match s {
@@ -57,10 +65,29 @@ pub(crate) struct Cap {
 impl Cap {
     pub(crate) fn label(&self) -> String {
         if self.typing {
-            if self.text.trim().is_empty() { return "␣".repeat(self.text.chars().count().min(TYPED)); }
-            let n = self.text.chars().count();
-            if n <= TYPED { return self.text.clone(); }
-            return format!("…{}", self.text.chars().skip(n - (TYPED - 1)).collect::<String>());
+            if self.text.trim().is_empty() {
+                let n = if self.text.is_ascii() {
+                    self.text.len().min(TYPED)
+                } else {
+                    self.text.chars().take(TYPED).count()
+                };
+                return "␣".repeat(n);
+            }
+            let tail = if self.text.is_ascii() {
+                (self.text.len() > TYPED).then(|| &self.text[self.text.len() - (TYPED - 1)..])
+            } else {
+                let mut rev = self.text.char_indices().rev();
+                if let Some((start, _)) = rev.nth(TYPED - 2) && rev.nth(1).is_some() {
+                    Some(&self.text[start..])
+                } else {
+                    None
+                }
+            };
+            let Some(tail) = tail else { return self.text.clone() };
+            let mut out = String::with_capacity('…'.len_utf8() + tail.len());
+            out.push('…');
+            out.push_str(tail);
+            return out;
         }
         if self.count > 1 { format!("{} ×{}", self.text, self.count) } else { self.text.clone() }
     }
@@ -84,8 +111,10 @@ impl Keycaps {
     /// A chord (a global shortcut or a physical key press).
     pub(crate) fn chord(&mut self, t: f64, shortcut: &crate::Shortcut) {
         let name = shortcut.to_string();
-        let key = name.rsplit('+').next().unwrap_or_default();
-        self.push(t, format!("{}{}", mod_glyphs(shortcut.modifiers()), named_glyph(key)), false);
+        let key = name.rsplit_once('+').map_or(name.as_str(), |(_, k)| k);
+        let mut label = key_table::modifier_glyphs(shortcut.modifiers());
+        label.push_str(&key_table::overlay_named_label(key));
+        self.push(t, label, false);
     }
 
     fn push(&mut self, t: f64, label: String, typing: bool) {
@@ -110,75 +139,37 @@ impl Keycaps {
     }
 }
 
-/// Apple's order: Control, Option, Shift, Command. `cmd` is Ctrl off macOS.
-fn mod_glyphs(m: Mods) -> String {
-    let mac = cfg!(target_os = "macos");
-    let held = [(m.ctrl || (!mac && m.cmd), "⌃"), (m.alt, "⌥"), (m.shift, "⇧"), (m.logo || (mac && m.cmd), "⌘")];
-    held.iter().filter(|(on, _)| *on).map(|(_, g)| *g).collect()
-}
-
 /// The cap text for a key, and whether it is plain typing (no ⌘, ⌃ or ⌥).
 fn key_label(ev: &KeyEvent) -> (String, bool) {
     let m = ev.mods;
     let chord = m.cmd || m.ctrl || m.alt || m.logo;
-    let key = match &ev.key {
+    // Borrowed for the fixed labels: only the title-cased text and `F<n>` allocate, as the
+    // glyphs and the label are joined into `out` below.
+    let key: std::borrow::Cow<'_, str> = match &ev.key {
         Key::Text(s) if !chord => return (s.clone(), true),
-        Key::Text(s) if s == " " => "␣".to_owned(),
-        Key::Text(s) => title(s),
-        Key::Dead(accent) => accent.map_or_else(|| "Dead".into(), |c| c.to_string()),
+        Key::Text(s) if s == " " => "␣".into(),
+        Key::Text(s) => key_table::title_case(s).into(),
         Key::Command(c) => {
             let mods = Mods { cmd: true, ..m };
-            let label = if *c == ' ' { "␣".to_owned() } else { title(&c.to_string()) };
-            return (format!("{}{label}", mod_glyphs(mods)), false);
+            let mut out = key_table::modifier_glyphs(mods);
+            out.push(if *c == ' ' { '␣' } else { key_table::cap_char(*c) });
+            return (out, false);
         }
-        Key::Enter => "↩".into(),
-        Key::Backspace => "⌫".into(),
-        Key::Delete => "⌦".into(),
-        Key::Left => "←".into(),
-        Key::Right => "→".into(),
-        Key::Up => "↑".into(),
-        Key::Down => "↓".into(),
-        Key::Home => "↖".into(),
-        Key::End => "↘".into(),
-        Key::PageUp => "⇞".into(),
-        Key::PageDown => "⇟".into(),
-        Key::Insert => "Ins".into(),
-        Key::PrintScreen => "PrtSc".into(),
-        Key::ScrollLock => "ScrLk".into(),
-        Key::Pause => "Pause".into(),
-        Key::Escape => "⎋".into(),
-        Key::Tab => "⇥".into(),
-        Key::Function(n) => format!("F{n}"),
-        Key::ContextMenu => "≣".into(),
+        Key::Function(n) => format!("F{n}").into(),
         // Its own flag is already in `mods`.
         Key::Modifier { modifier: crate::Modifier::Fn, .. } => "fn".into(),
-        Key::Modifier { .. } => return (mod_glyphs(m), false),
+        Key::Modifier { modifier: crate::Modifier::AltGraph, .. } => "AltGr".into(),
+        Key::Modifier { modifier: crate::Modifier::HyperLeft | crate::Modifier::HyperRight, .. } => "Hyper".into(),
+        Key::Modifier { modifier: crate::Modifier::MetaLeft | crate::Modifier::MetaRight, .. } => "Meta".into(),
+        Key::Modifier { .. } => return (key_table::modifier_glyphs(m), false),
+        other => key_table::overlay_key_label(other).unwrap_or("").into(),
     };
-    (format!("{}{key}", mod_glyphs(m)), false)
+    let mut out = key_table::modifier_glyphs(m);
+    out.push_str(&key);
+    (out, false)
 }
 
-/// A physical key's stable name (`Shortcut`'s) as a cap.
-fn named_glyph(name: &str) -> String {
-    match name {
-        "space" => "␣", "enter" => "↩", "escape" => "⎋", "tab" => "⇥", "backspace" => "⌫", "delete" => "⌦",
-        "left" => "←", "right" => "→", "up" => "↑", "down" => "↓", "home" => "↖", "end" => "↘",
-        "pageup" => "⇞", "pagedown" => "⇟", "insert" => "Ins", "minus" => "-", "equal" => "=", "comma" => ",",
-        "period" => ".", "slash" => "/", "semicolon" => ";", "quote" => "'", "bracketleft" => "[",
-        "bracketright" => "]", "backslash" => "\\", "backquote" => "`",
-        other => return title(other),
-    }.to_owned()
-}
-
-/// As on a keycap: "k" draws as "K" and "capslock" as "Capslock". A capital that doesn't
-/// lower-case back to the same letter (Turkish "ı" → "I") stays as typed.
-fn title(name: &str) -> String {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else { return String::new() };
-    let upper: String = first.to_uppercase().collect();
-    let first = if upper.to_lowercase() == first.to_string() { upper } else { first.to_string() };
-    format!("{first}{}", chars.as_str().to_lowercase())
-}
-
+#[cfg(feature = "keys-overlay")]
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct Scene {
     caps: Vec<(u64, String)>,
@@ -188,6 +179,7 @@ pub(crate) struct Scene {
 }
 
 /// `--keys-theme`: dark or light caps, or (None) whichever matches the app's theme.
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) fn parse_theme(s: &str) -> Option<Option<bool>> {
     Some(match s {
         "auto" => None,
@@ -197,20 +189,30 @@ pub(crate) fn parse_theme(s: &str) -> Option<Option<bool>> {
     })
 }
 
+#[cfg(feature = "keys-overlay")]
 /// The overlay's own runtime: caps and ripples as keyed elements whose enter and exit run on
 /// the motion system's springs.
 pub(crate) struct Overlay {
-    rt: Runtime<Scene>,
+    rt: Box<Runtime<Scene>>,
     keys: Option<Keycaps>,
+    #[allow(clippy::type_complexity)]
     ripples: Option<(Vec<(u64, f32, f32, f64)>, u64)>,
     theme: Option<bool>,
 }
 
+#[cfg(feature = "keys-overlay")]
 impl Overlay {
+    #[cfg(test)]
     pub(crate) fn new(size: (f32, f32), scale: f32, keys: Option<Corner>, theme: Option<bool>, pointer: bool) -> Overlay {
+        Self::try_new(size, scale, keys, theme, pointer).unwrap()
+    }
+
+    pub(crate) fn try_new(size: (f32, f32), scale: f32, keys: Option<Corner>, theme: Option<bool>, pointer: bool) -> Result<Overlay, String> {
         let scene = Scene { corner: keys.unwrap_or_default(), ..Scene::default() };
-        let rt = Runtime::new(scene, view, size, Env::new(true, scale));
-        Overlay { rt, keys: keys.map(|_| Keycaps::default()), ripples: pointer.then(|| (Vec::new(), 0)), theme }
+        let mut text = crate::text::TextSystem::default();
+        text.set_respect_user_font_smoothing(false);
+        let rt = Runtime::boxed(Box::new(scene), view, size, Env::new(true, scale), text);
+        Ok(Overlay { rt, keys: keys.map(|_| Keycaps::default()), ripples: pointer.then(|| (Vec::new(), 0)), theme })
     }
 
     pub(crate) fn set_srgb_blend(&mut self, enabled: bool) {
@@ -250,6 +252,7 @@ impl Overlay {
     }
 }
 
+#[cfg(feature = "keys-overlay")]
 fn view(s: &Scene, _: &mut Cx<Scene>) -> El {
     let caps = col().gap(8.0).children(s.caps.iter().map(|(id, label)| cap(*id, label, s.dark)));
     let m = Some(MARGIN);
@@ -264,6 +267,7 @@ fn view(s: &Scene, _: &mut Cx<Scene>) -> El {
     el().w_full().h_full().child(caps).children(s.ripples.iter().map(|&(id, x, y)| ripple(id, x, y)))
 }
 
+#[cfg(feature = "keys-overlay")]
 fn cap(id: u64, label: &str, dark: bool) -> El {
     // Blending is linear, so a dark cap needs a high alpha to read as dark over light content.
     let (fill, border, ink, shadow) = if dark {
@@ -280,6 +284,7 @@ fn cap(id: u64, label: &str, dark: bool) -> El {
         .transition(Transition::asymmetric(Transition::scale(0.85), Transition::opacity()).hold_layout())
 }
 
+#[cfg(feature = "keys-overlay")]
 fn ripple(id: u64, x: f32, y: f32) -> El {
     const R: f32 = 14.0;
     el().key(format!("ripple-{id}")).absolute(x - R, y - R).size(2.0 * R, 2.0 * R).radius(R)
@@ -327,8 +332,14 @@ mod tests {
         k.chord(0.8, &"cmd+space".parse().unwrap());
         k.key(0.9, &KeyEvent { key: Key::Escape, mods: Mods::default() });
         k.key(1.0, &KeyEvent { key: Key::Enter, mods: Mods::default() });
-        let cmd = if cfg!(target_os = "macos") { "⌘" } else { "⌃" };
-        assert_eq!(labels(&mut k, 1.0), [format!("{cmd}␣"), "⎋".into(), "↩".into()]);
+        // `cmd` in a `Shortcut` is always `Super` (`⌘` in the overlay); `mod` is the platform primary.
+        assert_eq!(labels(&mut k, 1.0), ["⌘␣", "⎋", "↩"]);
+        k.chord(1.1, &"mod+space".parse().unwrap());
+        let primary = if cfg!(target_os = "macos") { "⌘" } else { "⌃" };
+        assert_eq!(labels(&mut k, 1.1), ["⎋".into(), "↩".into(), format!("{primary}␣")]);
+        k.chord(1.2, &"printscreen".parse().unwrap());
+        k.chord(1.3, &"ctrl+printscreen".parse().unwrap());
+        assert_eq!(labels(&mut k, 1.3), [format!("{primary}␣"), "PrtSc".into(), "⌃PrtSc".into()]);
     }
 
     #[test]
@@ -339,7 +350,7 @@ mod tests {
         let ctrl = |s: &str| KeyEvent { key: Key::Text(s.into()), mods: Mods { ctrl: true, ..Mods::default() } };
         k.key(0.2, &ctrl("SPACE"));
         assert_eq!(labels(&mut k, 0.2), ["⌥⇧K", "⌥F12", "⌃Space"]);
-        assert_eq!((title("ı"), title("ß"), title("capslock")), ("ı".into(), "ß".into(), "Capslock".into()));
+        assert_eq!((key_table::title_case("ı"), key_table::title_case("ß"), key_table::title_case("capslock")), ("ı".into(), "ß".into(), "Capslock".into()));
     }
 
     #[test]
@@ -352,6 +363,7 @@ mod tests {
         assert_eq!(labels(&mut k, 0.0), ["␣"]);
     }
 
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
     #[test]
     fn corners_and_themes_parse() {
         assert_eq!(Corner::parse("top-right"), Some(Corner::TopRight));
@@ -359,4 +371,55 @@ mod tests {
         assert_eq!((parse_theme("auto"), parse_theme("light"), parse_theme("dark"), parse_theme("blue")),
             (Some(None), Some(Some(false)), Some(Some(true)), None));
     }
+
+    #[cfg(feature = "keys-overlay")]
+    #[test]
+    fn leaving_cap_collapses_its_slot_without_overlapping_the_next_cap() {
+        let mut ov = Overlay::new((400.0, 300.0), 1.0, Some(Corner::BottomLeft), Some(true), false);
+        ov.key(0.0, &KeyEvent { key: Key::Escape, mods: Mods::default() });
+        ov.key(0.1, &KeyEvent { key: Key::Enter, mods: Mods::default() });
+        ov.key(0.2, &KeyEvent { key: Key::Tab, mods: Mods::default() });
+        let mut t = 0.2;
+        for _ in 0..45 {
+            t += 1.0 / 60.0;
+            ov.frame(t, 1.0 / 60.0, true);
+        }
+        let init_h = ov.rt.presented("cap-0").expect("cap-0 visible").0[3];
+        assert!(init_h > 20.0);
+        // A fourth cap pushes cap-0 out while cap-1 and cap-2 remain.
+        ov.key(t, &KeyEvent { key: Key::Down, mods: Mods::default() });
+        let mut saw_shrunk = false;
+        for f in 0..30 {
+            t += 1.0 / 60.0;
+            let rt = ov.frame(t, 1.0 / 60.0, true);
+            let Some((c0, _)) = rt.presented("cap-0") else { break };
+            let (c1, _) = rt.presented("cap-1").expect("cap-1 remains");
+            assert!(c0[1] + c0[3] <= c1[1] + 0.5, "f={f}: leaving cap-0 {:?} overlapped cap-1 {:?}", c0, c1);
+            if c0[3] < init_h * 0.7 {
+                saw_shrunk = true;
+            }
+        }
+        assert!(saw_shrunk, "leaving keycap should collapse its height as it exits");
+    }
 }
+
+/// Without `keys-overlay`: no overlay can exist, so its runtime isn't compiled or linked.
+#[cfg(not(feature = "keys-overlay"))]
+pub(crate) struct Overlay(std::convert::Infallible);
+
+#[cfg(not(feature = "keys-overlay"))]
+impl Overlay {
+    pub(crate) fn try_new(_: (f32, f32), _: f32, _: Option<Corner>, _: Option<bool>, _: bool) -> Result<Overlay, String> {
+        Err("--keys and --pointer need Rune's `keys-overlay` feature (rune = { ..., features = [\"keys-overlay\"] })".into())
+    }
+    pub(crate) fn set_srgb_blend(&mut self, _: bool) { match self.0 {} }
+    pub(crate) fn key(&mut self, _: f64, _: &KeyEvent) { match self.0 {} }
+    pub(crate) fn chord(&mut self, _: f64, _: &crate::Shortcut) { match self.0 {} }
+    pub(crate) fn press(&mut self, _: f64, _: f32, _: f32) { match self.0 {} }
+    pub(crate) fn frame(&mut self, _: f64, _: f64, _: bool) -> &mut Runtime<Scene> { match self.0 {} }
+}
+
+/// The type the overlay's frame names; never built without the feature.
+#[cfg(not(feature = "keys-overlay"))]
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Scene;

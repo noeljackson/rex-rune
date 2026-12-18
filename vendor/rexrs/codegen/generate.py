@@ -239,7 +239,8 @@ class Generator:
             return f"Box<{self.m.anchors[anchor]}>"
         if "anyOf" in schema:
             objects = [s for s in schema["anyOf"] if schema_types(s)[0] == "object"]
-            if objects:
+            strings = [s for s in schema["anyOf"] if schema_types(s)[0] == "string"]
+            if objects and not strings:
                 merged = dict(objects[0])
                 merged.setdefault("description", schema.get("description"))
                 return self.type_for(merged, path, parent, prop, input)

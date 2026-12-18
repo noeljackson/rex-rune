@@ -31,9 +31,7 @@ impl TerminalWakes {
             .name("rex-terminal-wakes".into())
             .spawn(move || {
                 run(shared, changes, |key| {
-                    // A pane not on screen copies its frame and changes nothing the view draws: the
-                    // window rebuilds only for a pane it shows (`refresh_terminal` says which).
-                    handle.update_if(move |s, _| s.refresh_terminal(&key));
+                    handle.update(move |s, tx| s.terminal_woke(&key, tx));
                 })
             });
         Self { inner, changed }

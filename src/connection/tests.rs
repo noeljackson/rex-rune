@@ -1,23 +1,137 @@
 use super::*;
 #[path = "cwd_tests.rs"]
 mod cwd_tests;
+#[path = "directory_tests.rs"]
+mod directory_tests;
+// These fixtures use the POSIX download store and Unix symbolic links.
+#[cfg(unix)]
 #[path = "download_tests.rs"]
 mod download_tests;
+#[path = "event_order_tests.rs"]
+mod event_order_tests;
+#[path = "fetch_view_tests.rs"]
+mod fetch_view_tests;
+#[path = "focus_history_tests.rs"]
+mod focus_history_tests;
+#[path = "hosts_tests.rs"]
+mod hosts_tests;
+#[path = "independent_tab_tests.rs"]
+mod independent_tab_tests;
+#[path = "input_tests.rs"]
+mod input_tests;
 #[path = "keymap_tests.rs"]
 mod keymap_tests;
+#[path = "launch_tests.rs"]
+mod launch_tests;
+#[path = "layout_drop_tests.rs"]
+mod layout_drop_tests;
+#[path = "merged_keymap_tests.rs"]
+mod merged_keymap_tests;
 #[path = "navigation_tests.rs"]
 mod navigation_tests;
+#[cfg(unix)]
+#[path = "pairing_tests.rs"]
+mod pairing_tests;
 #[path = "perform_tests.rs"]
 mod perform_tests;
+#[path = "ports_tests.rs"]
+mod ports_tests;
+#[path = "program_resume_tests.rs"]
+mod program_resume_tests;
+#[path = "prompt_wire_tests.rs"]
+mod prompt_wire_tests;
+#[path = "relay_tests.rs"]
+mod relay_tests;
+#[path = "server_controls_tests.rs"]
+mod server_controls_tests;
 #[path = "server_info_tests.rs"]
 mod server_info_tests;
+#[path = "session_close_tests.rs"]
+mod session_close_tests;
+#[cfg(unix)]
+#[path = "ssh_agent_tests.rs"]
+mod ssh_agent_tests;
+#[path = "status_sweep_tests.rs"]
+mod status_sweep_tests;
+#[path = "stream_watch_tests.rs"]
+mod stream_watch_tests;
+#[path = "tailscale_tests.rs"]
+mod tailscale_tests;
+#[path = "title_wake_tests.rs"]
+mod title_wake_tests;
+#[path = "undo_close_tests.rs"]
+mod undo_close_tests;
 #[path = "verb_tests.rs"]
 mod verb_tests;
-#[path = "workspace_tests.rs"]
-mod workspace_tests;
+#[path = "visible_windows_tests.rs"]
+mod visible_windows_tests;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
+
+#[test]
+fn startup_size_prefers_cli_then_saved_size_then_default_and_keeps_the_minimum() {
+    use clap::Parser;
+    let options = Options::parse_from(["rex-rune"]);
+    let legacy: crate::settings::Settings = serde_json::from_str("{}").unwrap();
+    assert_eq!(options.window_size, None);
+    assert_eq!(options.startup_size(&legacy), (1440., 900.));
+    assert!(
+        serde_json::to_value(&legacy)
+            .unwrap()
+            .get("window_size")
+            .is_none()
+    );
+    let mut settings = crate::settings::Settings {
+        window_size: Some([1100., 750.]),
+        ..legacy
+    };
+    assert_eq!(options.startup_size(&settings), (1100., 750.));
+    for (arg, expected) in [
+        ("1280x720", (1280., 720.)),
+        ("320x200", (640., 480.)),
+        ("invalid", (1100., 750.)),
+        ("infx900", (1100., 750.)),
+        ("NaNx900", (1100., 750.)),
+    ] {
+        let options = Options::parse_from(["rex-rune", "--window-size", arg]);
+        assert_eq!(options.startup_size(&settings), expected, "{arg}");
+    }
+    settings.window_size = Some([320., 200.]);
+    assert_eq!(options.startup_size(&settings), (640., 480.));
+}
+
+#[test]
+fn background_opacity_flag_clamps_to_its_range_and_refuses_non_numbers() {
+    use clap::Parser;
+    assert_eq!(Options::parse_from(["rex-rune"]).background_opacity, None);
+    for (arg, expected) in [
+        ("0", 0.0),
+        ("0.5", 0.5),
+        ("0.85", 0.85),
+        ("1", 1.0),
+        ("1.5", 1.0),
+        ("-0.2", 0.0),
+    ] {
+        let options =
+            Options::try_parse_from(["rex-rune", &format!("--background-opacity={arg}")]).unwrap();
+        let opacity = options.background_opacity.unwrap();
+        assert!((opacity - expected).abs() < 1e-6, "{arg}");
+    }
+    for args in [
+        &["rex-rune", "--background-opacity", "-0.2"][..],
+        &["rex-rune", "--background-opacity=-0.2"][..],
+    ] {
+        let options = Options::try_parse_from(args).unwrap();
+        assert_eq!(options.background_opacity, Some(0.0), "{args:?}");
+    }
+    for invalid in ["NaN", "inf", "-inf", "opaque", ""] {
+        assert!(
+            Options::try_parse_from(["rex-rune", "--background-opacity", invalid]).is_err(),
+            "must reject {invalid:?}"
+        );
+    }
+}
 
 const SESSION: &str = "session:00000000-0000-0000-0000-000000000001";
 
@@ -89,15 +203,33 @@ fn selection_and_bootstrap_preserve_explicit_intent() {
         (None, true, Some(json!([]))),
         (Some(SESSION), false, Some(json!([SESSION]))),
     ] {
-        let request =
-            serde_json::to_value(bootstrap_request(wanted, creating, std::iter::empty())).unwrap();
+        let request = serde_json::to_value(bootstrap_request(
+            wanted,
+            creating,
+            std::iter::empty(),
+            true,
+        ))
+        .unwrap();
         assert_eq!(request.get("attach_session_ids").cloned(), expected);
         assert_eq!(request["data_tickets"][0]["subprotocol"], wire::PROTOCOL);
+        let unbundled = serde_json::to_value(bootstrap_request(
+            wanted,
+            creating,
+            std::iter::empty(),
+            false,
+        ))
+        .unwrap();
+        assert_eq!(unbundled.get("attach_session_ids").cloned(), expected);
+        assert!(
+            unbundled.get("data_tickets").is_none(),
+            "pre-rev-8 bootstrap omits data_tickets: {unbundled}"
+        );
     }
     let retained = bootstrap_request(
         Some(SESSION),
         false,
         [SESSION.to_owned(), SESSION.to_owned()].into_iter(),
+        true,
     );
     assert_eq!(retained.attach_session_ids, Some(vec![SESSION.into()]));
 }
@@ -130,8 +262,8 @@ async fn send(ws: &mut WebSocketStream<TcpStream>, value: Value) {
 
 async fn welcome(ws: &mut WebSocketStream<TcpStream>, revision: u32) -> Value {
     let hello = recv(ws).await;
-    assert_eq!(hello["api_revision"], 13);
-    assert_eq!(hello["api_min_revision"], 10);
+    assert_eq!(hello["api_revision"], transport::API_REVISION);
+    assert_eq!(hello["api_min_revision"], 0);
     send(ws, json!({"type":"welcome", "protocol":"rex.control.v1", "api_revision":revision,
         "limits":{"max_message_bytes":65536}, "client":{"id":"client:test", "reconnect_token":"test-token"}})).await;
     hello
@@ -208,7 +340,7 @@ async fn bootstrap_is_first_and_newer_pre_response_events_survive() {
 
 #[tokio::test]
 async fn unsupported_negotiated_revision_is_rejected() {
-    for revision in [9, 14] {
+    for revision in [transport::API_REVISION + 1, 99] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -218,15 +350,42 @@ async fn unsupported_negotiated_revision_is_rejected() {
         let error = transport::control(&endpoint, None).await.err().unwrap();
         assert_eq!(
             error.to_string(),
-            format!("Rex negotiated API revision {revision}; this client supports 10–13")
+            format!(
+                "Rex negotiated API revision {revision}; this client supports 0–{}",
+                transport::API_REVISION
+            )
         );
         server.await.unwrap();
     }
+    // Lower max revision caps the accepted upper bound too.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        let hello = recv(&mut ws).await;
+        assert_eq!(hello["api_min_revision"], 0);
+        assert_eq!(hello["api_revision"], 4);
+        send(
+            &mut ws,
+            json!({"type":"welcome", "protocol":"rex.control.v1", "api_revision":5,
+                "limits":{"max_message_bytes":65536}, "client":{"id":"client:test", "reconnect_token":"test-token"}}),
+        )
+        .await;
+    });
+    let error = transport::control_with_max_revision(&endpoint, None, "test", 4)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "Rex negotiated API revision 5; this client supports 0–4"
+    );
+    server.await.unwrap();
 }
 
 #[tokio::test]
 async fn supported_revisions_negotiate() {
-    for revision in [10, 11, 12, 13] {
+    for revision in 0..=transport::API_REVISION {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -238,6 +397,260 @@ async fn supported_revisions_negotiate() {
         assert_eq!(control.welcome().api_revision, revision);
         control.close().await.unwrap();
         server.await.unwrap();
+    }
+}
+
+const CREATION_METHODS: [&str; 5] = [
+    "session.create",
+    "session.new_window",
+    "session.new_split",
+    "session.new_layer",
+    "session.new_block",
+];
+
+#[test]
+fn creation_keys_preserve_caller_keys_only_on_supported_revisions() {
+    for method in CREATION_METHODS {
+        for revision in 0..=transport::API_REVISION {
+            let original = json!({"idempotency_key": "caller", "label": "fixture"});
+            let mut payload = original.clone();
+            prepare_creation_request(revision, method, &mut payload).unwrap();
+            if revision < 26 {
+                assert_eq!(payload, json!({"label": "fixture"}));
+            } else {
+                assert_eq!(payload, original);
+            }
+        }
+    }
+    let mut payload = json!({"label": "fixture"});
+    prepare_creation_request(transport::API_REVISION, "session.set_label", &mut payload).unwrap();
+    assert_eq!(payload, json!({"label": "fixture"}));
+}
+
+#[tokio::test]
+async fn creation_requests_send_distinct_keys_from_revision_26() {
+    for revision in [24, 25, 26, 27, transport::API_REVISION] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut ws = accept(&listener, "rex.control.v1").await;
+            welcome(&mut ws, revision).await;
+            let mut keys = HashSet::new();
+            for method in CREATION_METHODS.into_iter().chain(CREATION_METHODS) {
+                let req = recv(&mut ws).await;
+                assert_eq!(req["method"], method);
+                assert_eq!(req["payload"]["label"], "fixture");
+                if revision >= 26 {
+                    let key = req["payload"]["idempotency_key"].as_str().unwrap();
+                    assert_eq!(key.len(), 22);
+                    assert!(keys.insert(key.to_owned()));
+                } else {
+                    assert!(req["payload"].get("idempotency_key").is_none());
+                }
+                reply(&mut ws, &req, 1, json!({"created": method})).await;
+            }
+            assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+        });
+        let mut control = transport::control(&endpoint, None).await.unwrap();
+        for method in CREATION_METHODS.into_iter().chain(CREATION_METHODS) {
+            let result = request(&mut control, method, json!({"label": "fixture"}))
+                .await
+                .unwrap();
+            assert_eq!(result["created"], method);
+        }
+        control.close().await.unwrap();
+        server.await.unwrap();
+    }
+}
+
+#[test]
+fn translate_request_rewrites_split_anchor_only_on_revision_zero() {
+    let mut rev0 =
+        json!({"session_id": SESSION, "anchor_id": "block:1", "direction": "horizontal"});
+    translate_request_for_revision(0, "session.new_split", &mut rev0);
+    assert_eq!(rev0["anchor_block_id"], "block:1");
+    assert!(rev0.get("anchor_id").is_none());
+
+    // Already translated payload is left alone.
+    let mut already =
+        json!({"session_id": SESSION, "anchor_id": "block:old", "anchor_block_id": "block:2"});
+    translate_request_for_revision(0, "session.new_split", &mut already);
+    assert_eq!(already["anchor_block_id"], "block:2");
+    assert_eq!(already["anchor_id"], "block:old");
+
+    // Revision 1+ keeps anchor_id.
+    let mut rev1 = json!({"session_id": SESSION, "anchor_id": "block:1"});
+    translate_request_for_revision(1, "session.new_split", &mut rev1);
+    assert_eq!(rev1["anchor_id"], "block:1");
+    assert!(rev1.get("anchor_block_id").is_none());
+
+    // Other methods are never rewritten.
+    let mut other = json!({"session_id": SESSION, "anchor_id": "block:1"});
+    translate_request_for_revision(0, "session.focus_block", &mut other);
+    assert_eq!(other["anchor_id"], "block:1");
+    assert!(other.get("anchor_block_id").is_none());
+}
+
+#[tokio::test]
+async fn rev0_and_rev1_wire_compatibility_covers_bootstrap_and_split_anchor() {
+    for revision in [0u32, 1u32] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut ws = accept(&listener, "rex.control.v1").await;
+            welcome(&mut ws, revision).await;
+            let boot_req = next(&mut ws).await;
+            assert_eq!(boot_req["method"], "session.bootstrap");
+            assert!(
+                boot_req["payload"].get("data_tickets").is_none(),
+                "rev {revision} must omit data_tickets on bootstrap"
+            );
+            reply(&mut ws, &boot_req, 1, serde_json::to_value(boot()).unwrap()).await;
+
+            // 1. HostCommand::Request("session.new_split")
+            let split_req = next(&mut ws).await;
+            assert_eq!(split_req["method"], "session.new_split");
+            if revision == 0 {
+                assert_eq!(split_req["payload"]["anchor_block_id"], "block:req");
+                assert!(split_req["payload"].get("anchor_id").is_none());
+            } else {
+                assert_eq!(split_req["payload"]["anchor_id"], "block:req");
+                assert!(split_req["payload"].get("anchor_block_id").is_none());
+            }
+            reply(&mut ws, &split_req, 2, json!({})).await;
+            let view1 = next(&mut ws).await;
+            assert_eq!(view1["method"], "session.view");
+            reply(
+                &mut ws,
+                &view1,
+                2,
+                json!({"revision": 2, "session_id": SESSION, "windows": []}),
+            )
+            .await;
+
+            // 2. HostCommand::NewTerminal("session.new_split")
+            let proc_req = next(&mut ws).await;
+            assert_eq!(proc_req["method"], "com.superlogical.terminal.process");
+            reply(&mut ws, &proc_req, 2, json!({})).await;
+            let split_new = next(&mut ws).await;
+            assert_eq!(split_new["method"], "session.new_split");
+            if revision == 0 {
+                assert_eq!(split_new["payload"]["anchor_block_id"], "block:new");
+                assert!(split_new["payload"].get("anchor_id").is_none());
+            } else {
+                assert_eq!(split_new["payload"]["anchor_id"], "block:new");
+                assert!(split_new["payload"].get("anchor_block_id").is_none());
+            }
+            reply(&mut ws, &split_new, 3, json!({})).await;
+            let view2 = next(&mut ws).await;
+            assert_eq!(view2["method"], "session.view");
+            reply(
+                &mut ws,
+                &view2,
+                3,
+                json!({"revision": 3, "session_id": SESSION, "windows": []}),
+            )
+            .await;
+
+            assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+        });
+        let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+        connected(&host).await;
+        {
+            let model = host.model.lock().unwrap();
+            assert_eq!(model.protocol.api_revision, Some(revision));
+        }
+        host.commands
+            .send(HostCommand::Request {
+                method: "session.new_split".into(),
+                payload: json!({
+                    "session_id": SESSION,
+                    "anchor_id": "block:req",
+                    "direction": "horizontal",
+                    "side": "after",
+                    "layout": crate::layout::shell_layout(None, None),
+                    "focus": true,
+                }),
+            })
+            .unwrap();
+        host.commands
+            .send(HostCommand::NewTerminal {
+                method: "session.new_split".into(),
+                payload: json!({
+                    "session_id": SESSION,
+                    "anchor_id": "block:new",
+                    "direction": "vertical",
+                    "side": "after",
+                    "layout": crate::layout::shell_layout(None, None),
+                    "focus": true,
+                }),
+                cwd_from: "block:new".into(),
+            })
+            .unwrap();
+        until(&host, |m| {
+            m.views.get(SESSION).is_some_and(|v| v.revision == 3)
+        })
+        .await;
+        drop(host);
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn disconnect_clears_api_revision_and_reconnect_restores_it() {
+    for revision in [0u32, 24u32] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (reconnect_tx, reconnect_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let mut ws = accept(&listener, "rex.control.v1").await;
+            welcome(&mut ws, revision).await;
+            let boot_req = next(&mut ws).await;
+            assert_eq!(boot_req["method"], "session.bootstrap");
+            reply(&mut ws, &boot_req, 1, serde_json::to_value(boot()).unwrap()).await;
+            drop_rx.await.unwrap();
+            drop(ws);
+
+            // Hold the second accept until the client observes the disconnected None state.
+            reconnect_rx.await.unwrap();
+            let mut ws = accept(&listener, "rex.control.v1").await;
+            welcome(&mut ws, revision).await;
+            let boot_req = next(&mut ws).await;
+            assert_eq!(boot_req["method"], "session.bootstrap");
+            reply(&mut ws, &boot_req, 1, serde_json::to_value(boot()).unwrap()).await;
+            assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+        });
+        let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+        connected(&host).await;
+        assert_eq!(
+            host.model.lock().unwrap().protocol.api_revision,
+            Some(revision)
+        );
+
+        drop_tx.send(()).unwrap();
+        until(&host, |m| !m.connected).await;
+        assert_eq!(
+            host.model.lock().unwrap().protocol.api_revision,
+            None,
+            "disconnect must clear api_revision on rev {revision}"
+        );
+
+        reconnect_tx.send(()).unwrap();
+        until(&host, |m| m.connected && m.connection_epoch == 2).await;
+        assert_eq!(
+            host.model.lock().unwrap().protocol.api_revision,
+            Some(revision),
+            "reconnect must restore api_revision on rev {revision}"
+        );
+        drop(host);
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
 
@@ -262,6 +675,33 @@ fn snapshot_cutoffs_are_scoped_to_the_state_they_replace() {
     assert!(state.includes(&event(16, "session_destroyed", Some(SESSION))));
     assert!(!state.includes(&event(19, "session_label_changed", Some(SESSION))));
     assert!(state.includes(&event(21, "session_label_changed", Some(SESSION))));
+    // List-level `event_dropped` carrying `payload.session_id` gates against `list_seq`,
+    // not `view_seq`.
+    let dropped = |seq, event_type: &str, session: Option<&str>| rexrs::Event {
+        seq,
+        name: "event_dropped".into(),
+        session_id: None,
+        payload: match session {
+            Some(id) => json!({"event_type": event_type, "session_id": id, "size": 100000}),
+            None => json!({"event_type": event_type, "size": 100000}),
+        },
+    };
+    assert!(!state.includes(&dropped(15, "session_created", Some(SESSION))));
+    assert!(state.includes(&dropped(16, "session_created", Some(SESSION))));
+    assert!(!state.includes(&dropped(15, "session_moved", Some(SESSION))));
+    assert!(state.includes(&dropped(16, "session_moved", Some(SESSION))));
+    assert!(!state.includes(&dropped(15, "session_destroyed", Some(SESSION))));
+    assert!(state.includes(&dropped(16, "session_destroyed", Some(SESSION))));
+    assert!(!state.includes(&dropped(15, "session_label_changed", Some(SESSION))));
+    assert!(state.includes(&dropped(16, "session_label_changed", Some(SESSION))));
+    // Only `session_view_changed` drops are superseded by a newer `session.view`;
+    // `block_event` and `program_status_removed` drops carry metadata not in `session.view`.
+    assert!(!state.includes(&dropped(20, "session_view_changed", Some(SESSION))));
+    assert!(state.includes(&dropped(21, "session_view_changed", Some(SESSION))));
+    assert!(!state.includes(&dropped(10, "block_event", Some(SESSION))));
+    assert!(state.includes(&dropped(20, "block_event", Some(SESSION))));
+    assert!(state.includes(&dropped(20, "program_status_removed", Some(SESSION))));
+    assert!(state.includes(&dropped(21, "block_event", Some(SESSION))));
 }
 
 #[tokio::test]
@@ -507,7 +947,10 @@ fn unknown_states_kinds_and_events_stay_quiet() {
             "b".into(),
             BlockEvent::Process {
                 name: None,
-                pids: Vec::new()
+                executable: None,
+                script: None,
+                pids: Vec::new(),
+                place: Default::default()
             }
         ))
     );
@@ -569,7 +1012,10 @@ fn progress_reports_set_and_clear_a_blocks_progress() {
     // the shell comes back, the report goes with it; the same program keeps it.
     let process = |name: Option<&str>| activity::BlockEvent::Process {
         name: name.map(str::to_owned),
+        executable: name.map(str::to_owned),
+        script: None,
         pids: name.map(|_| vec![7]).unwrap_or_default(),
+        place: Default::default(),
     };
     model.apply_block_event("s", "b".into(), process(Some("cargo")));
     model.apply_block_event(
@@ -606,7 +1052,10 @@ fn progress_goes_when_another_process_of_the_same_name_takes_the_foreground() {
     let mut model = HostModel::default();
     let python = |pids: Vec<u64>| activity::BlockEvent::Process {
         name: Some("python".into()),
+        executable: Some("python".into()),
+        script: None,
         pids,
+        place: Default::default(),
     };
     let progress = activity::BlockEvent::Progress(Some(Set(Some(42))));
     model.apply_block_event("s", "b".into(), python(vec![11, 1]));
@@ -630,7 +1079,10 @@ fn progress_goes_with_the_process_not_just_its_name() {
     let mut model = HostModel::default();
     let python = |pids: &[u64]| BlockEvent::Process {
         name: Some("python".into()),
+        executable: Some("python".into()),
+        script: None,
         pids: pids.to_vec(),
+        place: Default::default(),
     };
     let report = BlockEvent::Progress(Some(Set(Some(42))));
     model.apply_block_event("s", "b".into(), python(&[11, 1]));
@@ -674,6 +1126,48 @@ fn program_names_prefer_the_script_and_drop_login_dashes() {
     assert_eq!(name(Value::Null), None);
 }
 
+#[test]
+fn a_scripts_executable_is_its_interpreter() {
+    let executable = |v: Value| activity::executable_name(&v);
+    assert_eq!(
+        executable(json!({"name":"node","script":"/home/u/.bun/bin/sq","argv0":"node"})).as_deref(),
+        Some("node")
+    );
+    assert_eq!(
+        executable(json!({"argv0":"/usr/bin/python3.12","script":"/u/tool"})).as_deref(),
+        Some("python3.12")
+    );
+    assert_eq!(
+        executable(json!({"name":"zsh","argv0":"-zsh"})).as_deref(),
+        Some("zsh")
+    );
+    assert_eq!(executable(Value::Null), None);
+
+    let mut model = HostModel::default();
+    let event = activity::parse_process(&json!({
+        "foreground": {"pid": 9, "name": "node", "argv0": "node", "script": "/u/bin/sq"}
+    }));
+    model.apply_block_event("s", "b".into(), event);
+    assert_eq!(model.programs["b"], "sq");
+    assert_eq!(model.executables["b"], "node");
+    assert_eq!(model.scripts["b"], "/u/bin/sq");
+    model.apply_block_event(
+        "s",
+        "b".into(),
+        activity::parse_process(&json!({"foreground": {}})),
+    );
+    assert!(
+        !model.executables.contains_key("b") && !model.scripts.contains_key("b"),
+        "the shell has no foreground"
+    );
+    let script = |v: Value| activity::script_path(&v);
+    assert_eq!(
+        script(json!({"script":"C:\\npm\\copilot\\npm-loader.js"})).as_deref(),
+        Some("C:/npm/copilot/npm-loader.js")
+    );
+    assert_eq!(script(json!({"script":"", "name":"zsh"})), None);
+}
+
 const OTHER: &str = "session:00000000-0000-0000-0000-000000000002";
 
 async fn reply(ws: &mut WebSocketStream<TcpStream>, request: &Value, seq: u64, payload: Value) {
@@ -703,7 +1197,7 @@ async fn activity_follows_every_session_and_queries_the_selected_one() {
             "layers":[{"kind":"tiled","layout":{"block_id":"block:a"},
                 "blocks":[{"block_id":"block:a","creator_name":activity::TERMINAL}]}]}]);
         reply(&mut ws, &request, 1, boot).await;
-        // Hidden hosts stream nothing, so both questions are asked.
+        // Metadata is read once per selected-session block, even on a hidden host.
         let status = recv(&mut ws).await;
         assert_eq!(status["method"], "com.superlogical.terminal.program_status");
         assert_eq!(status["payload"]["block_id"], "block:a");
@@ -729,9 +1223,12 @@ async fn activity_follows_every_session_and_queries_the_selected_one() {
             &mut ws,
             &process,
             4,
-            json!({"foreground":{"name":"node","argv0":"codex"}}),
+            json!({"home":"/home/u", "foreground":{"name":"node","argv0":"codex","cwd":"/home/u/rex"}}),
         )
         .await;
+        // The background sweep attempts the unplaced layout before later events.
+        let view = prefetched(&mut ws, OTHER).await;
+        send(&mut ws, json!({"type":"response","id":view["id"],"error":{"code":"conflict","message":"no","status":409}})).await;
         // attach_all replaces the scope, so after session_created it must still ask for all.
         send(&mut ws, json!({"type":"event","seq":5,"payload":{"type":"session_created","payload":{"session_id":OTHER}}})).await;
         let list = recv(&mut ws).await;
@@ -753,10 +1250,6 @@ async fn activity_follows_every_session_and_queries_the_selected_one() {
                 "payload":{"id":"","record":{"state":"working"}}}}}}})
         };
         send(&mut ws, report(7)).await;
-        let view = recv(&mut ws).await;
-        assert_eq!(view["method"], "session.view");
-        assert_eq!(view["payload"]["session_id"], OTHER);
-        send(&mut ws, json!({"type":"response","id":view["id"],"error":{"code":"conflict","message":"no","status":409}})).await;
         send(&mut ws, report(8)).await;
         // No second session.view: the next message is the client closing.
         assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
@@ -782,6 +1275,10 @@ async fn activity_follows_every_session_and_queries_the_selected_one() {
         assert_eq!(m.title("block:a"), Some("Codex · fix tests"));
         assert_eq!(a.app.as_deref(), Some("codex"));
         assert_eq!(m.programs["block:a"], "codex");
+        assert_eq!(
+            m.generated_title("block:a").as_deref(),
+            Some("codex - ~/rex")
+        );
         assert_eq!(m.sessions.len(), 2);
     }
     // Let the second report land before closing.
@@ -839,7 +1336,7 @@ async fn destroying_a_session_forgets_it_without_an_error() {
 }
 
 #[tokio::test]
-async fn refreshing_sessions_reads_the_list_and_the_selected_layout_and_nothing_else() {
+async fn refreshing_sessions_reads_the_list_and_selected_layout_then_sweeps_new_sessions() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
@@ -867,6 +1364,8 @@ async fn refreshing_sessions_reads_the_list_and_the_selected_layout_and_nothing_
             json!({"session_id":SESSION,"label":"renamed","revision":2}),
         )
         .await;
+        let background = prefetched(&mut ws, OTHER).await;
+        reply(&mut ws, &background, 4, view_of(OTHER)).await;
         // Neither an attach nor a create follows: the next thing is the client leaving.
         assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
     });
@@ -874,7 +1373,9 @@ async fn refreshing_sessions_reads_the_list_and_the_selected_layout_and_nothing_
     connected(&host).await;
     host.commands.send(HostCommand::RefreshSessions).unwrap();
     until(&host, |m| {
-        m.sessions.len() == 2 && m.views.get(SESSION).is_some_and(|v| v.revision == 2)
+        m.sessions.len() == 2
+            && m.views.get(SESSION).is_some_and(|v| v.revision == 2)
+            && m.views.contains_key(OTHER)
     })
     .await;
     {
@@ -1008,14 +1509,14 @@ fn font_preferences_use_saved_values_unless_explicitly_overridden() {
         ..Default::default()
     };
     let before = serde_json::to_value(&settings).unwrap();
-    let defaults = Options::parse_from(["rex-linux"]);
+    let defaults = Options::parse_from(["rex-rune"]);
     assert_eq!(
         defaults.fonts(&settings),
         ("IBM Plex Mono", settings.font_fallbacks.as_slice())
     );
     assert_eq!(defaults.font_size, None);
     let explicit = Options::parse_from([
-        "rex-linux",
+        "rex-rune",
         "--font",
         "TX02 Nerd Font Mono",
         "--font-size",
@@ -1038,18 +1539,18 @@ fn font_preferences_use_saved_values_unless_explicitly_overridden() {
         before,
         "CLI family choices do not overwrite preferences"
     );
-    let primary_only = Options::parse_from(["rex-linux", "--font", "Inter"]);
+    let primary_only = Options::parse_from(["rex-rune", "--font", "Inter"]);
     assert_eq!(
         primary_only.fonts(&settings),
         ("Inter", settings.font_fallbacks.as_slice())
     );
-    let fallback_only = Options::parse_from(["rex-linux", "--font-fallback", "Noto Sans CJK JP"]);
+    let fallback_only = Options::parse_from(["rex-rune", "--font-fallback", "Noto Sans CJK JP"]);
     assert_eq!(fallback_only.fonts(&settings).0, "IBM Plex Mono");
     for args in [
-        ["rex-linux", "--font", " "],
-        ["rex-linux", "--font-fallback", "a,b"],
-        ["rex-linux", "--font-size", "NaN"],
-        ["rex-linux", "--font-size", "inf"],
+        ["rex-rune", "--font", " "],
+        ["rex-rune", "--font-fallback", "a,b"],
+        ["rex-rune", "--font-size", "NaN"],
+        ["rex-rune", "--font-size", "inf"],
     ] {
         assert!(Options::try_parse_from(args).is_err());
     }
@@ -1157,7 +1658,7 @@ async fn a_slow_prefetch_neither_delays_control_requests_nor_overlaps_another() 
 }
 
 #[tokio::test]
-async fn leaving_eligibility_cancels_queued_and_in_flight_fetches() {
+async fn leaving_sidebar_eligibility_keeps_the_activity_sweep() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let (sent, mut started) = tokio::sync::mpsc::unbounded_channel();
@@ -1168,11 +1669,12 @@ async fn leaving_eligibility_cancels_queued_and_in_flight_fetches() {
         reply(&mut ws, &boot, 1, boot_with(&[OTHER, THIRD])).await;
         let late = prefetched(&mut ws, OTHER).await;
         sent.send(()).unwrap();
-        // The request is handled after the empty set, so this response is stale.
+        // Collapsing the sidebar must not discard the sweep\'s read.
         answer_request(&mut ws).await;
         reply(&mut ws, &late, 4, view_of(OTHER)).await;
+        let view = prefetched(&mut ws, THIRD).await;
+        reply(&mut ws, &view, 5, view_of(THIRD)).await;
         sent.send(()).unwrap();
-        // No fetch for THIRD: the next message is the client closing.
         assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
     });
     let host = HostConnection::spawn(endpoint, None, None, None, false, None);
@@ -1182,8 +1684,8 @@ async fn leaving_eligibility_cancels_queued_and_in_flight_fetches() {
     prefetch(&host, &[]);
     focus_window(&host);
     started.recv().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!host.model.lock().unwrap().views.contains_key(OTHER));
+    until(&host, |m| m.views.contains_key(THIRD)).await;
+    assert!(host.model.lock().unwrap().views.contains_key(OTHER));
     drop(host);
     server.await.unwrap();
 }
@@ -1755,21 +2257,40 @@ async fn searching_needs_no_server_while_the_host_reconnects() {
             .unwrap();
     };
     let notice = || host.model.lock().unwrap().notice.clone();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // A refused TCP connection takes longer on Windows. Observe the retry state rather
+    // than assuming the first connection attempt has finished after 200 ms.
+    until(&host, |m| m.status.starts_with("Disconnected")).await;
     send(Command::Search("needle".into()));
     send(Command::SearchStep(true));
+    send(Command::PromptStep(true));
+    send(Command::PromptStep(false));
     send(Command::Search(String::new()));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // A reply to the next command proves the preceding searches were consumed.
+    let (reply, ticket) = tokio::sync::oneshot::channel();
+    host.commands
+        .send(HostCommand::Ticket {
+            session: "s".into(),
+            block: "b".into(),
+            reply,
+        })
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(8), ticket)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
     assert_eq!(notice(), None, "a search is this client's own");
 
     // Input still isn't taken for later.
     send(Command::Reconnect);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(
-        notice().is_some_and(|n| n.contains("not sent while disconnected")),
-        "{:?}",
-        notice()
-    );
+    until(&host, |m| {
+        m.notice
+            .as_deref()
+            .is_some_and(|n| n.contains("not sent while disconnected"))
+    })
+    .await;
     drop(host);
 }
 
@@ -1787,15 +2308,33 @@ async fn a_worker_gets_its_search_whatever_the_control_connection_is_doing() {
     )]);
     assert!(forward_search(
         &workers,
+        "s",
         "b",
         &Command::Search("needle".into())
     ));
-    assert!(forward_search(&workers, "b", &Command::SearchStep(false)));
+    assert!(forward_search(
+        &workers,
+        "s",
+        "b",
+        &Command::SearchStep(false)
+    ));
+    assert!(forward_search(
+        &workers,
+        "s",
+        "b",
+        &Command::PromptStep(true)
+    ));
+    assert!(forward_search(
+        &workers,
+        "s",
+        "b",
+        &Command::PromptStep(false)
+    ));
     assert!(
-        forward_search(&workers, "gone", &Command::SearchStep(false)),
+        forward_search(&workers, "s", "gone", &Command::SearchStep(false)),
         "a closed pane's search goes nowhere, and needs no notice"
     );
-    assert!(!forward_search(&workers, "b", &Command::Reconnect));
+    assert!(!forward_search(&workers, "s", "b", &Command::Reconnect));
     assert!(matches!(
         received.try_recv(),
         Ok(DataCommand::Search(needle)) if needle == "needle"
@@ -1804,235 +2343,3048 @@ async fn a_worker_gets_its_search_whatever_the_control_connection_is_doing() {
         received.try_recv(),
         Ok(DataCommand::SearchStep(false))
     ));
+    assert!(matches!(
+        received.try_recv(),
+        Ok(DataCommand::PromptStep(true))
+    ));
+    assert!(matches!(
+        received.try_recv(),
+        Ok(DataCommand::PromptStep(false))
+    ));
     assert!(received.try_recv().is_err());
 }
 
-/// A data server for one pane's worker: the first connection is a HELLO answered with a
-/// WELCOME and then silence (a stream the server has stopped feeding); each later one is
-/// reported as the first byte of its opening message (1 HELLO, 2 RESUME).
-async fn silent_data_server(listener: TcpListener, opened: flume::Sender<u8>) {
-    data_server(listener, opened, false).await
+#[test]
+fn the_old_name_answers_version_as_the_old_updater_checks_it() {
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(
+        Options::version_line(false),
+        format!("rex-rune {version}\n")
+    );
+    // The 0.7.x updater runs `bin/rex-linux --version` and installs only on this exact line.
+    assert_eq!(
+        Options::version_line(true),
+        format!("rex-linux {version}\n")
+    );
+    let options = Options::from_arguments(["rex-linux", "--session", "work"].map(Into::into), true);
+    assert_eq!(options.session.as_deref(), Some("work"));
 }
 
-/// `silent_data_server` whose connections are alive: they send nothing, and answer pings, as
-/// the Rex server does for a quiet terminal.
-async fn quiet_data_server(listener: TcpListener, opened: flume::Sender<u8>) {
-    data_server(listener, opened, true).await
-}
+#[tokio::test]
+async fn copy_mode_worker_round_trip_yank_generation_guard_and_auto_exit() {
+    use crate::terminal::copy_mode::{CopyModeInput, CopyModeOp, CopyMotion, CopyUnit, CopyView};
 
-async fn data_server(listener: TcpListener, opened: flume::Sender<u8>, answers: bool) {
-    let mut held = Vec::new();
-    loop {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (push_tx, push_rx) = flume::unbounded::<Vec<u8>>();
+
+    let mut source = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
+        cols: 20,
+        rows: 4,
+        max_scrollback: 1 << 16,
+    })
+    .unwrap();
+    source.vt_write(b"alpha beta\r\ngamma delta\r\n");
+    let snapshot = ghostty_vt::snapshot::encode(&source).unwrap().to_vec();
+    drop(source);
+
+    // Fake data server: handshake, send Ghostty snapshot, then forward pushed PTY bytes.
+    let server = tokio::spawn(async move {
         let mut ws = accept(&listener, wire::PROTOCOL).await;
-        let message = ws.next().await.unwrap().unwrap().into_data();
-        let _ = opened.send(message[0]);
-        let mut welcome = vec![0; 32];
+        let hello = ws.next().await.unwrap().unwrap().into_data();
+        assert_eq!((hello.len(), hello[0]), (17, 1));
+        let mut welcome = vec![0u8; 32];
         welcome[0] = 0x81;
-        welcome[1..17].copy_from_slice(&[7; 16]);
         welcome[24] = 1;
         ws.send(Message::Binary(welcome.into())).await.unwrap();
-        if answers {
-            // tungstenite answers a ping while the stream is read.
-            tokio::spawn(async move { while let Some(Ok(_)) = ws.next().await {} });
-        } else {
-            held.push(ws);
+        ws.send(Message::Binary(snapshot.into())).await.unwrap();
+
+        while let Ok(bytes) = push_rx.recv_async().await {
+            ws.send(Message::Binary(bytes.into())).await.unwrap();
+        }
+    });
+
+    let (host_tx, host_rx) = flume::unbounded::<HostCommand>();
+    let ticket_task = tokio::spawn(async move {
+        if let Ok(HostCommand::Ticket { reply, .. }) = host_rx.recv_async().await {
+            let _ = reply.send(Ok(TerminalTicket {
+                token: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+                bundled: false,
+            }));
+        }
+    });
+
+    let model = Arc::new(Mutex::new(Model::default()));
+    let (wake_tx, wake_rx) = flume::bounded(1);
+    let (host_wake_tx, _host_wake_rx) = flume::bounded(1);
+    let (cmd_tx, cmd_rx) = flume::unbounded::<DataCommand>();
+
+    let pane = PaneShared {
+        model: model.clone(),
+        wake: wake_tx,
+        host_wake: title_wake::HostWake::new(host_wake_tx),
+    };
+
+    async fn wait_for(
+        model: &Arc<Mutex<Model>>,
+        wake_rx: &flume::Receiver<()>,
+        pred: impl Fn(&Model) -> bool,
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if pred(&model.lock().unwrap()) {
+                    return;
+                }
+                wake_rx.recv_async().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let worker = tokio::task::spawn_local(run_data(
+                endpoint,
+                SESSION.into(),
+                "block:copy".into(),
+                host_tx,
+                cmd_rx,
+                pane,
+                StreamWatch::DEFAULT,
+            ));
+
+            wait_for(&model, &wake_rx, |m| m.connected && m.frame.is_some()).await;
+            let generation = model.lock().unwrap().restore_generation;
+            assert!(generation >= 1);
+
+            // 1. Stale generation is ignored without stamping selection_revision or entering copy mode.
+            let rev_before = model.lock().unwrap().revision;
+            cmd_tx
+                .send(DataCommand::CopyMode(CopyModeInput {
+                    generation: generation + 99,
+                    epoch: 1,
+                    revision: 42,
+                    visible_rows: None,
+                    op: CopyModeOp::Begin,
+                }))
+                .unwrap();
+            // Deterministic fence: a benign CursorStyle update proves the stale CopyMode
+            // command ahead of it in the FIFO channel was already processed and ignored.
+            cmd_tx
+                .send(DataCommand::CursorStyle(crate::terminal::CursorShape::Bar))
+                .unwrap();
+            wait_for(&model, &wake_rx, |m| m.revision > rev_before).await;
+            {
+                let m = model.lock().unwrap();
+                let frame = m.frame.as_ref().unwrap();
+                assert_eq!(
+                    frame.copy, None,
+                    "stale generation must not enter copy mode"
+                );
+                assert_eq!(
+                    frame.selection_revision, 0,
+                    "stale generation must not stamp selection_revision"
+                );
+            }
+
+            // 2. Valid Begin + Top + Select(Char) + WordEnd -> check frame.copy & selection_revision.
+            cmd_tx
+                .send(DataCommand::CopyMode(CopyModeInput {
+                    generation,
+                    epoch: 1,
+                    revision: 1,
+                    visible_rows: None,
+                    op: CopyModeOp::Begin,
+                }))
+                .unwrap();
+            cmd_tx
+                .send(DataCommand::CopyMode(CopyModeInput {
+                    generation,
+                    epoch: 1,
+                    revision: 2,
+                    visible_rows: None,
+                    op: CopyModeOp::Move {
+                        motion: CopyMotion::Top,
+                        count: 1,
+                    },
+                }))
+                .unwrap();
+            cmd_tx
+                .send(DataCommand::CopyMode(CopyModeInput {
+                    generation,
+                    epoch: 1,
+                    revision: 3,
+                    visible_rows: None,
+                    op: CopyModeOp::Select(CopyUnit::Char),
+                }))
+                .unwrap();
+            cmd_tx
+                .send(DataCommand::CopyMode(CopyModeInput {
+                    generation,
+                    epoch: 1,
+                    revision: 4,
+                    visible_rows: None,
+                    op: CopyModeOp::Move {
+                        motion: CopyMotion::WordEnd,
+                        count: 1,
+                    },
+                }))
+                .unwrap();
+
+            wait_for(&model, &wake_rx, |m| {
+                m.frame.as_ref().is_some_and(|f| f.selection_revision == 4)
+            })
+            .await;
+            {
+                let m = model.lock().unwrap();
+                let frame = m.frame.as_ref().unwrap();
+                assert_eq!(
+                    frame.copy,
+                    Some(CopyView {
+                        epoch: 1,
+                        cursor: (4, 0),
+                        wide: false,
+                        unit: Some(CopyUnit::Char),
+                        display_start: 0,
+                    })
+                );
+                assert_eq!(frame.selection_text.as_deref(), Some("alpha"));
+            }
+
+            // 3. Back-to-back Yank (rev 5) + End (rev 6) delivers CopyYank without racing!
+            cmd_tx
+                .send(DataCommand::CopyMode(CopyModeInput {
+                    generation,
+                    epoch: 1,
+                    revision: 5,
+                    visible_rows: None,
+                    op: CopyModeOp::Yank,
+                }))
+                .unwrap();
+            cmd_tx
+                .send(DataCommand::CopyMode(CopyModeInput {
+                    generation,
+                    epoch: 1,
+                    revision: 6,
+                    visible_rows: None,
+                    op: CopyModeOp::End,
+                }))
+                .unwrap();
+            wait_for(&model, &wake_rx, |m| {
+                m.frame.as_ref().is_some_and(|f| f.selection_revision == 6)
+            })
+            .await;
+            {
+                let mut m = model.lock().unwrap();
+                assert_eq!(m.frame.as_ref().unwrap().copy, None);
+                let yank = m.copy_yank.take().expect("yank preserved across End");
+                assert_eq!(
+                    (yank.epoch, yank.revision, yank.text.as_str()),
+                    (1, 5, "alpha")
+                );
+                assert_eq!(m.copy_ended_epoch, 0, "explicit End does not bump auto-end");
+            }
+
+            // 4. Re-enter copy mode (epoch 2), then stream alternate-screen switch over live PTY
+            //    to verify automatic exit and monotonic copy_ended_epoch reporting.
+            cmd_tx
+                .send(DataCommand::CopyMode(CopyModeInput {
+                    generation,
+                    epoch: 2,
+                    revision: 7,
+                    visible_rows: None,
+                    op: CopyModeOp::Begin,
+                }))
+                .unwrap();
+            wait_for(&model, &wake_rx, |m| {
+                m.frame.as_ref().is_some_and(|f| f.selection_revision == 7)
+            })
+            .await;
+            assert!(model.lock().unwrap().frame.as_ref().unwrap().copy.is_some());
+
+            push_tx.send(b"\x1b[?1049h".to_vec()).unwrap();
+            wait_for(&model, &wake_rx, |m| m.copy_ended_epoch == 2).await;
+            {
+                let m = model.lock().unwrap();
+                assert_eq!(m.frame.as_ref().unwrap().copy, None);
+                assert_eq!(m.copy_ended_epoch, 2);
+            }
+
+            // 5. Disconnected forwarding covers Command::CopyMode too.
+            let (fw_tx, fw_rx) = flume::unbounded();
+            let workers = HashMap::from([(
+                "b".to_owned(),
+                PaneWorker {
+                    session: "s".into(),
+                    commands: fw_tx,
+                    task: tokio::task::spawn_local(async {}),
+                    size: None,
+                },
+            )]);
+            let sample = CopyModeInput {
+                generation,
+                epoch: 3,
+                revision: 8,
+                visible_rows: None,
+                op: CopyModeOp::Begin,
+            };
+            assert!(forward_search(
+                &workers,
+                "s",
+                "b",
+                &Command::CopyMode(sample)
+            ));
+            assert!(matches!(
+                fw_rx.try_recv(),
+                Ok(DataCommand::CopyMode(got)) if got == sample
+            ));
+
+            drop(push_tx);
+            cmd_tx.send(DataCommand::Stop).unwrap();
+            worker.await.unwrap();
+        })
+        .await;
+
+    ticket_task.await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn copy_mode_and_pointer_selection_coordinate_without_clobber_or_orphans() {
+    use crate::terminal::{
+        copy_mode::{CopyModeInput, CopyModeOp, CopyMotion, CopyUnit},
+        selection::{Geometry, Input as SelInput, Phase},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+
+    let mut source = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
+        cols: 20,
+        rows: 4,
+        max_scrollback: 1 << 16,
+    })
+    .unwrap();
+    for i in 0..20 {
+        source.vt_write(format!("line-{i:02} alpha beta\r\n").as_bytes());
+    }
+    let snapshot = ghostty_vt::snapshot::encode(&source).unwrap().to_vec();
+    drop(source);
+
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, wire::PROTOCOL).await;
+        let _hello = ws.next().await.unwrap().unwrap().into_data();
+        let mut welcome = vec![0u8; 32];
+        welcome[0] = 0x81;
+        welcome[24] = 1;
+        ws.send(Message::Binary(welcome.into())).await.unwrap();
+        ws.send(Message::Binary(snapshot.into())).await.unwrap();
+        while ws.next().await.is_some() {}
+    });
+
+    let (host_tx, host_rx) = flume::unbounded::<HostCommand>();
+    let ticket_task = tokio::spawn(async move {
+        if let Ok(HostCommand::Ticket { reply, .. }) = host_rx.recv_async().await {
+            let _ = reply.send(Ok(TerminalTicket {
+                token: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+                bundled: false,
+            }));
+        }
+    });
+
+    let model = Arc::new(Mutex::new(Model::default()));
+    let (wake_tx, wake_rx) = flume::bounded(1);
+    let (host_wake_tx, _host_wake_rx) = flume::bounded(1);
+    let (cmd_tx, cmd_rx) = flume::unbounded::<DataCommand>();
+    let pane = PaneShared {
+        model: model.clone(),
+        wake: wake_tx,
+        host_wake: title_wake::HostWake::new(host_wake_tx),
+    };
+
+    async fn wait_for(
+        model: &Arc<Mutex<Model>>,
+        wake_rx: &flume::Receiver<()>,
+        pred: impl Fn(&Model) -> bool,
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if pred(&model.lock().unwrap()) {
+                    return;
+                }
+                wake_rx.recv_async().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    let geom = Geometry {
+        columns: 20,
+        cell_width: 10,
+        padding_left: 0,
+        screen_height: 80,
+    };
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let worker = tokio::task::spawn_local(run_data(
+                endpoint,
+                SESSION.into(),
+                "block:coord".into(),
+                host_tx,
+                cmd_rx,
+                pane,
+                StreamWatch::DEFAULT,
+            ));
+
+            wait_for(&model, &wake_rx, |m| m.connected && m.frame.is_some()).await;
+            let generation = model.lock().unwrap().restore_generation;
+
+            // (a) Active edge pointer drag (which would autoscroll) -> CopyMode::Begin stops the drag.
+            cmd_tx
+                .send(DataCommand::Selection(SelInput {
+                    generation,
+                    revision: 1,
+                    phase: Phase::Down(1),
+                    at: (0, 2),
+                    position: (0., 40.),
+                    geometry: geom,
+                }))
+                .unwrap();
+            cmd_tx
+                .send(DataCommand::Selection(SelInput {
+                    generation,
+                    revision: 2,
+                    phase: Phase::Move,
+                    at: (0, 0),
+                    position: (0., -20.),
+                    geometry: geom,
+                }))
+                .unwrap();
+            cmd_tx
+                .send(DataCommand::CopyMode(CopyModeInput {
+                    generation,
+                    epoch: 1,
+                    revision: 3,
+                    visible_rows: None,
+                    op: CopyModeOp::Begin,
+                }))
+                .unwrap();
+            wait_for(&model, &wake_rx, |m| {
+                m.frame.as_ref().is_some_and(|f| f.selection_revision == 3)
+            })
+            .await;
+            let cursor_after_begin = model.lock().unwrap().frame.as_ref().unwrap().copy.unwrap();
+            assert_eq!(
+                model.lock().unwrap().frame.as_ref().unwrap().selection_text,
+                None,
+                "Begin clears prior pointer selection and stops drag"
+            );
+
+            // (b) Select(Char) in copy mode -> stray Selection(Phase::Up) and idle Phase::Move
+            //     must NOT drop copy mode's ownership or leave an orphaned Ghostty highlight on End.
+            cmd_tx
+                .send(DataCommand::CopyMode(CopyModeInput {
+                    generation,
+                    epoch: 1,
+                    revision: 4,
+                    visible_rows: None,
+                    op: CopyModeOp::Move {
+                        motion: CopyMotion::Top,
+                        count: 1,
+                    },
+                }))
+                .unwrap();
+            cmd_tx
+                .send(DataCommand::CopyMode(CopyModeInput {
+                    generation,
+                    epoch: 1,
+                    revision: 5,
+                    visible_rows: None,
+                    op: CopyModeOp::Select(CopyUnit::Char),
+                }))
+                .unwrap();
+            cmd_tx
+                .send(DataCommand::CopyMode(CopyModeInput {
+                    generation,
+                    epoch: 1,
+                    revision: 6,
+                    visible_rows: None,
+                    op: CopyModeOp::Move {
+                        motion: CopyMotion::WordEnd,
+                        count: 1,
+                    },
+                }))
+                .unwrap();
+            // Stray Phase::Up + idle Phase::Move while no drag is active:
+            cmd_tx
+                .send(DataCommand::Selection(SelInput {
+                    generation,
+                    revision: 7,
+                    phase: Phase::Up,
+                    at: (0, 0),
+                    position: (0., 0.),
+                    geometry: geom,
+                }))
+                .unwrap();
+            cmd_tx
+                .send(DataCommand::Selection(SelInput {
+                    generation,
+                    revision: 8,
+                    phase: Phase::Move,
+                    at: (2, 0),
+                    position: (20., 0.),
+                    geometry: geom,
+                }))
+                .unwrap();
+            wait_for(&model, &wake_rx, |m| {
+                m.frame.as_ref().is_some_and(|f| f.selection_revision == 8)
+            })
+            .await;
+            {
+                let m = model.lock().unwrap();
+                let frame = m.frame.as_ref().unwrap();
+                assert_eq!(frame.copy.unwrap().unit, Some(CopyUnit::Char));
+                assert_eq!(frame.selection_text.as_deref(), Some("line"));
+                assert_eq!(cursor_after_begin.epoch, 1);
+            }
+
+            // Now End copy mode: Ghostty's selection MUST be cleared (no orphan highlight).
+            cmd_tx
+                .send(DataCommand::CopyMode(CopyModeInput {
+                    generation,
+                    epoch: 1,
+                    revision: 9,
+                    visible_rows: None,
+                    op: CopyModeOp::End,
+                }))
+                .unwrap();
+            wait_for(&model, &wake_rx, |m| {
+                m.frame.as_ref().is_some_and(|f| f.selection_revision == 9)
+            })
+            .await;
+            {
+                let m = model.lock().unwrap();
+                let frame = m.frame.as_ref().unwrap();
+                assert_eq!(frame.copy, None);
+                assert_eq!(
+                    frame.selection_text, None,
+                    "End clears copy-mode selection cleanly after stray pointer Up/Move"
+                );
+            }
+
+            cmd_tx.send(DataCommand::Stop).unwrap();
+            worker.await.unwrap();
+        })
+        .await;
+
+    ticket_task.await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn copy_mode_search_to_match_and_steps_settle_when_queued_without_pre_tick() {
+    use crate::terminal::copy_mode::{CopyModeInput, CopyModeOp, CopyMotion};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+
+    let mut source = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
+        cols: 30,
+        rows: 6,
+        max_scrollback: 1 << 16,
+    })
+    .unwrap();
+    source.vt_write(b"needle-01 top\r\nfiller\r\nneedle-02 mid\r\nfiller\r\nneedle-03 bot");
+    let snapshot = ghostty_vt::snapshot::encode(&source).unwrap().to_vec();
+    drop(source);
+
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, wire::PROTOCOL).await;
+        let _hello = ws.next().await.unwrap().unwrap().into_data();
+        let mut welcome = vec![0u8; 32];
+        welcome[0] = 0x81;
+        welcome[24] = 1;
+        ws.send(Message::Binary(welcome.into())).await.unwrap();
+        ws.send(Message::Binary(snapshot.into())).await.unwrap();
+        while ws.next().await.is_some() {}
+    });
+
+    let (host_tx, host_rx) = flume::unbounded::<HostCommand>();
+    let ticket_task = tokio::spawn(async move {
+        if let Ok(HostCommand::Ticket { reply, .. }) = host_rx.recv_async().await {
+            let _ = reply.send(Ok(TerminalTicket {
+                token: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+                bundled: false,
+            }));
+        }
+    });
+
+    let model = Arc::new(Mutex::new(Model::default()));
+    let (wake_tx, wake_rx) = flume::bounded(1);
+    let (host_wake_tx, _host_wake_rx) = flume::bounded(1);
+    let (cmd_tx, cmd_rx) = flume::unbounded::<DataCommand>();
+    let pane = PaneShared {
+        model: model.clone(),
+        wake: wake_tx,
+        host_wake: title_wake::HostWake::new(host_wake_tx),
+    };
+
+    async fn wait_for(
+        model: &Arc<Mutex<Model>>,
+        wake_rx: &flume::Receiver<()>,
+        pred: impl Fn(&Model) -> bool,
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if pred(&model.lock().unwrap()) {
+                    return;
+                }
+                wake_rx.recv_async().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let worker = tokio::task::spawn_local(run_data(
+                endpoint,
+                SESSION.into(),
+                "block:search-race".into(),
+                host_tx,
+                cmd_rx,
+                pane,
+                StreamWatch::DEFAULT,
+            ));
+
+            wait_for(&model, &wake_rx, |m| m.connected && m.frame.is_some()).await;
+            let generation = model.lock().unwrap().restore_generation;
+
+            // Enter copy mode and move cursor away from the bottom match to row 0.
+            cmd_tx
+                .send(DataCommand::CopyMode(CopyModeInput {
+                    generation,
+                    epoch: 1,
+                    revision: 1,
+                    visible_rows: None,
+                    op: CopyModeOp::Begin,
+                }))
+                .unwrap();
+            cmd_tx
+                .send(DataCommand::CopyMode(CopyModeInput {
+                    generation,
+                    epoch: 1,
+                    revision: 2,
+                    visible_rows: None,
+                    op: CopyModeOp::Move {
+                        motion: CopyMotion::Top,
+                        count: 1,
+                    },
+                }))
+                .unwrap();
+            wait_for(&model, &wake_rx, |m| {
+                m.frame.as_ref().is_some_and(|f| f.selection_revision == 2)
+            })
+            .await;
+
+            // Case 1: Queue DataCommand::Search + CopyModeOp::ToMatch in the same burst
+            // with zero pre-tick (mirrors `/` + fast typing + Enter within 16ms).
+            cmd_tx
+                .send(DataCommand::Search("needle-03".into()))
+                .unwrap();
+            cmd_tx
+                .send(DataCommand::CopyMode(CopyModeInput {
+                    generation,
+                    epoch: 1,
+                    revision: 3,
+                    visible_rows: None,
+                    op: CopyModeOp::ToMatch,
+                }))
+                .unwrap();
+            wait_for(&model, &wake_rx, |m| {
+                m.frame.as_ref().is_some_and(|f| {
+                    f.selection_revision == 3
+                        && f.search
+                            .as_ref()
+                            .is_some_and(|s| s.total == 1 && s.selected.is_some())
+                })
+            })
+            .await;
+            {
+                let m = model.lock().unwrap();
+                let frame = m.frame.as_ref().unwrap();
+                let sel = frame.search.as_ref().unwrap().selected.unwrap();
+                assert_eq!(
+                    frame.copy.unwrap().cursor,
+                    sel.start,
+                    "ToMatch queued immediately after Search must jump once search settles"
+                );
+            }
+
+            // Case 2: Queue DataCommand::Search + ToMatch + SearchStep(true) in one burst
+            // (mirrors `2n` re-opening `find.last` without an open find bar).
+            cmd_tx.send(DataCommand::Search("needle".into())).unwrap();
+            cmd_tx
+                .send(DataCommand::CopyMode(CopyModeInput {
+                    generation,
+                    epoch: 1,
+                    revision: 4,
+                    visible_rows: None,
+                    op: CopyModeOp::ToMatch,
+                }))
+                .unwrap();
+            cmd_tx.send(DataCommand::SearchStep(true)).unwrap();
+            wait_for(&model, &wake_rx, |m| {
+                m.frame.as_ref().is_some_and(|f| {
+                    f.selection_revision == 4
+                        && f.search
+                            .as_ref()
+                            .is_some_and(|s| s.total == 3 && s.index == Some(1))
+                })
+            })
+            .await;
+            {
+                let m = model.lock().unwrap();
+                let frame = m.frame.as_ref().unwrap();
+                let sel = frame.search.as_ref().unwrap().selected.unwrap();
+                assert_eq!(
+                    frame.copy.unwrap().cursor,
+                    sel.start,
+                    "queued SearchStep after Search+ToMatch must land on index 1"
+                );
+                assert_eq!(sel.start.1, 2, "needle-02 is on row 2");
+            }
+
+            // Case 3: A manual motion queued before the search settles cancels the pending jump.
+            cmd_tx
+                .send(DataCommand::Search("needle-03".into()))
+                .unwrap();
+            cmd_tx
+                .send(DataCommand::CopyMode(CopyModeInput {
+                    generation,
+                    epoch: 1,
+                    revision: 5,
+                    visible_rows: None,
+                    op: CopyModeOp::ToMatch,
+                }))
+                .unwrap();
+            cmd_tx
+                .send(DataCommand::CopyMode(CopyModeInput {
+                    generation,
+                    epoch: 1,
+                    revision: 6,
+                    visible_rows: None,
+                    op: CopyModeOp::Move {
+                        motion: CopyMotion::Top,
+                        count: 1,
+                    },
+                }))
+                .unwrap();
+            wait_for(&model, &wake_rx, |m| {
+                m.frame.as_ref().is_some_and(|f| {
+                    f.selection_revision == 6 && f.search.as_ref().is_some_and(|s| s.total == 1)
+                })
+            })
+            .await;
+            {
+                let m = model.lock().unwrap();
+                let frame = m.frame.as_ref().unwrap();
+                assert_eq!(
+                    frame.copy.unwrap().cursor.1,
+                    0,
+                    "subsequent Move must cancel pending search jump"
+                );
+            }
+
+            cmd_tx.send(DataCommand::Stop).unwrap();
+            worker.await.unwrap();
+        })
+        .await;
+
+    ticket_task.await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn search_step_with_copy_mode_off_is_never_dropped_while_unsettled() {
+    use crate::terminal::copy_mode::{CopyModeInput, CopyModeOp};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+
+    let mut source = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
+        cols: 30,
+        rows: 6,
+        max_scrollback: 1 << 16,
+    })
+    .unwrap();
+    source.vt_write(b"needle-01 top\r\nfiller\r\nneedle-02 mid\r\nfiller\r\nneedle-03 bot");
+    let snapshot = ghostty_vt::snapshot::encode(&source).unwrap().to_vec();
+    drop(source);
+
+    let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, wire::PROTOCOL).await;
+        let _hello = ws.next().await.unwrap().unwrap().into_data();
+        let mut welcome = vec![0u8; 32];
+        welcome[0] = 0x81;
+        welcome[24] = 1;
+        ws.send(Message::Binary(welcome.into())).await.unwrap();
+        ws.send(Message::Binary(snapshot.into())).await.unwrap();
+        while let Some(frame) = push_rx.recv().await {
+            ws.send(Message::Binary(frame.into())).await.unwrap();
+        }
+        while ws.next().await.is_some() {}
+    });
+
+    let (host_tx, host_rx) = flume::unbounded::<HostCommand>();
+    let ticket_task = tokio::spawn(async move {
+        if let Ok(HostCommand::Ticket { reply, .. }) = host_rx.recv_async().await {
+            let _ = reply.send(Ok(TerminalTicket {
+                token: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+                bundled: false,
+            }));
+        }
+    });
+
+    let model = Arc::new(Mutex::new(Model::default()));
+    let (wake_tx, wake_rx) = flume::bounded(1);
+    let (host_wake_tx, _host_wake_rx) = flume::bounded(1);
+    let (cmd_tx, cmd_rx) = flume::unbounded::<DataCommand>();
+    let pane = PaneShared {
+        model: model.clone(),
+        wake: wake_tx,
+        host_wake: title_wake::HostWake::new(host_wake_tx),
+    };
+
+    async fn wait_for(
+        model: &Arc<Mutex<Model>>,
+        wake_rx: &flume::Receiver<()>,
+        pred: impl Fn(&Model) -> bool,
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if pred(&model.lock().unwrap()) {
+                    return;
+                }
+                wake_rx.recv_async().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let worker = tokio::task::spawn_local(run_data(
+                endpoint,
+                SESSION.into(),
+                "block:search-off".into(),
+                host_tx,
+                cmd_rx,
+                pane,
+                StreamWatch::DEFAULT,
+            ));
+
+            wait_for(&model, &wake_rx, |m| m.connected && m.frame.is_some()).await;
+            let generation = model.lock().unwrap().restore_generation;
+
+            // (a) Copy mode OFF: establish an active search (`total == 3`, `index == Some(0)`).
+            cmd_tx.send(DataCommand::Search("needle".into())).unwrap();
+            wait_for(&model, &wake_rx, |m| {
+                m.frame.as_ref().is_some_and(|f| {
+                    f.search
+                        .as_ref()
+                        .is_some_and(|s| s.total == 3 && s.index == Some(0))
+                })
+            })
+            .await;
+
+            // Re-send `Search("needle")` (which marks `settled = false` while keeping the active
+            // `Search` instance) followed immediately by `SearchStep(true)` in the same burst,
+            // plus streaming terminal output, with copy mode OFF. The step must NOT be dropped.
+            push_tx.send(b"\r\nextra output".to_vec()).unwrap();
+            cmd_tx.send(DataCommand::Search("needle".into())).unwrap();
+            cmd_tx.send(DataCommand::SearchStep(true)).unwrap();
+            wait_for(&model, &wake_rx, |m| {
+                m.frame.as_ref().is_some_and(|f| {
+                    f.copy.is_none()
+                        && f.search
+                            .as_ref()
+                            .is_some_and(|s| s.total == 3 && s.index == Some(1))
+                })
+            })
+            .await;
+
+            // (b) Copy mode ON: `Search` + `ToMatch` + `SearchStep(true)` queued while unsettled
+            // still queues and settles cleanly onto index 1 with the copy cursor on that match.
+            cmd_tx
+                .send(DataCommand::CopyMode(CopyModeInput {
+                    generation,
+                    epoch: 1,
+                    revision: 1,
+                    visible_rows: None,
+                    op: CopyModeOp::Begin,
+                }))
+                .unwrap();
+            cmd_tx.send(DataCommand::Search(String::new())).unwrap();
+            cmd_tx.send(DataCommand::Search("needle".into())).unwrap();
+            cmd_tx
+                .send(DataCommand::CopyMode(CopyModeInput {
+                    generation,
+                    epoch: 1,
+                    revision: 2,
+                    visible_rows: None,
+                    op: CopyModeOp::ToMatch,
+                }))
+                .unwrap();
+            cmd_tx.send(DataCommand::SearchStep(true)).unwrap();
+            wait_for(&model, &wake_rx, |m| {
+                m.frame.as_ref().is_some_and(|f| {
+                    f.selection_revision == 2
+                        && f.copy.is_some()
+                        && f.search
+                            .as_ref()
+                            .is_some_and(|s| s.total == 3 && s.index == Some(1))
+                })
+            })
+            .await;
+            {
+                let m = model.lock().unwrap();
+                let frame = m.frame.as_ref().unwrap();
+                let sel = frame.search.as_ref().unwrap().selected.unwrap();
+                assert_eq!(frame.copy.unwrap().cursor, sel.start);
+            }
+
+            drop(push_tx);
+            cmd_tx.send(DataCommand::Stop).unwrap();
+            worker.await.unwrap();
+        })
+        .await;
+
+    ticket_task.await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn client_prompt_requested_refuses_immediately_and_prompt_ended_is_quiet() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let (disabled_tx, disabled_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        welcome(&mut ws, 21).await;
+        let boot_req = recv(&mut ws).await;
+        assert_eq!(boot_req["method"], "session.bootstrap");
+        // Send a prompt BEFORE bootstrap finishes with seq below bootstrap's cutoff (seq 1 < 10).
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 1,
+                "payload": {
+                    "type": "client_prompt_requested",
+                    "payload": {
+                        "call_id": "prompt-early",
+                        "action": "git.branch",
+                        "prompt": {"kind": "input", "title": "Branch"},
+                        "timeout_ms": 5000
+                    }
+                }
+            }),
+        )
+        .await;
+        // The server has not acknowledged bootstrap yet.
+        let first_reply = tokio::time::timeout(Duration::from_secs(5), recv(&mut ws))
+            .await
+            .unwrap();
+        assert_eq!(first_reply["method"], "client.reply");
+        assert_eq!(first_reply["payload"]["call_id"], "prompt-early");
+        assert_eq!(first_reply["payload"]["error"]["code"], "not_supported");
+        assert!(
+            first_reply["payload"]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("git.branch")
+        );
+        // Simulate another client having answered first -> `not_found` must not disconnect.
+        send(
+            &mut ws,
+            json!({
+                "type": "response",
+                "id": first_reply["id"],
+                "seq": 11,
+                "error": {"code": "not_found", "message": "already answered", "status": 404}
+            }),
+        )
+        .await;
+        reply(
+            &mut ws,
+            &boot_req,
+            10,
+            serde_json::to_value(boot()).unwrap(),
+        )
+        .await;
+        disabled_rx.await.unwrap();
+        let barrier = recv(&mut ws).await;
+        assert_eq!(barrier["method"], "server.version");
+        reply(&mut ws, &barrier, 10, json!({})).await;
+
+        // `client_prompt_ended` is ignored quietly; a second prompt still answers cleanly.
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 12,
+                "payload": {
+                    "type": "client_prompt_ended",
+                    "payload": {"call_id": "prompt-early", "reason": "answered"}
+                }
+            }),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 13,
+                "payload": {
+                    "type": "client_prompt_requested",
+                    "payload": {
+                        "call_id": "prompt-live",
+                        "prompt": {"kind": "pick", "title": "Choice", "items": []},
+                        "timeout_ms": 5000
+                    }
+                }
+            }),
+        )
+        .await;
+        let second_reply = recv(&mut ws).await;
+        assert_eq!(second_reply["method"], "client.reply");
+        assert_eq!(second_reply["payload"]["call_id"], "prompt-live");
+        assert_eq!(second_reply["payload"]["error"]["code"], "not_supported");
+        reply(&mut ws, &second_reply, 14, json!({})).await;
+        done_tx.send(()).unwrap();
+        expect_close_answering_sweep(&mut ws, &mut |req| panic!("unexpected request: {req}")).await;
+    });
+
+    let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+    connected(&host).await;
+    host.commands.send(HostCommand::Prompts(false)).unwrap();
+    host.commands
+        .send(HostCommand::Request {
+            method: "server.version".into(),
+            payload: json!({}),
+        })
+        .unwrap();
+    disabled_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(host.model.lock().unwrap().connected);
+    assert!(host.model.lock().unwrap().performs.is_empty());
+    assert!(host.model.lock().unwrap().prompt_events.is_empty());
+    drop(host);
+    server.await.unwrap();
+}
+
+/// Receive the next control request, transparently answering any interleaved background
+/// `status_sweep` reads (`session.view` or `com.superlogical.terminal.program_status`) that
+/// `handle_bg` recognizes so mock tests never race with paced sweep traffic.
+async fn recv_answering_sweep(
+    ws: &mut WebSocketStream<TcpStream>,
+    handle_bg: &mut impl FnMut(&Value) -> Option<(u64, Value)>,
+) -> Value {
+    loop {
+        let req = recv(ws).await;
+        if let Some((seq, payload)) = handle_bg(&req) {
+            reply(ws, &req, seq, payload).await;
+            continue;
+        }
+        return req;
+    }
+}
+
+/// Drain frames until the client closes the WebSocket, answering any trailing background
+/// sweep requests that were already queued when the test dropped the host.
+async fn expect_close_answering_sweep(
+    ws: &mut WebSocketStream<TcpStream>,
+    handle_bg: &mut impl FnMut(&Value) -> Option<(u64, Value)>,
+) {
+    use std::io::ErrorKind;
+    use tokio_tungstenite::tungstenite::error::{Error as WsError, ProtocolError};
+
+    loop {
+        match ws.next().await {
+            None
+            | Some(Ok(Message::Close(_)))
+            | Some(Err(WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake))) => return,
+            Some(Err(WsError::Io(err)))
+                if matches!(
+                    err.kind(),
+                    ErrorKind::ConnectionAborted
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::BrokenPipe
+                        | ErrorKind::UnexpectedEof
+                ) =>
+            {
+                return;
+            }
+            Some(Ok(Message::Text(text))) => {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                if let Some((seq, payload)) = handle_bg(&req) {
+                    let msg = json!({"type":"response","id":req["id"],"seq":seq,"payload":payload});
+                    if ws
+                        .send(Message::Text(msg.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            Some(Ok(_)) => {}
+            other => panic!("expected WebSocket Close frame, got {other:?}"),
         }
     }
 }
 
-/// Runs one pane worker against `silent_data_server` until `until` has seen what it waits
-/// for, answering its ticket requests. Returns the pane's model.
-async fn pane_worker(
-    watch: StreamWatch,
-    before: impl FnOnce(&flume::Sender<DataCommand>, &Arc<Mutex<Model>>),
-    until: impl AsyncFnOnce(flume::Receiver<u8>, Arc<Mutex<Model>>),
-) -> Arc<Mutex<Model>> {
-    pane_worker_on(false, watch, before, until).await
-}
-
-async fn pane_worker_on(
-    alive: bool,
-    watch: StreamWatch,
-    before: impl FnOnce(&flume::Sender<DataCommand>, &Arc<Mutex<Model>>),
-    until: impl AsyncFnOnce(flume::Receiver<u8>, Arc<Mutex<Model>>),
-) -> Arc<Mutex<Model>> {
+#[tokio::test]
+async fn event_dropped_recovers_session_list_keymap_and_hosts() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let (opened, openings) = flume::unbounded();
-    let server = if alive {
-        tokio::spawn(quiet_data_server(listener, opened))
-    } else {
-        tokio::spawn(silent_data_server(listener, opened))
+    let (hh1_go_tx, hh1_go_rx) = tokio::sync::oneshot::channel();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        welcome(&mut ws, 21).await;
+        let boot_req = recv(&mut ws).await;
+        let mut initial = boot();
+        initial.selected_session.as_mut().unwrap().view.windows = vec![
+            serde_json::from_value(json!({
+                "window_id": "w1",
+                "focused_block_id": "b1",
+                "layers": [{
+                    "kind": "tiled",
+                    "bounds": [0, 0, 1, 1],
+                    "layout": {"block_id": "b1"},
+                    "blocks": [{"block_id": "b1", "creator_name": "com.superlogical.terminal"}]
+                }]
+            }))
+            .unwrap(),
+        ];
+        reply(
+            &mut ws,
+            &boot_req,
+            10,
+            serde_json::to_value(initial).unwrap(),
+        )
+        .await;
+
+        // Initial activity reads for b1.
+        for expected in [
+            "com.superlogical.terminal.program_status",
+            "com.superlogical.terminal.title",
+            "com.superlogical.terminal.process",
+        ] {
+            let req = recv(&mut ws).await;
+            assert_eq!(req["method"], expected);
+            let payload = match expected {
+                "com.superlogical.terminal.title" => json!({"title": "before"}),
+                _ => json!({}),
+            };
+            reply(&mut ws, &req, 10, payload).await;
+        }
+
+        // Keymap registration and WatchSharedHosts initial read.
+        let km_reply = |hash: &str, generation: u64| {
+            let mut resp = rexrs::api::client::KeymapResponse::default();
+            resp.config.hash = hash.into();
+            resp.config.generation = generation;
+            resp.config.instance_id = "inst".into();
+            serde_json::to_value(resp).unwrap()
+        };
+        let km_req = recv(&mut ws).await;
+        assert_eq!(km_req["method"], "client.keymap");
+        reply(&mut ws, &km_req, 11, km_reply("h1", 1)).await;
+        let hosts_req = recv(&mut ws).await;
+        assert_eq!(hosts_req["method"], "hosts.list");
+        reply(&mut ws, &hosts_req, 11, json!({"hash": "hh1", "hosts": []})).await;
+        // Wait for the client to observe `hh1` before sending the live status and drop sequence.
+        hh1_go_rx.await.unwrap();
+
+        // Deliver a live status_changed record on b1 so it is marked `live: true`. A dropped
+        // StatusRemoved afterwards must be cleared when program_status is re-read as empty.
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 12,
+                "payload": {
+                    "type": "session_event",
+                    "payload": {
+                        "session_id": SESSION,
+                        "event": {
+                            "type": "block_event",
+                            "payload": {
+                                "block_id": "b1",
+                                "creator_name": "com.superlogical.terminal",
+                                "name": "program_status_changed",
+                                "payload": {
+                                    "id": "",
+                                    "record": {"state": "working", "app": "build"}
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+
+        // 1. Session-scoped event_dropped -> refreshes view and re-reads b1 status and metadata.
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 13,
+                "payload": {
+                    "type": "event_dropped",
+                    "payload": {
+                        "event_type": "block_event",
+                        "session_id": SESSION,
+                        "block_id": "b1",
+                        "size": 100000
+                    }
+                }
+            }),
+        )
+        .await;
+        let view_req = recv(&mut ws).await;
+        assert_eq!(view_req["method"], "session.attach");
+        assert_eq!(view_req["payload"]["session_id"], SESSION);
+        reply(
+            &mut ws,
+            &view_req,
+            14,
+            json!({
+                "client_id": "client:test",
+                "view": {
+                    "session_id": SESSION,
+                    "label": "snapshot",
+                    "revision": 2,
+                    "windows": [{
+                        "window_id": "w1",
+                        "focused_block_id": "b1",
+                        "layers": [{
+                            "kind": "tiled",
+                            "bounds": [0, 0, 1, 1],
+                            "layout": {"block_id": "b1"},
+                            "blocks": [{"block_id": "b1", "creator_name": "com.superlogical.terminal"}]
+                        }]
+                    }]
+                }
+            }),
+        )
+        .await;
+        for expected in [
+            "com.superlogical.terminal.program_status",
+            "com.superlogical.terminal.title",
+            "com.superlogical.terminal.process",
+        ] {
+            let req = recv(&mut ws).await;
+            assert_eq!(req["method"], expected);
+            let payload = match expected {
+                "com.superlogical.terminal.title" => json!({"title": "after-drop"}),
+                _ => json!({}),
+            };
+            reply(&mut ws, &req, 14, payload).await;
+        }
+
+        // 2. Server-wide session_* event_dropped -> re-lists sessions.
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 15,
+                "payload": {
+                    "type": "event_dropped",
+                    "payload": {"event_type": "session_created", "size": 100000}
+                }
+            }),
+        )
+        .await;
+        let list_req = recv(&mut ws).await;
+        assert_eq!(list_req["method"], "session.attach_all");
+        reply(
+            &mut ws,
+            &list_req,
+            16,
+            json!({"sessions": [
+                {"session_id": SESSION, "label": "snapshot"},
+                {"session_id": OTHER, "label": "other"}
+            ]}),
+        )
+        .await;
+
+        let mut bg_other = |req: &Value| -> Option<(u64, Value)> {
+            let method = req["method"].as_str()?;
+            if method == "session.view" && req["payload"]["session_id"] == OTHER {
+                return Some((
+                    16,
+                    json!({"session_id": OTHER, "revision": 1, "windows": []}),
+                ));
+            }
+            if method == "com.superlogical.terminal.program_status"
+                && req["payload"]["session_id"] == OTHER
+            {
+                return Some((16, json!({})));
+            }
+            None
+        };
+
+        // 3. Server-wide keymap_changed event_dropped -> refreshes keymap.
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 17,
+                "payload": {
+                    "type": "event_dropped",
+                    "payload": {"event_type": "keymap_changed", "size": 100000}
+                }
+            }),
+        )
+        .await;
+        let km_req2 = recv_answering_sweep(&mut ws, &mut bg_other).await;
+        assert_eq!(km_req2["method"], "client.keymap");
+        reply(&mut ws, &km_req2, 18, km_reply("h2", 2)).await;
+
+        // 4. Server-wide hosts_changed event_dropped -> re-reads hosts.list.
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 19,
+                "payload": {
+                    "type": "event_dropped",
+                    "payload": {"event_type": "hosts_changed", "size": 100000}
+                }
+            }),
+        )
+        .await;
+        let hosts_req2 = recv_answering_sweep(&mut ws, &mut bg_other).await;
+        assert_eq!(hosts_req2["method"], "hosts.list");
+        reply(
+            &mut ws,
+            &hosts_req2,
+            20,
+            json!({"hash": "hh2", "hosts": []}),
+        )
+        .await;
+
+        done_tx.send(()).unwrap();
+        expect_close_answering_sweep(&mut ws, &mut bg_other).await;
+    });
+
+    let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+    connected(&host).await;
+    until(&host, |m| m.title("b1") == Some("before")).await;
+    host.commands
+        .send(HostCommand::Keymap(Box::new(keymap::Declaration {
+            generation: 1,
+            request: rexrs::api::client::Keymap::new(),
+            overrides: crate::keymap::Overrides::default(),
+        })))
+        .unwrap();
+    until(&host, |m| {
+        m.keymap
+            .as_ref()
+            .is_some_and(|k| k.reply.config.hash == "h1")
+    })
+    .await;
+    host.commands.send(HostCommand::WatchSharedHosts).unwrap();
+    until(&host, |m| m.shared.hash() == Some("hh1")).await;
+    hh1_go_tx.send(()).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    until(&host, |m| {
+        m.title("b1") == Some("after-drop")
+            && !m.activity.contains_key("b1")
+            && m.sessions.len() == 2
+            && m.keymap
+                .as_ref()
+                .is_some_and(|k| k.reply.config.hash == "h2")
+            && m.shared.hash() == Some("hh2")
+    })
+    .await;
+    drop(host);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn event_dropped_with_session_id_routes_list_level_session_events() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (step1_tx, step1_rx) = tokio::sync::oneshot::channel();
+    let (step1_go_tx, step1_go_rx) = tokio::sync::oneshot::channel();
+    let (step2_go_tx, step2_go_rx) = tokio::sync::oneshot::channel();
+    let (step3_go_tx, step3_go_rx) = tokio::sync::oneshot::channel();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        welcome(&mut ws, 21).await;
+        let boot_req = recv(&mut ws).await;
+        reply(
+            &mut ws,
+            &boot_req,
+            10,
+            serde_json::to_value(boot()).unwrap(),
+        )
+        .await;
+
+        // 1. `event_dropped` for `session_created` WITH `payload.session_id` populated must
+        //    call `session.attach_all` (not `session.view`) so `m.sessions` learns about OTHER.
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 11,
+                "payload": {
+                    "type": "event_dropped",
+                    "payload": {
+                        "event_type": "session_created",
+                        "session_id": OTHER,
+                        "size": 100000
+                    }
+                }
+            }),
+        )
+        .await;
+        let list_req = recv(&mut ws).await;
+        assert_eq!(list_req["method"], "session.attach_all");
+        reply(
+            &mut ws,
+            &list_req,
+            12,
+            json!({"sessions": [
+                {"session_id": SESSION, "label": "snapshot"},
+                {"session_id": OTHER, "label": "other"}
+            ]}),
+        )
+        .await;
+        // Let the initial background sweep probe OTHER and fail so OTHER stays unplaced
+        // (in `m.sessions`, absent from `m.views`, marked in `state.viewed`). Under the old
+        // bug, `event_dropped(session_destroyed, session_id=OTHER)` cleared `state.viewed`
+        // without removing OTHER from `m.sessions`, triggering a second view poll.
+        let initial_other_view = recv(&mut ws).await;
+        assert_eq!(initial_other_view["method"], "session.view");
+        assert_eq!(initial_other_view["payload"]["session_id"], OTHER);
+        send(
+            &mut ws,
+            json!({
+                "type": "response",
+                "id": initial_other_view["id"],
+                "seq": 12,
+                "error": {"code": "internal", "message": "transient", "status": 500}
+            }),
+        )
+        .await;
+        step1_tx.send(()).unwrap();
+        step1_go_rx.await.unwrap();
+
+        // 2. `event_dropped` for `session_destroyed` WITH `payload.session_id` on unplaced
+        //    session OTHER must remove OTHER on its own (without waiting for a later
+        //    `session.attach_all` and without polling `session.view` for OTHER again).
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 13,
+                "payload": {
+                    "type": "event_dropped",
+                    "payload": {
+                        "event_type": "session_destroyed",
+                        "session_id": OTHER,
+                        "size": 100000
+                    }
+                }
+            }),
+        )
+        .await;
+        step2_go_rx.await.unwrap();
+
+        // 3. `session_label_changed` with `session_id` re-lists and updates cached view label.
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 14,
+                "payload": {
+                    "type": "event_dropped",
+                    "payload": {
+                        "event_type": "session_label_changed",
+                        "session_id": SESSION,
+                        "size": 100000
+                    }
+                }
+            }),
+        )
+        .await;
+        let mut saw_other_view_after_destroy = false;
+        let mut bg = |req: &Value| -> Option<(u64, Value)> {
+            if matches!(
+                req["method"].as_str(),
+                Some("session.view" | "session.attach")
+            ) && req["payload"]["session_id"] == OTHER
+            {
+                saw_other_view_after_destroy = true;
+                return Some((
+                    13,
+                    json!({"client_id": "client:test", "view": {"session_id": OTHER, "revision": 1, "windows": []}}),
+                ));
+            }
+            None
+        };
+        let list_req2 = recv_answering_sweep(&mut ws, &mut bg).await;
+        assert_eq!(list_req2["method"], "session.attach_all");
+        reply(
+            &mut ws,
+            &list_req2,
+            15,
+            json!({"sessions": [{"session_id": SESSION, "label": "renamed-via-drop"}]}),
+        )
+        .await;
+        step3_go_rx.await.unwrap();
+
+        // 4. Unnamed `session_label_changed` drop (no `session_id`) also reconciles cached
+        //    view labels from the re-listed sessions.
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 16,
+                "payload": {
+                    "type": "event_dropped",
+                    "payload": {
+                        "event_type": "session_label_changed",
+                        "size": 100000
+                    }
+                }
+            }),
+        )
+        .await;
+        let list_req3 = recv_answering_sweep(&mut ws, &mut bg).await;
+        assert_eq!(list_req3["method"], "session.attach_all");
+        reply(
+            &mut ws,
+            &list_req3,
+            17,
+            json!({"sessions": [{"session_id": SESSION, "label": "renamed-unnamed-drop"}]}),
+        )
+        .await;
+        done_tx.send(()).unwrap();
+        expect_close_answering_sweep(&mut ws, &mut bg).await;
+        assert!(
+            !saw_other_view_after_destroy,
+            "destroyed unplaced session must not be queried with session.view"
+        );
+    });
+
+    let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+    connected(&host).await;
+    tokio::time::timeout(Duration::from_secs(5), step1_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    until(&host, |m| {
+        m.sessions.iter().any(|s| s.session_id == OTHER) && !m.views.contains_key(OTHER)
+    })
+    .await;
+    step1_go_tx.send(()).unwrap();
+    // Prove `session_destroyed` itself removed OTHER before `session_label_changed` is sent.
+    until(&host, |m| !m.sessions.iter().any(|s| s.session_id == OTHER)).await;
+    step2_go_tx.send(()).unwrap();
+    until(&host, |m| {
+        m.sessions
+            .iter()
+            .any(|s| s.session_id == SESSION && s.label == "renamed-via-drop")
+            && m.views.get(SESSION).and_then(|v| v.label.as_deref()) == Some("renamed-via-drop")
+    })
+    .await;
+    step3_go_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    until(&host, |m| {
+        m.sessions
+            .iter()
+            .any(|s| s.session_id == SESSION && s.label == "renamed-unnamed-drop")
+            && m.views.get(SESSION).and_then(|v| v.label.as_deref()) == Some("renamed-unnamed-drop")
+    })
+    .await;
+    drop(host);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn recreated_block_and_session_ids_reread_layout_and_activity() {
+    // API 36 adds `creator_name`, `flavor` and `label` to block events and `reason` to
+    // `block_closed`; the client handles both shapes the same way.
+    for revision in [21, transport::API_REVISION] {
+        recreated_block_and_session_ids(revision).await;
+    }
+}
+
+async fn recreated_block_and_session_ids(revision: u32) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (phase1_tx, phase1_rx) = tokio::sync::oneshot::channel();
+    let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel();
+    let (phase2_tx, phase2_rx) = tokio::sync::oneshot::channel();
+    let block_event = move |kind: &str| {
+        let mut payload = json!({"block_id": "b1"});
+        if revision >= 36 {
+            payload["creator_name"] = json!("com.superlogical.terminal");
+            payload["flavor"] = json!("com.superlogical.terminal.shell");
+            payload["label"] = json!("tests");
+            if kind == "block_closed" {
+                payload["reason"] = json!("exit");
+            }
+        }
+        json!({"type": kind, "payload": payload})
     };
-    let (host, tickets) = flume::unbounded();
-    let answer = tokio::spawn(async move {
-        while let Ok(command) = tickets.recv_async().await {
-            if let HostCommand::Ticket { reply, .. } = command {
-                let _ = reply.send(Ok(TerminalTicket {
-                    token: "AAAAAAAAAAAAAAAAAAAAAA".into(),
-                    bundled: false,
-                }));
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        welcome(&mut ws, revision).await;
+        let boot_req = recv(&mut ws).await;
+        let mut initial = boot();
+        let view_with_b1 = |rev: u64| {
+            json!({
+                "session_id": SESSION,
+                "label": "snapshot",
+                "revision": rev,
+                "windows": [{
+                    "window_id": "w1",
+                    "focused_block_id": "b1",
+                    "layers": [{
+                        "kind": "tiled",
+                        "bounds": [0, 0, 1, 1],
+                        "layout": {"block_id": "b1"},
+                        "blocks": [{"block_id": "b1", "creator_name": "com.superlogical.terminal"}]
+                    }]
+                }]
+            })
+        };
+        initial.selected_session.as_mut().unwrap().view =
+            serde_json::from_value(view_with_b1(1)).unwrap();
+        reply(
+            &mut ws,
+            &boot_req,
+            10,
+            serde_json::to_value(initial).unwrap(),
+        )
+        .await;
+
+        // Initial b1 queries.
+        for expected in [
+            "com.superlogical.terminal.program_status",
+            "com.superlogical.terminal.title",
+            "com.superlogical.terminal.process",
+        ] {
+            let req = recv(&mut ws).await;
+            assert_eq!(req["method"], expected);
+            let payload = match expected {
+                "com.superlogical.terminal.title" => json!({"title": "first"}),
+                _ => json!({}),
+            };
+            reply(&mut ws, &req, 10, payload).await;
+        }
+
+        // 1. `block_closed` clears b1's once-read marks; when b1 returns (undone close),
+        //    the client must re-query b1's status/title/process. `block_created` is ignored.
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 11,
+                "payload": {
+                    "type": "session_event",
+                    "payload": {"session_id": SESSION, "event": block_event("block_created")}
+                }
+            }),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 12,
+                "payload": {
+                    "type": "session_event",
+                    "payload": {"session_id": SESSION, "event": block_event("block_closed")}
+                }
+            }),
+        )
+        .await;
+        let view_req = recv(&mut ws).await;
+        assert_eq!(view_req["method"], "session.attach");
+        reply(
+            &mut ws,
+            &view_req,
+            13,
+            json!({"client_id": "client:test", "view": {"session_id": SESSION, "label": "snapshot", "revision": 2, "windows": []}}),
+        )
+        .await;
+        // Now b1 comes back with the same ID via session_view_changed.
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 14,
+                "payload": {
+                    "type": "session_event",
+                    "payload": {
+                        "session_id": SESSION,
+                        "event": {"type": "session_view_changed", "payload": {"revision": 3}}
+                    }
+                }
+            }),
+        )
+        .await;
+        let view_req2 = recv(&mut ws).await;
+        assert_eq!(view_req2["method"], "session.attach");
+        reply(
+            &mut ws,
+            &view_req2,
+            15,
+            json!({"client_id": "client:test", "view": view_with_b1(3)}),
+        )
+        .await;
+        for expected in [
+            "com.superlogical.terminal.program_status",
+            "com.superlogical.terminal.title",
+            "com.superlogical.terminal.process",
+        ] {
+            let req = recv(&mut ws).await;
+            assert_eq!(req["method"], expected);
+            let payload = match expected {
+                "com.superlogical.terminal.title" => json!({"title": "reopened-block"}),
+                _ => json!({}),
+            };
+            reply(&mut ws, &req, 15, payload).await;
+        }
+        phase1_tx.send(()).unwrap();
+        // Wait for the client test task to observe "reopened-block" before destroying SESSION.
+        proceed_rx.await.unwrap();
+
+        // 2. `session_destroyed` clears SESSION + b1; when SESSION is recreated with the same ID,
+        //    selecting it re-reads its view and b1's metadata.
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 16,
+                "payload": {
+                    "type": "session_destroyed",
+                    "payload": {"session_id": SESSION}
+                }
+            }),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 17,
+                "payload": {
+                    "type": "session_created",
+                    "payload": {"session_id": SESSION}
+                }
+            }),
+        )
+        .await;
+        let list_req = recv(&mut ws).await;
+        assert_eq!(list_req["method"], "session.attach_all");
+        reply(
+            &mut ws,
+            &list_req,
+            18,
+            json!({"sessions": [{"session_id": SESSION, "label": "snapshot"}]}),
+        )
+        .await;
+
+        // Background sweep may read `session.attach` and `program_status` for the recreated
+        // session before or during `Select`; on API 19+, foreground `Select` also sends
+        // `session.view` to record focus. Answer both transparently and verify metadata re-reads.
+        let mut bg_session = |req: &Value| -> Option<(u64, Value)> {
+            match req["method"].as_str()? {
+                "session.attach" => Some((
+                    19,
+                    json!({"client_id": "client:test", "view": view_with_b1(4)}),
+                )),
+                "session.view" => Some((19, view_with_b1(4))),
+                "com.superlogical.terminal.program_status" => Some((19, json!({}))),
+                _ => None,
+            }
+        };
+
+        let mut saw_title = false;
+        let mut saw_process = false;
+        while !(saw_title && saw_process) {
+            let req = recv_answering_sweep(&mut ws, &mut bg_session).await;
+            match req["method"].as_str().unwrap_or("") {
+                "com.superlogical.terminal.title" => {
+                    saw_title = true;
+                    reply(&mut ws, &req, 19, json!({"title": "reopened-session"})).await;
+                }
+                "com.superlogical.terminal.process" => {
+                    saw_process = true;
+                    reply(&mut ws, &req, 19, json!({})).await;
+                }
+                other => panic!("unexpected request after select: {other}"),
+            }
+        }
+        phase2_tx.send(()).unwrap();
+        expect_close_answering_sweep(&mut ws, &mut bg_session).await;
+    });
+
+    let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+    connected(&host).await;
+    tokio::time::timeout(Duration::from_secs(5), phase1_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    until(&host, |m| m.title("b1") == Some("reopened-block")).await;
+    proceed_tx.send(()).unwrap();
+    until(&host, |m| {
+        m.selected.is_none() && m.sessions.iter().any(|s| s.session_id == SESSION)
+    })
+    .await;
+    host.commands
+        .send(HostCommand::Select(SESSION.into()))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), phase2_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    until(&host, |m| m.title("b1") == Some("reopened-session")).await;
+    drop(host);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn event_dropped_cancels_superseded_in_flight_status_sweep_read() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (req2_seen_tx, req2_seen_rx) = tokio::sync::oneshot::channel();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        welcome(&mut ws, 21).await;
+        let boot_req = recv(&mut ws).await;
+        let mut initial = boot();
+        initial.attach_all.sessions.push(session::Session {
+            session_id: OTHER.into(),
+            label: "other".into(),
+        });
+        reply(
+            &mut ws,
+            &boot_req,
+            10,
+            serde_json::to_value(initial).unwrap(),
+        )
+        .await;
+
+        let other_view = |rev: u64| {
+            json!({
+                "session_id": OTHER,
+                "label": "other",
+                "revision": rev,
+                "windows": [{
+                    "window_id": "w2",
+                    "focused_block_id": "b2",
+                    "layers": [{
+                        "kind": "tiled",
+                        "bounds": [0, 0, 1, 1],
+                        "layout": {"block_id": "b2"},
+                        "blocks": [{"block_id": "b2", "creator_name": "com.superlogical.terminal"}]
+                    }]
+                }]
+            })
+        };
+
+        // 1. Background sweep loads unattached OTHER's view via `session.view` (never attaching
+        //    unopened sessions), then starts a detached `program_status` read for b2 (`req1`).
+        let view_req1 = recv(&mut ws).await;
+        assert_eq!(view_req1["method"], "session.view");
+        assert_eq!(view_req1["payload"]["session_id"], OTHER);
+        reply(&mut ws, &view_req1, 11, other_view(1)).await;
+
+        let req1 = recv(&mut ws).await;
+        assert_eq!(req1["method"], "com.superlogical.terminal.program_status");
+        assert_eq!(req1["payload"]["session_id"], OTHER);
+        assert_eq!(req1["payload"]["block_id"], "b2");
+
+        // 2. While `req1` is in flight, b2 reports a record, removes it live, and then hits a
+        //    session-scoped `event_dropped`. The client must cancel `req1` in `status_sweep`,
+        //    refresh OTHER's view, and start a fresh `program_status` read (`req2`).
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 12,
+                "payload": {
+                    "type": "session_event",
+                    "payload": {
+                        "session_id": OTHER,
+                        "event": {
+                            "type": "block_event",
+                            "payload": {
+                                "block_id": "b2",
+                                "creator_name": "com.superlogical.terminal",
+                                "name": "program_status_changed",
+                                "payload": {
+                                    "id": "stale",
+                                    "record": {"state": "error", "app": "old"}
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 13,
+                "payload": {
+                    "type": "session_event",
+                    "payload": {
+                        "session_id": OTHER,
+                        "event": {
+                            "type": "block_event",
+                            "payload": {
+                                "block_id": "b2",
+                                "creator_name": "com.superlogical.terminal",
+                                "name": "program_status_removed",
+                                "payload": {"ids": ["stale"]}
+                            }
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 14,
+                "payload": {
+                    "type": "event_dropped",
+                    "payload": {
+                        "event_type": "block_event",
+                        "session_id": OTHER,
+                        "block_id": "b2",
+                        "size": 100000
+                    }
+                }
+            }),
+        )
+        .await;
+
+        let view_req2 = recv(&mut ws).await;
+        assert_eq!(view_req2["method"], "session.view");
+        assert_eq!(view_req2["payload"]["session_id"], OTHER);
+        reply(&mut ws, &view_req2, 15, other_view(2)).await;
+
+        let req2 = recv(&mut ws).await;
+        assert_eq!(req2["method"], "com.superlogical.terminal.program_status");
+        assert_eq!(req2["payload"]["session_id"], OTHER);
+        assert_eq!(req2["payload"]["block_id"], "b2");
+        assert_ne!(req2["id"], req1["id"]);
+
+        // 3. Answer the fresh recovery read (`req2`) first and wait until the client applies it.
+        reply(
+            &mut ws,
+            &req2,
+            16,
+            json!({"records": [{"id": "fresh", "state": "done", "app": "current"}]}),
+        )
+        .await;
+        req2_seen_rx.await.unwrap();
+
+        // 4. Now send a late non-empty reply on the superseded `req1` ID followed by a fence
+        //    event. Because `req1` was cancelled, the late reply must be discarded and must not
+        //    restore the removed `"stale"` record or clobber `"fresh"`.
+        reply(
+            &mut ws,
+            &req1,
+            17,
+            json!({"records": [{"id": "stale", "state": "error", "app": "old"}]}),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 18,
+                "payload": {
+                    "type": "session_event",
+                    "payload": {
+                        "session_id": SESSION,
+                        "event": {
+                            "type": "session_label_changed",
+                            "payload": {"label": "fenced"}
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+
+        done_tx.send(()).unwrap();
+        expect_close_answering_sweep(&mut ws, &mut |_| None).await;
+    });
+
+    let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+    connected(&host).await;
+    until(&host, |m| {
+        m.status_read.contains("b2")
+            && m.activity
+                .get("b2")
+                .is_some_and(|r| r.len() == 1 && r.contains_key("fresh"))
+    })
+    .await;
+    req2_seen_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    until(&host, |m| {
+        m.sessions
+            .iter()
+            .any(|s| s.session_id == SESSION && s.label == "fenced")
+            && !m.activity_reading
+    })
+    .await;
+    {
+        let m = host.model.lock().unwrap();
+        let records = m.activity.get("b2").expect("fresh recovery record");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records["fresh"].state, activity::ProgramState::Done);
+        assert!(!records.contains_key("stale"));
+    }
+    drop(host);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn list_syncs_cached_view_label_when_buffered_label_drop_is_suppressed_by_list_seq() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        welcome(&mut ws, 21).await;
+        let boot_req = recv(&mut ws).await;
+        reply(
+            &mut ws,
+            &boot_req,
+            10,
+            serde_json::to_value(boot()).unwrap(),
+        )
+        .await;
+
+        // Trigger `list()` via `session_created` at seq 13.
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 13,
+                "payload": {
+                    "type": "session_created",
+                    "payload": {"session_id": OTHER}
+                }
+            }),
+        )
+        .await;
+        let list_req = recv(&mut ws).await;
+        assert_eq!(list_req["method"], "session.attach_all");
+
+        // Buffer an unnamed `event_dropped("session_label_changed")` at seq 14 before the
+        // `session.attach_all` reply at seq 15 arrives. `ControlState::includes` suppresses
+        // seq 14 against `list_seq = 15`, so `list()` itself must reconcile `m.views[SESSION].label`.
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 14,
+                "payload": {
+                    "type": "event_dropped",
+                    "payload": {
+                        "event_type": "session_label_changed",
+                        "size": 100000
+                    }
+                }
+            }),
+        )
+        .await;
+        reply(
+            &mut ws,
+            &list_req,
+            15,
+            json!({"sessions": [
+                {"session_id": SESSION, "label": "renamed-during-list"},
+                {"session_id": OTHER, "label": "other"}
+            ]}),
+        )
+        .await;
+
+        // Fence event at seq 16 on OTHER so the client has drained and suppressed the
+        // buffered seq 14 drop before we inspect `m.views[SESSION].label`.
+        send(
+            &mut ws,
+            json!({
+                "type": "event",
+                "seq": 16,
+                "payload": {
+                    "type": "session_event",
+                    "payload": {
+                        "session_id": OTHER,
+                        "event": {
+                            "type": "session_label_changed",
+                            "payload": {"label": "fenced"}
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+
+        done_tx.send(()).unwrap();
+        let mut saw_extra_attach_all = false;
+        let mut bg = |req: &Value| -> Option<(u64, Value)> {
+            if req["method"] == "session.attach_all" {
+                saw_extra_attach_all = true;
+                return Some((
+                    16,
+                    json!({"sessions": [
+                        {"session_id": SESSION, "label": "renamed-during-list"},
+                        {"session_id": OTHER, "label": "fenced"}
+                    ]}),
+                ));
+            }
+            if req["method"] == "session.view" && req["payload"]["session_id"] == OTHER {
+                return Some((
+                    16,
+                    json!({"session_id": OTHER, "label": "fenced", "revision": 1, "windows": []}),
+                ));
+            }
+            None
+        };
+        expect_close_answering_sweep(&mut ws, &mut bg).await;
+        assert!(
+            !saw_extra_attach_all,
+            "buffered seq 14 session_label_changed drop must be suppressed by list_seq = 15"
+        );
+    });
+
+    let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+    connected(&host).await;
+    tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    until(&host, |m| {
+        m.sessions
+            .iter()
+            .any(|s| s.session_id == OTHER && s.label == "fenced")
+    })
+    .await;
+    {
+        let m = host.model.lock().unwrap();
+        assert!(
+            m.sessions
+                .iter()
+                .any(|s| s.session_id == SESSION && s.label == "renamed-during-list")
+        );
+        assert_eq!(
+            m.views.get(SESSION).and_then(|v| v.label.as_deref()),
+            Some("renamed-during-list")
+        );
+    }
+    drop(host);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn a_finished_synchronized_update_publishes_at_once_within_a_floor() {
+    let floor = super::SYNC_END_PUBLISH_MIN;
+    assert_eq!(floor, Duration::from_millis(4));
+    // A finished update with nothing queued and a stale last frame draws now.
+    assert!(sync_end_due(true, true, true, floor));
+    assert!(sync_end_due(true, true, true, Duration::from_millis(16)));
+    assert!(
+        !sync_end_due(true, true, true, floor - Duration::from_millis(1)),
+        "a program spamming finished updates is bounded by the floor"
+    );
+    // An update that has not ended keeps the last frame, whatever the clock says.
+    assert!(!sync_end_due(false, true, true, Duration::from_secs(1)));
+    // Locally queued input and a clean terminal both wait for the tick.
+    assert!(!sync_end_due(true, false, true, Duration::from_secs(1)));
+    assert!(!sync_end_due(true, true, false, Duration::from_secs(1)));
+}
+
+#[test]
+fn sync_hold_tracker_stops_drain_when_first_or_burst_chunk_ends_update() {
+    // Already held before the first chunk: `?2026l` in chunk 1 ends the hold at once,
+    // so the worker stops before draining a queued `?2026h` for the next frame.
+    let mut held = true;
+    assert!(super::advance_sync_hold(&mut held, false));
+    assert!(!held);
+
+    // Unheld before the burst: chunk 1 starts `?2026h`, chunk 2 ends `?2026l`.
+    // The tracker observes the transition mid-burst instead of missing it.
+    let mut held = false;
+    assert!(!super::advance_sync_hold(&mut held, true));
+    assert!(held);
+    assert!(!super::advance_sync_hold(&mut held, true));
+    assert!(held);
+    assert!(super::advance_sync_hold(&mut held, false));
+    assert!(!held);
+
+    // Steady unheld chunks never report a finished synchronized update.
+    assert!(!super::advance_sync_hold(&mut held, false));
+    assert!(!held);
+}
+
+fn pane_resize(block: &str, cols: u16) -> HostCommand {
+    HostCommand::Terminal {
+        session: SESSION.into(),
+        block: block.into(),
+        command: Command::Resize(cols, 24, 9, 18),
+    }
+}
+
+fn pane_key(block: &str) -> HostCommand {
+    HostCommand::Terminal {
+        session: SESSION.into(),
+        block: block.into(),
+        command: Command::Key(json!({"key":"key_a","text":"a","action":"press","mods":""})),
+    }
+}
+
+#[test]
+fn interleaved_split_pane_resizes_coalesce_per_pane_up_to_that_panes_barrier() {
+    let (tx, rx) = flume::unbounded();
+    let mut deferred = VecDeque::new();
+    // [A1, B1, A2, B2, A3, Key(A), A4], with A1 already taken.
+    for command in [
+        pane_resize("block:b", 1),
+        pane_resize("block:a", 2),
+        pane_resize("block:b", 2),
+        pane_resize("block:a", 3),
+        pane_key("block:a"),
+        pane_resize("block:a", 4),
+    ] {
+        tx.send(command).unwrap();
+    }
+    let mut a = Command::Resize(1, 24, 9, 18);
+    coalesce_terminal_command(SESSION, "block:a", &mut a, &mut deferred, &rx);
+    assert!(matches!(a, Command::Resize(3, ..)), "A collapses to A3");
+
+    let HostCommand::Terminal {
+        session,
+        block,
+        mut command,
+    } = deferred.pop_front().unwrap()
+    else {
+        panic!("expected B1");
+    };
+    assert_eq!(block, "block:b");
+    assert!(matches!(command, Command::Resize(1, ..)));
+    let HostCommand::Terminal {
+        command: Command::Resize(2, ..),
+        ..
+    } = &deferred[0]
+    else {
+        panic!("B2 stays queued for B's own turn");
+    };
+    coalesce_terminal_command(&session, &block, &mut command, &mut deferred, &rx);
+    assert!(
+        matches!(command, Command::Resize(2, ..)),
+        "B collapses to B2"
+    );
+
+    // A's key and the resize after it keep their order.
+    assert!(matches!(
+        deferred.pop_front(),
+        Some(HostCommand::Terminal { block, command: Command::Key(_), .. }) if block == "block:a"
+    ));
+    assert!(matches!(
+        deferred.pop_front(),
+        Some(HostCommand::Terminal { block, command: Command::Resize(4, ..), .. }) if block == "block:a"
+    ));
+    assert!(deferred.is_empty() && rx.is_empty());
+}
+
+#[test]
+fn a_non_terminal_command_is_a_coalescing_barrier() {
+    let (tx, rx) = flume::unbounded();
+    let mut deferred = VecDeque::new();
+    tx.send(pane_resize("block:b", 1)).unwrap();
+    tx.send(HostCommand::RefreshSessions).unwrap();
+    tx.send(pane_resize("block:a", 2)).unwrap();
+    let mut a = Command::Resize(1, 24, 9, 18);
+    coalesce_terminal_command(SESSION, "block:a", &mut a, &mut deferred, &rx);
+    assert!(
+        matches!(a, Command::Resize(1, ..)),
+        "never crosses a session RPC"
+    );
+    assert!(matches!(
+        deferred.pop_front(),
+        Some(HostCommand::Terminal { block, command: Command::Resize(1, ..), .. }) if block == "block:b"
+    ));
+    assert!(matches!(
+        deferred.pop_front(),
+        Some(HostCommand::RefreshSessions)
+    ));
+    assert!(deferred.is_empty());
+    assert!(
+        matches!(
+            rx.try_recv(),
+            Ok(HostCommand::Terminal {
+                command: Command::Resize(2, ..),
+                ..
+            })
+        ),
+        "nothing past the barrier leaves the channel"
+    );
+}
+
+#[test]
+fn a_tracked_resize_is_not_dropped_for_a_later_untracked_one() {
+    let (tx, rx) = flume::unbounded();
+    let mut deferred = VecDeque::new();
+    tx.send(pane_resize("block:b", 1)).unwrap();
+    tx.send(pane_resize("block:a", 2)).unwrap();
+    let acks = InputAcks::default();
+    let (mut a, seq) = acks.track_reset(Command::Resize(1, 24, 9, 18));
+    assert!(seq.is_some());
+    coalesce_terminal_command(SESSION, "block:a", &mut a, &mut deferred, &rx);
+    assert!(
+        matches!(&a, Command::EchoReset(tracked) if matches!(tracked.0, Command::Resize(1, ..))),
+        "the receipt is kept"
+    );
+    assert!(matches!(
+        deferred.pop_front(),
+        Some(HostCommand::Terminal { block, .. }) if block == "block:b"
+    ));
+    assert!(matches!(
+        deferred.pop_front(),
+        Some(HostCommand::Terminal { block, command: Command::Resize(2, ..), .. }) if block == "block:a"
+    ));
+}
+
+fn terminal_view(
+    id: &str,
+    revision: u64,
+    blocks: &[(&str, Option<&str>)],
+) -> session::ViewResponse {
+    session::ViewResponse {
+        session_id: Some(id.into()),
+        revision,
+        active_window_id: Some("window:1".into()),
+        windows: vec![session::Window {
+            window_id: Some("window:1".into()),
+            layers: vec![session::Layer {
+                blocks: blocks
+                    .iter()
+                    .map(|(block, owner)| session::LayerBlock {
+                        block_id: Some((*block).into()),
+                        creator_name: Some(activity::TERMINAL.into()),
+                        owner: owner.map(str::to_owned),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+fn idle_worker(session: &str, size: Option<(u16, u16, u16, u16)>) -> PaneWorker {
+    PaneWorker {
+        session: session.into(),
+        commands: flume::unbounded().0,
+        task: tokio::spawn(async {}),
+        size,
+    }
+}
+
+fn test_shared(model: HostModel) -> Shared {
+    Shared {
+        wake: title_wake::HostWake::new(flume::unbounded().0),
+        model: Arc::new(Mutex::new(model)),
+    }
+}
+
+#[tokio::test]
+async fn reconnect_replays_only_owned_sizes_and_survives_refusals() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (resized_tx, resized) = flume::unbounded();
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        welcome(&mut ws, 10).await;
+        let mut seq = 0;
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let request: Value = serde_json::from_str(&text).unwrap();
+            seq += 1;
+            let block = request["payload"]["block_id"].as_str().unwrap().to_owned();
+            resized_tx.send(block.clone()).unwrap();
+            if block == "block:closed" {
+                send(
+                    &mut ws,
+                    json!({"type":"response","id":request["id"],
+                    "error":{"code":"not_found","message":"no such block","status":404}}),
+                )
+                .await;
+            } else {
+                reply(&mut ws, &request, seq, json!({})).await;
             }
         }
     });
-    let model = Arc::new(Mutex::new(Model::default()));
-    let (wake, _woken) = flume::bounded(1);
-    let (host_wake, _host_woken) = flume::bounded(1);
-    let (commands, data_commands) = flume::unbounded();
-    before(&commands, &model);
-    let worker = run_data(
-        endpoint,
-        SESSION.into(),
-        "block".into(),
-        host,
-        data_commands,
-        PaneShared {
-            model: model.clone(),
-            wake,
-            host_wake,
-        },
-        watch,
+    let mut control = transport::control(&endpoint, None).await.unwrap();
+    let shared = test_shared(HostModel {
+        client_id: "client:test".into(),
+        views: HashMap::from([(
+            SESSION.into(),
+            terminal_view(
+                SESSION,
+                1,
+                &[
+                    ("block:mine", Some("client:test")),
+                    ("block:closed", Some("client:test")),
+                    ("block:theirs", Some("client:other")),
+                    ("block:unowned", None),
+                ],
+            ),
+        )]),
+        ..Default::default()
+    });
+    let size = Some((80, 24, 9, 18));
+    let mut workers = HashMap::from([
+        ("block:mine".to_owned(), idle_worker(SESSION, size)),
+        ("block:closed".to_owned(), idle_worker(SESSION, size)),
+        ("block:theirs".to_owned(), idle_worker(SESSION, size)),
+        ("block:unowned".to_owned(), idle_worker(SESSION, size)),
+        ("block:gone".to_owned(), idle_worker(SESSION, size)),
+    ]);
+    replay_sizes(&mut control, &shared, &mut workers)
+        .await
+        .expect("a refused resize does not end the connection");
+    let mut sent: Vec<String> = resized.try_iter().collect();
+    sent.sort();
+    assert_eq!(
+        sent,
+        ["block:closed", "block:mine"],
+        "only owned panes resize"
     );
-    tokio::select! {
-        _ = worker => panic!("the worker ended"),
-        _ = until(openings, model.clone()) => {}
+    assert_eq!(workers["block:mine"].size, size);
+    assert_eq!(
+        workers["block:closed"].size, None,
+        "the stale size is forgotten"
+    );
+    drop(control);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn reconnect_size_replay_still_fails_on_a_transport_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        welcome(&mut ws, 10).await;
+        // The first request finds the socket gone.
+        let _ = ws.next().await;
+        drop(ws);
+    });
+    let mut control = transport::control(&endpoint, None).await.unwrap();
+    let shared = test_shared(HostModel {
+        client_id: "client:test".into(),
+        views: HashMap::from([(
+            SESSION.into(),
+            terminal_view(SESSION, 1, &[("block:mine", Some("client:test"))]),
+        )]),
+        ..Default::default()
+    });
+    let mut workers = HashMap::from([(
+        "block:mine".to_owned(),
+        idle_worker(SESSION, Some((80, 24, 9, 18))),
+    )]);
+    let error = replay_sizes(&mut control, &shared, &mut workers)
+        .await
+        .expect_err("a lost socket ends the connection");
+    assert!(
+        !matches!(
+            error.downcast_ref::<rexrs::Error>(),
+            Some(rexrs::Error::Api(_))
+        ),
+        "{error:#}"
+    );
+    server.await.unwrap();
+}
+
+#[test]
+fn a_transferred_windows_blocks_keep_their_metadata() {
+    let shared = test_shared(HostModel {
+        views: HashMap::from([
+            (
+                SESSION.into(),
+                terminal_view(SESSION, 1, &[("block:moved", None), ("block:closed", None)]),
+            ),
+            (
+                OTHER.into(),
+                terminal_view(OTHER, 1, &[("block:moved", None)]),
+            ),
+        ]),
+        titles: HashMap::from([
+            ("block:moved".into(), ("vim".into(), None)),
+            ("block:closed".into(), ("top".into(), None)),
+        ]),
+        ..Default::default()
+    });
+    let mut state = ControlState::default();
+    state
+        .queried
+        .extend(["block:moved".into(), "block:closed".into()]);
+    let mut sweep = status_sweep::Reader::default();
+    replace_view(
+        &shared,
+        &mut state,
+        &mut sweep,
+        SESSION,
+        terminal_view(SESSION, 2, &[]),
+    );
+    let model = shared.model.lock().unwrap();
+    assert!(
+        model.titles.contains_key("block:moved"),
+        "the moved block keeps its title"
+    );
+    assert!(
+        !model.titles.contains_key("block:closed"),
+        "a closed block is forgotten"
+    );
+    assert!(state.queried.contains("block:moved"));
+    assert!(!state.queried.contains("block:closed"));
+}
+
+#[tokio::test]
+async fn a_worker_follows_its_block_to_the_session_its_window_moved_to() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (sender, _commands) = flume::unbounded();
+            let shared = test_shared(HostModel {
+                sessions: [SESSION, OTHER]
+                    .map(|id| session::Session {
+                        session_id: id.into(),
+                        label: id.into(),
+                    })
+                    .into(),
+                // The old session's view has not been refreshed since the transfer.
+                views: HashMap::from([
+                    (
+                        SESSION.into(),
+                        terminal_view(SESSION, 1, &[("block:moved", None)]),
+                    ),
+                    (
+                        OTHER.into(),
+                        terminal_view(OTHER, 1, &[("block:moved", None)]),
+                    ),
+                ]),
+                selected: Some(OTHER.into()),
+                visible: true,
+                ..Default::default()
+            });
+            let mut workers =
+                HashMap::from([("block:moved".to_owned(), idle_worker(SESSION, None))]);
+            // Nothing listens here: the new worker's data stream just retries.
+            let endpoint = "http://127.0.0.1:9";
+            let state = ControlState::default();
+            reconcile(endpoint, &shared, &sender, &mut workers, &state, false);
+            assert_eq!(workers["block:moved"].session, OTHER);
+            let model = shared.model.lock().unwrap();
+            let pane = &model.terminals["block:moved"];
+            assert_eq!(pane.commands.session, OTHER);
+            assert_eq!(pane.model.lock().unwrap().session, OTHER);
+            drop(model);
+            // A second pass keeps the rebound worker.
+            let task = workers["block:moved"].task.id();
+            reconcile(endpoint, &shared, &sender, &mut workers, &state, false);
+            assert_eq!(workers["block:moved"].task.id(), task);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn transfer_window_refreshes_cached_destination_before_source_keeping_metadata() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        welcome(&mut ws, 22).await;
+        let bootstrap = recv(&mut ws).await;
+        assert_eq!(bootstrap["method"], "session.bootstrap");
+        let mut initial = boot();
+        initial.attach_all.sessions.push(session::Session {
+            session_id: OTHER.into(),
+            label: "other".into(),
+        });
+        initial.selected_session.as_mut().unwrap().view =
+            terminal_view(SESSION, 1, &[("block:moved", None), ("block:closed", None)]);
+        reply(&mut ws, &bootstrap, 1, json!(initial)).await;
+
+        let mut transferred = false;
+        let mut refreshed_order = Vec::new();
+        for seq in 2.. {
+            let req = recv(&mut ws).await;
+            let method = req["method"].as_str().unwrap();
+            let id = req["payload"]["session_id"].as_str().unwrap_or(SESSION);
+            let response = match method {
+                "session.transfer_window" => {
+                    transferred = true;
+                    json!({"revision": seq, "to_revision": seq})
+                }
+                "session.attach" | "session.view" => {
+                    if transferred {
+                        refreshed_order.push(id.to_owned());
+                    }
+                    let view = if id == OTHER {
+                        if transferred {
+                            terminal_view(OTHER, seq, &[("block:moved", None)])
+                        } else {
+                            terminal_view(OTHER, 1, &[])
+                        }
+                    } else if transferred {
+                        terminal_view(SESSION, seq, &[])
+                    } else {
+                        terminal_view(SESSION, 1, &[("block:moved", None), ("block:closed", None)])
+                    };
+                    if method == "session.attach" {
+                        json!({"client_id": "client:test", "view": view})
+                    } else {
+                        json!(view)
+                    }
+                }
+                "com.superlogical.terminal.title" => {
+                    let block = req["payload"]["block_id"].as_str().unwrap_or("");
+                    let title = if block == "block:moved" { "vim" } else { "top" };
+                    json!({"title": title})
+                }
+                "com.superlogical.terminal.program_status" => json!({"records": []}),
+                "com.superlogical.terminal.process" => json!({}),
+                "test.done" => {
+                    reply(&mut ws, &req, seq, json!({})).await;
+                    break;
+                }
+                _ => json!({}),
+            };
+            reply(&mut ws, &req, seq, response).await;
+        }
+        refreshed_order
+    });
+
+    let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+    connected(&host).await;
+    let epoch = host.model.lock().unwrap().connection_epoch;
+    // Cache destination view BEFORE the transfer (it does NOT contain block:moved yet).
+    host.commands
+        .send(HostCommand::FetchView {
+            id: 1,
+            epoch,
+            deadline: Instant::now() + Duration::from_secs(8),
+            session: OTHER.into(),
+        })
+        .unwrap();
+    until(&host, |m| {
+        m.views.contains_key(OTHER)
+            && m.titles.get("block:moved").map(|(t, _)| t.as_str()) == Some("vim")
+            && m.titles.get("block:closed").map(|(t, _)| t.as_str()) == Some("top")
+    })
+    .await;
+
+    host.commands
+        .send(HostCommand::LayoutDrop {
+            epoch,
+            operation: LayoutDrop::TransferWindow(session::TransferWindow::new(
+                SESSION, "w", OTHER,
+            )),
+        })
+        .unwrap();
+    host.commands
+        .send(HostCommand::Request {
+            method: "test.done".into(),
+            payload: json!({}),
+        })
+        .unwrap();
+    let order = tokio::time::timeout(Duration::from_secs(8), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        order.first().map(String::as_str),
+        Some(OTHER),
+        "cached destination must refresh before source"
+    );
+    let model = host.model.lock().unwrap();
+    assert_eq!(
+        model.titles.get("block:moved").map(|(t, _)| t.as_str()),
+        Some("vim"),
+        "moved block keeps its title across a real source-to-destination transfer"
+    );
+    assert!(
+        !model.titles.contains_key("block:closed"),
+        "a genuinely closed block is forgotten"
+    );
+}
+
+#[tokio::test]
+async fn two_visible_slots_listing_a_moved_block_converge_to_the_newer_destination_in_both_orders()
+{
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for order in [[SESSION, OTHER], [OTHER, SESSION]] {
+                let (sender, _commands) = flume::unbounded();
+                let shared = test_shared(HostModel {
+                    sessions: [SESSION, OTHER]
+                        .map(|id| session::Session {
+                            session_id: id.into(),
+                            label: id.into(),
+                        })
+                        .into(),
+                    // Stale source has a higher per-session revision (42) than the freshly
+                    // read destination (7), while the connection-wide `view_seq` proves the
+                    // destination view is fresher (20 > 10).
+                    views: HashMap::from([
+                        (
+                            SESSION.into(),
+                            terminal_view(SESSION, 42, &[("block:moved", None)]),
+                        ),
+                        (
+                            OTHER.into(),
+                            terminal_view(OTHER, 7, &[("block:moved", None)]),
+                        ),
+                    ]),
+                    visible: true,
+                    visible_windows: order
+                        .into_iter()
+                        .map(|s| VisibleWindow {
+                            session: s.into(),
+                            window: Some("window:1".into()),
+                        })
+                        .collect(),
+                    ..Default::default()
+                });
+                let mut workers =
+                    HashMap::from([("block:moved".to_owned(), idle_worker(SESSION, None))]);
+                let state = ControlState {
+                    attached: [SESSION.into(), OTHER.into()].into(),
+                    view_seq: HashMap::from([(SESSION.into(), 10), (OTHER.into(), 20)]),
+                    ..Default::default()
+                };
+                reconcile(
+                    "http://127.0.0.1:9",
+                    &shared,
+                    &sender,
+                    &mut workers,
+                    &state,
+                    false,
+                );
+                assert_eq!(workers["block:moved"].session, OTHER, "order {order:?}");
+                let task = workers["block:moved"].task.id();
+                reconcile(
+                    "http://127.0.0.1:9",
+                    &shared,
+                    &sender,
+                    &mut workers,
+                    &state,
+                    false,
+                );
+                assert_eq!(
+                    workers["block:moved"].task.id(),
+                    task,
+                    "destination worker must survive a second reconcile pass for order {order:?}"
+                );
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn queued_terminal_commands_from_old_session_are_ignored_after_rebind() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        welcome(&mut ws, 22).await;
+        let req = recv(&mut ws).await;
+        assert_eq!(req["method"], "test.sentinel");
+        reply(&mut ws, &req, 2, json!({})).await;
+    });
+    let mut control = transport::control(&format!("http://{addr}"), None)
+        .await
+        .unwrap();
+    let shared = test_shared(HostModel::default());
+    let (data_tx, data_rx) = flume::unbounded();
+    let mut workers = HashMap::from([(
+        "block:moved".to_owned(),
+        PaneWorker {
+            session: OTHER.into(),
+            size: Some((80, 24, 640, 480)),
+            commands: data_tx,
+            task: tokio::spawn(std::future::pending()),
+        },
+    )]);
+    let mut state = ControlState::default();
+    let mut sweep = status_sweep::Reader::default();
+    let mut inputs = input::Queue::default();
+    let mut theme = None;
+    // Stale resize, scroll, and key addressed to the old SESSION must not touch the OTHER
+    // worker, enqueue input, or send an RPC to the server.
+    for command in [
+        Command::Resize(120, 40, 960, 800),
+        Command::Scroll(1),
+        Command::Key(json!({"key": "a"})),
+    ] {
+        handle_command(
+            HostCommand::Terminal {
+                session: SESSION.into(),
+                block: "block:moved".into(),
+                command,
+            },
+            &mut control,
+            &shared,
+            &mut workers,
+            &mut state,
+            &mut sweep,
+            &mut inputs,
+            &mut theme,
+        )
+        .await
+        .unwrap();
     }
-    server.abort();
-    answer.abort();
-    model
+    assert_eq!(workers["block:moved"].size, Some((80, 24, 640, 480)));
+    assert!(data_rx.try_recv().is_err());
+    assert_eq!(inputs.in_flight(), 0);
+    request(&mut control, "test.sentinel", json!({}))
+        .await
+        .unwrap();
+    server.await.unwrap();
 }
 
-const QUICK: StreamWatch = StreamWatch {
-    pong: Duration::from_millis(300),
-    echo: Duration::from_millis(300),
-    quiet: Duration::from_secs(3600),
-    hidden_frame: Duration::from_secs(1),
-    check: Duration::from_millis(50),
-};
-
 #[tokio::test]
-async fn input_without_an_echo_resumes_the_stream() {
-    // The freeze this guards: a pane's stream stops delivering while everything above it
-    // reads Live. Typing into it is the first thing anyone does, and must bring it back.
-    let model = pane_worker(
-        QUICK,
-        |_, _| {},
-        async |openings, model| {
-            assert_eq!(openings.recv_async().await.unwrap(), 1, "first a HELLO");
-            model.lock().unwrap().input_events += 1;
-            let next = tokio::time::timeout(Duration::from_secs(5), openings.recv_async())
-                .await
-                .expect("the worker resumed after the unanswered input")
-                .unwrap();
-            assert_eq!(next, 2, "a RESUME, which loses and repeats nothing");
+async fn transfer_window_refreshes_cached_unattached_visible_slot_destination_before_source() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        welcome(&mut ws, 22).await;
+        let mut calls = Vec::new();
+        for seq in 1u64..=3 {
+            let req = recv(&mut ws).await;
+            let method = req["method"].as_str().unwrap().to_owned();
+            let id = req["payload"]["session_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            calls.push((method.clone(), id.clone()));
+            let body = match method.as_str() {
+                "session.transfer_window" => json!({"revision": 2, "to_revision": 2}),
+                "session.view" => {
+                    assert_eq!(id, OTHER);
+                    json!(terminal_view(OTHER, 2, &[("block:moved", None)]))
+                }
+                "session.attach" => {
+                    assert_eq!(id, SESSION);
+                    json!({"client_id": "client:test", "view": terminal_view(SESSION, 2, &[])})
+                }
+                other => panic!("unexpected RPC {other}"),
+            };
+            reply(&mut ws, &req, seq, body).await;
+        }
+        calls
+    });
+    let mut control = transport::control(&format!("http://{addr}"), None)
+        .await
+        .unwrap();
+    let shared = test_shared(HostModel {
+        connection_epoch: 7,
+        sessions: [SESSION, OTHER]
+            .map(|id| session::Session {
+                session_id: id.into(),
+                label: id.into(),
+            })
+            .into(),
+        views: HashMap::from([
+            (
+                SESSION.into(),
+                terminal_view(SESSION, 1, &[("block:moved", None), ("block:closed", None)]),
+            ),
+            (OTHER.into(), terminal_view(OTHER, 1, &[])),
+        ]),
+        titles: HashMap::from([
+            ("block:moved".into(), ("vim".into(), None)),
+            ("block:closed".into(), ("top".into(), None)),
+        ]),
+        // Both sessions are visible slots, but OTHER has not attached yet.
+        visible: true,
+        visible_windows: [SESSION, OTHER]
+            .map(|s| VisibleWindow {
+                session: s.into(),
+                window: Some("window:1".into()),
+            })
+            .into(),
+        ..Default::default()
+    });
+    let mut workers = HashMap::new();
+    let mut state = ControlState::default();
+    state.attached.insert(SESSION.into());
+    let mut sweep = status_sweep::Reader::default();
+    let mut inputs = input::Queue::default();
+    let mut theme = None;
+
+    handle_command(
+        HostCommand::LayoutDrop {
+            epoch: 7,
+            operation: LayoutDrop::TransferWindow(session::TransferWindow::new(
+                SESSION, "window:1", OTHER,
+            )),
         },
-    )
-    .await;
-    assert_eq!(model.lock().unwrap().notes.echo_resyncs, 1);
-}
-
-#[tokio::test]
-async fn a_hidden_pane_still_resumes_when_typed_into() {
-    // Visibility is the field that can go stale; input proves someone is looking.
-    pane_worker(
-        QUICK,
-        |commands, _| commands.send(DataCommand::Visible(false)).unwrap(),
-        async |openings, model| {
-            assert_eq!(openings.recv_async().await.unwrap(), 1);
-            model.lock().unwrap().input_events += 1;
-            let next = tokio::time::timeout(Duration::from_secs(5), openings.recv_async())
-                .await
-                .expect("resumed")
-                .unwrap();
-            assert_eq!(next, 2);
-        },
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn a_visible_pane_silent_past_the_quiet_limit_resumes() {
-    let watch = StreamWatch {
-        quiet: Duration::from_millis(300),
-        ..QUICK
-    };
-    let model = pane_worker(
-        watch,
-        |_, _| {},
-        async |openings, _| {
-            assert_eq!(openings.recv_async().await.unwrap(), 1);
-            let next = tokio::time::timeout(Duration::from_secs(5), openings.recv_async())
-                .await
-                .expect("resumed")
-                .unwrap();
-            assert_eq!(next, 2);
-        },
-    )
-    .await;
-    assert_eq!(model.lock().unwrap().notes.quiet_resyncs, 1);
-}
-
-#[tokio::test]
-async fn a_hidden_idle_pane_keeps_its_stream() {
-    // No input and not on screen: silence is just an idle terminal.
-    let watch = StreamWatch {
-        quiet: Duration::from_millis(100),
-        ..QUICK
-    };
-    let model = pane_worker(
-        watch,
-        |commands, _| commands.send(DataCommand::Visible(false)).unwrap(),
-        async |openings, _| {
-            assert_eq!(openings.recv_async().await.unwrap(), 1);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(800), openings.recv_async())
-                    .await
-                    .is_err(),
-                "a hidden idle pane must not reconnect"
-            );
-        },
-    )
-    .await;
-    let notes = model.lock().unwrap().notes;
-    assert_eq!((notes.echo_resyncs, notes.quiet_resyncs), (0, 0));
-}
-
-#[tokio::test]
-async fn a_host_that_never_answers_a_ticket_does_not_hold_the_pane_forever() {
-    let (host, _tickets) = flume::unbounded();
-    let wait = Duration::from_millis(100);
-    let result = tokio::time::timeout(
-        Duration::from_secs(5),
-        open_data("http://127.0.0.1:1", SESSION, "block", &host, wait),
+        &mut control,
+        &shared,
+        &mut workers,
+        &mut state,
+        &mut sweep,
+        &mut inputs,
+        &mut theme,
     )
     .await
-    .expect("open_data gave up on its own");
-    let error = format!("{:#}", result.err().expect("an error"));
-    assert!(error.contains("data ticket"), "{error}");
+    .unwrap();
+
+    let calls = server.await.unwrap();
+    assert_eq!(
+        calls,
+        vec![
+            ("session.transfer_window".into(), SESSION.into()),
+            ("session.view".into(), OTHER.into()),
+            ("session.attach".into(), SESSION.into()),
+        ],
+        "cached unattached visible slot destination must refresh via read-only session.view before source"
+    );
+    assert!(
+        !state.attached.contains(OTHER),
+        "read-only destination refresh must not attach OTHER"
+    );
+    let model = shared.model.lock().unwrap();
+    assert_eq!(
+        model.titles.get("block:moved").map(|(t, _)| t.as_str()),
+        Some("vim")
+    );
+    assert!(!model.titles.contains_key("block:closed"));
 }
 
 #[tokio::test]
-async fn a_quiet_pane_whose_connection_answers_pings_keeps_its_stream() {
-    // An idle terminal on screen sends nothing for hours. Its connection is asked if it is
-    // alive and answers; it must not be resumed (which re-sends the whole screen) every 30 s.
-    let watch = StreamWatch {
-        quiet: Duration::from_millis(200),
-        ..QUICK
-    };
-    let model = pane_worker_on(
-        true,
-        watch,
-        |_, _| {},
-        async |openings, _| {
-            assert_eq!(openings.recv_async().await.unwrap(), 1);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(1500), openings.recv_async())
-                    .await
-                    .is_err(),
-                "a live quiet connection must not be resumed"
-            );
+async fn disconnected_terminal_commands_from_old_session_are_ignored_after_rebind() {
+    let (data_tx, data_rx) = flume::unbounded();
+    let mut workers = HashMap::from([(
+        "block:moved".to_owned(),
+        PaneWorker {
+            session: OTHER.into(),
+            size: Some((80, 24, 640, 480)),
+            commands: data_tx,
+            task: tokio::spawn(std::future::pending()),
         },
-    )
-    .await;
-    assert_eq!(model.lock().unwrap().notes.quiet_resyncs, 0);
+    )]);
+    // Stale SESSION commands must not mutate the rebound OTHER worker in backoff or drop.
+    for in_backoff in [true, false] {
+        assert!(dispatch_disconnected_terminal(
+            &mut workers,
+            SESSION,
+            "block:moved",
+            Command::Search("needle".into()),
+            in_backoff,
+        ));
+    }
+    assert!(dispatch_disconnected_terminal(
+        &mut workers,
+        SESSION,
+        "block:moved",
+        Command::Resize(120, 40, 960, 800),
+        true,
+    ));
+    let clear_selection = crate::terminal::selection::Input {
+        generation: 0,
+        revision: 0,
+        phase: crate::terminal::selection::Phase::Clear,
+        at: (0, 0),
+        position: (0.0, 0.0),
+        geometry: crate::terminal::selection::Geometry {
+            cell_width: 8,
+            columns: 80,
+            padding_left: 0,
+            screen_height: 384,
+        },
+    };
+    assert!(dispatch_disconnected_terminal(
+        &mut workers,
+        SESSION,
+        "block:moved",
+        Command::Selection(clear_selection),
+        true,
+    ));
+    assert_eq!(workers["block:moved"].size, Some((80, 24, 640, 480)));
+    assert!(data_rx.try_recv().is_err());
+
+    // Matching OTHER session commands still reach the rebound worker.
+    assert!(dispatch_disconnected_terminal(
+        &mut workers,
+        OTHER,
+        "block:moved",
+        Command::Resize(100, 30, 800, 600),
+        true,
+    ));
+    assert!(dispatch_disconnected_terminal(
+        &mut workers,
+        OTHER,
+        "block:moved",
+        Command::Search("needle".into()),
+        false,
+    ));
+    assert_eq!(workers["block:moved"].size, Some((100, 30, 800, 600)));
+    assert!(matches!(data_rx.try_recv(), Ok(DataCommand::Search(_))));
 }

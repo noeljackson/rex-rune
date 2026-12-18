@@ -1,7 +1,7 @@
 //! Issue #44: declarations, exact argument validation, reuse of existing dispatch and local-only policy.
 use super::*;
 use crate::app::{actions, compatibility, panel::SettingsSection};
-use rex_linux::{
+use rex_rune::{
     connection::Command,
     keymap::{Overrides, Resolved},
 };
@@ -33,10 +33,7 @@ fn issue_44_schemas_accept_examples_and_reject_invalid_args_before_dispatch() {
     ] {
         let spec = actions::find(name).unwrap();
         assert!(spec.accepts(&args), "{name}: {args}");
-        assert!(matches!(
-            spec.remote(),
-            actions::Remote::Never(_) | actions::Remote::Workspace
-        ));
+        assert!(matches!(spec.remote(), actions::Remote::Never(_)));
     }
     for (name, args) in [
         ("pane.resize", Value::Null),
@@ -72,12 +69,14 @@ fn issue_44_schemas_accept_examples_and_reject_invalid_args_before_dispatch() {
 }
 
 #[test]
-fn every_added_name_needs_workspace_consent_or_remains_local() {
+fn every_added_name_is_remote_denied_including_aliases_of_allowed_actions() {
     let names = [
         "client.config.reload",
         "client.config.copy_path",
         "client.prompt.previous",
         "client.prompt.next",
+        "pane.prompt_previous",
+        "pane.prompt_next",
         "pane.resize",
         "pane.balance",
         "pane.rename",
@@ -117,7 +116,7 @@ fn every_added_name_needs_workspace_consent_or_remains_local() {
         assert!(
             matches!(
                 actions::find(name).unwrap().remote(),
-                actions::Remote::Never(_) | actions::Remote::Workspace
+                actions::Remote::Never(_)
             ),
             "{name}"
         );
@@ -129,17 +128,7 @@ fn every_added_name_needs_workspace_consent_or_remains_local() {
             super::remote_tests::pending(name, Value::Null),
             &mut rune::Tx::default(),
         );
-        super::remote_tests::code(
-            super::remote_tests::reply(&rx),
-            if matches!(
-                actions::find(name).unwrap().remote(),
-                actions::Remote::Workspace
-            ) {
-                "refused"
-            } else {
-                "not_supported"
-            },
-        );
+        super::remote_tests::code(super::remote_tests::reply(&rx), "not_supported");
         assert!(ws.panel.is_none());
     }
 }
@@ -311,7 +300,9 @@ fn rename_close_others_and_move_to_tab_use_existing_pane_and_confirmation_paths(
 fn reload_reads_local_overrides_and_requests_the_active_hosts_lua_reload_without_a_session() {
     let mut ws = workspace();
     let rx = capture_host(&mut ws, 0);
-    let path = rex_linux::settings::shortcuts::Shortcuts::path(&ws.settings_path);
+    ws.hosts[0].model.connected = true;
+    ws.hosts[0].model.connection_epoch = 7;
+    let path = rex_rune::settings::shortcuts::Shortcuts::path(&ws.settings_path);
     std::fs::write(
         &path,
         r#"[{"keys":"ctrl+alt+q","action":"client.config.reload"}]"#,
@@ -325,19 +316,16 @@ fn reload_reads_local_overrides_and_requests_the_active_hosts_lua_reload_without
             .iter()
             .any(|b| b.binding.action == "client.config.reload")
     );
+    // One reload, on the connection on screen; the worker sends the same
+    // `server.config_reload` with no session as ever (`connection::tests`).
     let calls: Vec<_> = rx
         .try_iter()
-        .filter_map(|c| match c {
-            HostCommand::Request { method, payload } => Some((method, payload)),
-            _ => None,
-        })
+        .filter(|c| !matches!(c, HostCommand::Keymap(_)))
         .collect();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].0, "server.config_reload");
-    assert_eq!(
-        calls[0].1,
-        json!({}),
-        "server method must not acquire a session_id"
+    assert!(
+        matches!(calls[..], [HostCommand::ReloadConfig { epoch: 7 }]),
+        "{} commands",
+        calls.len()
     );
     std::fs::remove_file(path).ok();
     std::fs::remove_file(&ws.settings_path).ok();
@@ -345,24 +333,48 @@ fn reload_reads_local_overrides_and_requests_the_active_hosts_lua_reload_without
 
 #[test]
 fn unsupported_actions_are_explicit_in_problems_and_dispatch_without_side_effects() {
-    for name in [
-        "client.prompt.previous",
-        "client.prompt.next",
-        "pane.move_to_new_tab",
-    ] {
-        let overrides = Overrides::parse(&json!([{"keys":"ctrl+alt+q","action":name}]));
-        let map = actions::resolve(&overrides);
-        assert_eq!(map.diagnostics.len(), 1);
-        assert!(
-            map.diagnostics[0]
-                .message
-                .contains("recognized but not supported")
-        );
-        assert!(!map.diagnostics[0].message.contains("unknown action"));
+    let name = "pane.move_to_new_tab";
+    let overrides = Overrides::parse(&json!([{"keys":"q","action":name}]));
+    let map = actions::resolve(&overrides);
+    assert_eq!(map.diagnostics.len(), 1);
+    assert!(
+        map.diagnostics[0]
+            .message
+            .contains("recognized but not supported")
+    );
+    assert!(!map.diagnostics[0].message.contains("unknown action"));
+    for revision in [37, 41] {
         let (mut ws, rx) = tabbed_workspace("split");
+        ws.hosts[0].model.protocol.api_revision = Some(revision);
         run(&mut ws, name, Value::Null);
-        assert!(requests(&rx).is_empty());
         assert!(ws.panel.is_none());
+        assert!(
+            ws.commands()
+                .iter()
+                .all(|c| !c.entry.label.starts_with("Move pane to new tab"))
+        );
+        ws.pane_menu("block:b".into(), None);
+        assert!(
+            ws.entries()
+                .iter()
+                .all(|e| !e.label.starts_with("Move pane to new tab"))
+        );
+        assert!(rx.is_empty());
+
+        let (mut ws, rx) = tabbed_workspace("split");
+        ws.hosts[0].model.protocol.api_revision = Some(revision);
+        ws.local_keymap = actions::resolve(&overrides);
+        let (sender, pty) = flume::unbounded();
+        live_terminal(&mut ws, "block:b", &sender);
+        let mut rt = runtime(ws);
+        press(&mut rt, Key::Text("q".into()));
+        assert!(
+            rt.state
+                .notices
+                .iter()
+                .any(|n| n.text == compatibility::NEW_TAB)
+        );
+        assert!(requests(&rx).is_empty() && sent_keys(&pty).is_empty());
     }
 }
 
@@ -384,7 +396,7 @@ fn with_modes(ws: &mut Workspace, exclusive: bool) {
         }],
         ..Default::default()
     };
-    ws.hosts[0].model.keymap = Some(Arc::new(rex_linux::connection::keymap::Snapshot {
+    ws.hosts[0].model.keymap = Some(Arc::new(rex_rune::connection::keymap::Snapshot {
         generation: ws.keymap_generation,
         resolved: Resolved::from_server(&reply, &Overrides::default()),
         reply,
@@ -488,6 +500,66 @@ fn modes_nest_once_pops_only_the_mode_that_supplied_a_binding_and_reload_clears_
 }
 
 #[test]
+fn prompt_actions_and_roadmap_aliases_dispatch_only_viewport_commands() {
+    let (mut ws, rx) = tabbed_workspace("split");
+    let (sender, sent) = flume::unbounded();
+    super::pane_verb_tests::framed_terminal(&mut ws, "block:b", &sender, b"hello");
+    let before = serde_json::to_value(ws.model().window()).unwrap();
+    for (name, older) in [
+        ("client.prompt.previous", true),
+        ("client.prompt.next", false),
+        ("pane.prompt_previous", true),
+        ("pane.prompt_next", false),
+    ] {
+        assert_eq!(compatibility::unsupported(name), None);
+        let overrides = Overrides::parse(&json!([{"keys":"ctrl+alt+q","action":name}]));
+        assert!(actions::resolve(&overrides).diagnostics.is_empty());
+        let reply = KeymapResponse {
+            bindings: vec![Binding::new(["ctrl+up"], name)],
+            ..Default::default()
+        };
+        let mut resolved = Resolved::from_server(&reply, &Overrides::default());
+        actions::diagnose_compatibility(&mut resolved);
+        assert!(resolved.diagnostics.is_empty());
+        assert!(actions::find(name).unwrap().repeats());
+        run(&mut ws, name, Value::Null);
+        assert!(matches!(sent.try_recv(), Ok(HostCommand::Terminal {
+            block, command: Command::PromptStep(direction), ..
+        }) if block == "block:b" && direction == older));
+        assert!(sent.is_empty(), "no PTY keys or ownership request");
+    }
+    assert!(requests(&rx).is_empty());
+    assert_eq!(serde_json::to_value(ws.model().window()).unwrap(), before);
+    for (id, action, hint) in [
+        (
+            "pane.prompt_previous",
+            "client.prompt.previous",
+            "Ctrl Shift Up",
+        ),
+        ("pane.prompt_next", "client.prompt.next", "Ctrl Shift Down"),
+    ] {
+        let row = ws.commands().into_iter().find(|c| c.id == id).unwrap();
+        assert!(row.entry.enabled);
+        assert!(matches!(row.entry.action, Intent::ClientAction(name, _) if name == action));
+        assert_eq!(
+            crate::app::keycaps::spell(&ws.shortcut_chords(action, &Value::Null)),
+            hint
+        );
+    }
+    let (mut empty, _) = tabbed_workspace("split");
+    run(&mut empty, "client.prompt.previous", Value::Null);
+    assert!(
+        !empty
+            .commands()
+            .into_iter()
+            .find(|c| c.id == "pane.prompt_previous")
+            .unwrap()
+            .entry
+            .enabled
+    );
+}
+
+#[test]
 fn scroll_pages_use_viewport_rows_find_aliases_and_host_switch_are_real() {
     let (mut ws, rx) = tabbed_workspace("split");
     let (sender, sent) = flume::unbounded();
@@ -546,6 +618,8 @@ fn once_mode_suppresses_held_repeats_and_a_persistent_top_mode_does_not_pop_an_o
                 mods: Mods::default(),
                 pressed,
                 repeat,
+                text: None,
+                consumed_mods: Mods::default(),
             },
             KeyEvent {
                 key: Key::Right,
@@ -607,7 +681,7 @@ fn copy_config_path_uses_the_active_hosts_reported_path_and_alias_hints_follow_r
 #[test]
 fn server_bindings_get_the_same_unsupported_diagnostic_exactly_once() {
     let reply = KeymapResponse {
-        bindings: vec![Binding::new(["ctrl+up"], "client.prompt.previous")],
+        bindings: vec![Binding::new(["ctrl+up"], "pane.move_to_new_tab")],
         ..Default::default()
     };
     let mut map = Resolved::from_server(&reply, &Overrides::default());
@@ -631,12 +705,89 @@ fn shortcuts_show_unbound_supported_actions_without_pretending_unsupported_ones_
         rt.frame(1. / 60.);
     }
     let words: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
-    assert!(words.iter().any(|s| s == "Unbound"));
-    assert!(words.iter().any(|s| s == "client.config.reload"));
-    assert!(words.iter().any(|s| s == "pane.resize"));
-    assert!(!words.iter().any(|s| s == "pane.move_to_new_tab"));
+    assert!(words.iter().any(|s| s == "Not set"));
+    assert!(has(&rt, "shortcut:client.config.reload"));
+    assert!(has(&rt, "shortcut:pane.resize:left"));
+    assert!(!has(&rt, "shortcut:pane.move_to_new_tab"));
     if let Some(mut camera) = super::pane_verb_tests::Camera::new() {
         camera.snap(&mut rt, "issue44-shortcuts");
     }
     std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn move_pane_to_tab_enter_moves_into_the_tab_the_keyboard_picked_across_a_wake() {
+    let (mut ws, rx) = tabbed_workspace("split");
+    let logs = json!({"window_id": "logs", "label": "logs", "focused_block_id": "block:d",
+        "layers": [{"kind": "tiled", "layout": {"block_id": "block:d"},
+            "blocks": [{"block_id": "block:d"}]}]});
+    let view = ws.hosts[0].model.views.get_mut("s").unwrap();
+    view.windows
+        .push(serde_json::from_value(logs).expect("a window"));
+    run(&mut ws, "pane.move_to_tab", Value::Null);
+    let labels =
+        |ws: &Workspace| -> Vec<String> { ws.entries().into_iter().map(|e| e.label).collect() };
+    assert_eq!(labels(&ws), ["server", "logs"]);
+    ws.select_row(1);
+
+    // Another client moves logs first: the index the keyboard was on now names server.
+    let view = ws.hosts[0].model.views.get_mut("s").unwrap();
+    let moved = view.windows.remove(2);
+    view.windows.insert(0, moved);
+    ws.restore_row_selection();
+    assert_eq!(labels(&ws), ["logs", "server"]);
+    ws.submit(&mut rune::Tx::default());
+    let calls = requests(&rx);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].0, "session.move_block");
+    assert_eq!(
+        calls[0].2["anchor_block_id"], "block:d",
+        "into logs, not server"
+    );
+
+    // The tab the keyboard picked closes: Enter moves the pane nowhere.
+    run(&mut ws, "pane.move_to_tab", Value::Null);
+    let at = labels(&ws).iter().position(|l| l == "logs").expect("logs");
+    ws.select_row(at);
+    let view = ws.hosts[0].model.views.get_mut("s").unwrap();
+    view.windows
+        .retain(|w| w.window_id.as_deref() != Some("logs"));
+    ws.restore_row_selection();
+    assert_eq!(labels(&ws), ["server"]);
+    ws.submit(&mut rune::Tx::default());
+    assert!(requests(&rx).is_empty(), "nothing was moved");
+    assert!(ws.panel.is_some(), "the list stays open");
+}
+
+#[test]
+fn move_pane_to_tab_opens_on_a_row_that_a_wake_before_any_key_keeps() {
+    let (mut ws, rx) = tabbed_workspace("split");
+    let logs = json!({"window_id": "logs", "label": "logs", "focused_block_id": "block:d",
+        "layers": [{"kind": "tiled", "layout": {"block_id": "block:d"},
+            "blocks": [{"block_id": "block:d"}]}]});
+    let view = ws.hosts[0].model.views.get_mut("s").unwrap();
+    view.windows
+        .push(serde_json::from_value(logs).expect("a window"));
+    run(&mut ws, "pane.move_to_tab", Value::Null);
+    assert_eq!(
+        ws.entries()[ws.panel.as_ref().unwrap().selected].label,
+        "server"
+    );
+    // No key yet: another client moves logs first, and Enter still means server.
+    let view = ws.hosts[0].model.views.get_mut("s").unwrap();
+    let moved = view.windows.remove(2);
+    view.windows.insert(0, moved);
+    ws.restore_row_selection();
+    let selected = ws.panel.as_ref().unwrap().selected;
+    assert_eq!(
+        (selected, ws.entries()[selected].label.as_str()),
+        (1, "server")
+    );
+    ws.submit(&mut rune::Tx::default());
+    let calls = requests(&rx);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(
+        calls[0].2["anchor_block_id"], "block:a",
+        "into server, not logs"
+    );
 }
