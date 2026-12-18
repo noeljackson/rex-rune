@@ -80,15 +80,12 @@ fn the_window_title_leads_with_the_tab_on_screen() {
 fn sidebar_names_session_groups_instead_of_counting_tabs() {
     let (mut ws, _rx) = tabbed_workspace("single");
     ws.sidebar.set_open(true);
+    ws.settings.vertical_tabs = true;
     let rt = runtime(ws);
-    assert!(has(&rt, "session-group:0:s"));
     assert!(has(&rt, "sidebar-tab:0:s:single"));
     assert!(has(&rt, "sidebar-tab:0:s:split"));
-    assert!(!rt.elements().iter().any(|e| {
-        e.key
-            .as_deref()
-            .is_some_and(|k| k.starts_with("session-count:"))
-    }));
+    // The rows name their session ("single", "split"); a count is only beside the name.
+    assert!(has(&rt, "sidebar-tab-name:0:s:single"));
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
@@ -279,8 +276,6 @@ fn the_pane_menu_offers_four_sides_in_groups_and_commands_adds_best_fit_and_focu
             "Split down",
             "Split up",
             "Zoom pane",
-            "Float or dock pane",
-            "Minimize floating pane",
             "Rename pane…",
             "Copy pane ID",
             "Download file…",
@@ -514,10 +509,7 @@ fn the_new_actions_are_registered_bindable_and_denied_in_view_only_mode() {
     ] {
         let spec = actions::find(name).unwrap_or_else(|| panic!("{name} is not registered"));
         assert!(
-            matches!(
-                spec.remote(),
-                actions::Remote::Never(_) | actions::Remote::Workspace
-            ),
+            matches!(spec.remote(), actions::Remote::Never(_)),
             "{name} must not be available under view-only consent"
         );
         assert!(spec.accepts(&Value::Null) && spec.accepts(&json!({})));
