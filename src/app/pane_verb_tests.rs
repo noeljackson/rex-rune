@@ -186,6 +186,8 @@ fn the_pane_menu_lists_the_verbs_in_groups_and_marks_what_cannot_run() {
             ("Split down", 1),
             ("Split up", 1),
             ("Zoom pane", 1),
+            ("Float or dock pane", 1),
+            ("Minimize floating pane", 1),
             ("Rename pane…", 2),
             ("Copy pane ID", 2),
             ("Download file…", 2),
@@ -462,7 +464,9 @@ fn select_all_selects_the_whole_terminal_through_its_worker_and_copy_takes_it() 
     let mut frame = renderer.frame(&terminal).unwrap();
     frame.selection_revision = controller.revision;
     model.lock().unwrap().frame = Some(Arc::new(frame));
-    rt.update(move |s, _| s.refresh_terminal(&key));
+    rt.update(move |s, _| {
+        s.refresh_terminal(&key);
+    });
     rt.frame(1. / 60.);
 
     secondary_click(&mut rt, "grid:block:a");

@@ -84,7 +84,9 @@ impl Searched {
         frame.search = self.search.results(&self.terminal).unwrap();
         self.model.lock().unwrap().frame = Some(Arc::new(frame));
         let key = self.key.clone();
-        rt.update(move |s, _| s.refresh_terminal(&key));
+        rt.update(move |s, _| {
+            s.refresh_terminal(&key);
+        });
         settle(rt);
         words
     }
@@ -624,7 +626,9 @@ fn the_bar_springs_to_its_new_corner_and_the_terminal_stays_still() {
     frame.search = pane.search.results(&pane.terminal).unwrap();
     pane.model.lock().unwrap().frame = Some(Arc::new(frame));
     let key = pane.key.clone();
-    rt.update(move |s, _| s.refresh_terminal(&key));
+    rt.update(move |s, _| {
+        s.refresh_terminal(&key);
+    });
     rt.frame(1. / 60.);
     rt.frame(1. / 60.);
     let moving = element(&rt, "search:block:a");

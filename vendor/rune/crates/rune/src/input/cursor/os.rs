@@ -75,6 +75,11 @@ impl OsCursor {
         }
     }
 
+    pub(crate) fn invalidate(&mut self) {
+        self.applied = (false, Cursor::Default);
+        self.scale = 0.0;
+    }
+
     /// When to set the image cursor again: while one holds the pointer, on macOS.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn reassert_at(&self, now: Instant) -> Option<Instant> {
